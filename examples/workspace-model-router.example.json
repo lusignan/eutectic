@@ -21,7 +21,7 @@
     "claude_exhausted_threshold": 0.02,
     "gemini_min_fallback_quota": 0.05,
     "gemini_healthy_specialist_quota": 0.15,
-    "gemini_neon_xhigh_floor": 0.2
+    "gemini_neon_xhigh_floor": 0.35
   },
   "core_code_build_keywords": [
     "pricing_engine.py",

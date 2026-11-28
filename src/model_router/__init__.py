@@ -19,6 +19,7 @@ from .alloy import (
     is_light_grunt,
     is_neon_xhigh_task,
     is_plumbing_grunt,
+    is_substantive_builder_task,
     opus_authorized,
 )
 from .cli import decide, format_explanation, main
@@ -114,6 +115,7 @@ __all__ = [
     "is_light_grunt",
     "is_neon_xhigh_task",
     "is_plumbing_grunt",
+    "is_substantive_builder_task",
     "load_config",
     "main",
     "mask_code_spans",

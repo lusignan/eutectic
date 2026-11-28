@@ -70,7 +70,7 @@ flowchart TD
     S4 -- "Coding Loop Detected" --> R_CR["Builder XHigh\nrule: carbon.coding_loop_redirect"]
     S4 -- "No" --> S5{"Stage 5: Explicit Builder or\n[builder*]/[neon*]/[dyad]?"}
     S5 -- "Builder High + dyad/research/kernel" --> R_NU["Builder XHigh\nrule: neon.dyad_or_kernel_upgrade"]
-    S5 -- "Explicit Builder / Tag" --> R_N5["Builder XHigh / High\nrule: neon.explicit_* / tag_xhigh"]
+    S5 -- "Explicit Builder / Tag" --> R_N5["Builder XHigh / High\nrule: neon.explicit_* / tag_xhigh / tag_high*"]
     S5 -- "No" --> S6{"Stage 6: Primary Grunt Exhausted\n([primary-exhausted] / quota <= 2%)?"}
     S6 -- "Yes" --> R_EXH["Failover / Builder\nrule: claude.exhausted_failover"]
     S6 -- "No" --> S7{"Stage 7: Explicit\n[forensic]/Opus / Sonnet / GPT?"}
@@ -81,6 +81,14 @@ flowchart TD
 ```
 
 > **Preset role separation:** **Multi-provider presets** (`antigravity`, `multi-provider`, and custom cross-vendor configs) route build and adversarial/forensic review across different model families so no model grades its own work and **blind spots are less correlated**. The **single-provider `claude-code` preset** tiers roles cleanly across `opus`, `sonnet`, and `haiku` within Anthropic's family; both `architect` and `forensic` map to `opus` unless paired with an external reviewer in `.agents/model-router.json`.
+
+### 3-Tier `75/25` Builder Policy (`builder_xhigh` vs. `builder_high`)
+
+To balance frontier build quality against Builder pool longevity (`gemini_neon_xhigh_floor = 0.35`, `gemini_healthy_specialist_quota = 0.15`), `alloy.py` partitions Builder work across three tiers in both normal mode and Stage 0 exclusivity:
+
+- **Tier A (Specialist / Dyad / Numerical Kernels):** `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]`, `[neon-kernel]`, `[neon-research]`, `[neon-dyad]`, `[dyad]`, or `neon_xhigh_keywords` (`is_neon_xhigh_task()`). Runs on `builder_xhigh` down to `15%` remaining Builder quota and steps down to `builder_high` below `15%`.
+- **Tier B (Substantive Code Builds):** `[builder]`, `[neon]`, or untagged substantive briefs matching `core_code_build_keywords`, `carbon_code_loop_markers`, or `carbon_spec_research_audit_keywords` (`is_substantive_builder_task()`). Runs on `builder_xhigh` at `>= 35%` Builder quota and steps down to `builder_high` across `15%-34%` (and `< 15%`).
+- **Tier C (Light Tweaks, Explicit High & Exclusivity Plumbing):** explicit `[builder-high]` / `[neon-high]` (`neon.tag_high`), untagged trivial tweaks without substantive build keywords, and plumbing/verification workers under `[architect-builder-only]` / `[carbon-neon]` exclusivity (including `[grunt]`/`[grunt-low]` even if `model=builder_xhigh` was passed). Always targets `builder_high` so `builder_xhigh` stays reserved for heavy builds and research dyads.
 
 ### Vendor-Neutral Tags & Turn Flags (with Legacy Aliases)
 
@@ -93,7 +101,7 @@ All routing tags and parent turn flags accept vendor-neutral names alongside leg
 | **Turn Flag** | `[primary-exhausted]` | `[claude-exhausted]` | Force primary Verifier/Grunt failover to `failover_grunt_*` for the current turn. |
 | **Turn Flag / Header / Config** | `[architect-builder-only]` (`"exclusivity"`) | `[carbon-neon]` | Lock all dispatches strictly to `architect` and `builder_*` with zero Grunt/Failover overflow. |
 | **Worker Tag** | `[architect]`, `[architect-dyad]`, `[architect-build]` | `[carbon]`, `[carbon-dyad]`, `[carbon-build]` | Route authorized architecture, dyad research, review, or explicit Architect build to `architect`. |
-| **Worker Tag** | `[builder]`, `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]` | `[neon]`, `[neon-kernel]`, `[neon-research]`, `[neon-dyad]` | Route core implementation, empirical X-ray, or dyad partner work to `builder_xhigh` / `builder_high`. |
+| **Worker Tag** | `[builder]`, `[builder-xhigh]`, `[builder-high]`, `[builder-research]`, `[builder-dyad]` | `[neon]`, `[neon-kernel]`, `[neon-high]`, `[neon-research]`, `[neon-dyad]` | Route core implementation, empirical X-ray, dyad partner, or explicit light-tier work across the 3-tier `75/25` `builder_xhigh` / `builder_high` split (`gemini_neon_xhigh_floor = 0.35`). |
 | **Worker Tag** | `[grunt]`, `[grunt-low]` | `[grunt]`, `[grunt-low]` | Route verification, docs/exports, linting, and commits to `grunt_high` / `grunt_low` (with automatic failover). |
 | **Worker Tag** | `[forensic]` | `[opus]` | Authorize gated unspec'd root-cause debugging on the `forensic` slot when primary quota is healthy. |
 

@@ -70,11 +70,22 @@ DEFAULT_PLUMBING_GRUNT_KEYWORDS: tuple[str, ...] = (
     "sync docs",
     "governance persistence",
     "export html",
+    "export csv",
     "html/csv",
     "html + csv",
+    "html and csv",
+    "csv and html",
+    "html dashboard",
+    "html report",
+    "html tables",
     "csv export",
+    "csv summary",
+    "csv metrics",
     "run pytest",
     "py_compile",
+    "compileall",
+    "unittest discover",
+    "run unittest",
     "guard suite",
     "repo guards",
     "boilerplate",
@@ -385,7 +396,7 @@ class Thresholds:
     claude_exhausted_threshold: float = 0.02
     gemini_min_fallback_quota: float = 0.05
     gemini_healthy_specialist_quota: float = 0.15
-    gemini_neon_xhigh_floor: float = 0.20
+    gemini_neon_xhigh_floor: float = 0.35
     max_inline_doc_edits: int = 10
     max_inline_doc_batches: int = 2
     max_prose_audit_rounds: int = 2

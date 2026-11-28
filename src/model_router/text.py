@@ -27,8 +27,8 @@ EXCLUSIVITY_FLAGS: frozenset[str] = frozenset({
 
 _WORKER_TAG_RE = re.compile(
     r"\[(?:grunt-low|grunt"
-    r"|neon-kernel|neon-research|neon-dyad|neon"
-    r"|builder-xhigh|builder-research|builder-dyad|builder"
+    r"|neon-kernel|neon-research|neon-dyad|neon-high|neon"
+    r"|builder-xhigh|builder-research|builder-dyad|builder-high|builder"
     r"|carbon-build|carbon-dyad|carbon-neon|carbon"
     r"|architect-build|architect-dyad|architect-builder-only|architect"
     r"|dyad|opus|forensic|sonnet|claude-exhausted|primary-exhausted)\]",

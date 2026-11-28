@@ -180,8 +180,8 @@ HTTP proxy routers (`LiteLLM`, `RouteLLM`) and `model-router` operate at differe
 | Role Slot (`models.*`) | Systems Role | `claude-code` *(Claude Code default)* | `antigravity` *(Antigravity default)* | `multi-provider` |
 |---|---|---|---|---|
 | `architect` (`carbon`) | **Architect & Gatekeeper**: specs, causal/math derivations, dyad lead, final diff audit | `opus` | `gemini-4-carbon-high` | `o3` |
-| `builder_xhigh` (`neon_xhigh`) | **Builder / 1M Empirical Partner**: core implementation, numerical kernels, full-repo X-ray & ablations | `sonnet` | `gemini-4-neon-xhigh` | `gemini-2.5-pro` |
-| `builder_high` (`neon_high`) | **Builder / 1M Empirical Partner** *(step-down tier)*: light module builds under tight quota | `sonnet` | `gemini-4-neon-high` | `gemini-2.5-pro` |
+| `builder_xhigh` (`neon_xhigh`) | **Builder / 1M Empirical Partner** *(Tier A/B, ~75% target)*: core implementation, numerical kernels, full-repo X-ray & ablations (Tier A down to `15%`, Tier B at `>= 35%`) | `sonnet` | `gemini-4-neon-xhigh` | `gemini-2.5-pro` |
+| `builder_high` (`neon_high`) | **Builder / 1M Empirical Partner** *(Tier C / step-down, ~25% target)*: exclusivity plumbing, explicit `[builder-high]`/`[neon-high]`, small untagged tweaks, and `15%-34%` Tier B step-down | `sonnet` | `gemini-4-neon-high` | `gemini-2.5-pro` |
 | `grunt_high` (`sonnet_high`) | **Fast Verifier / Grunt**: docs/ledger sync, HTML/CSV exports, `compileall`/test/guard sweeps | `sonnet` | `claude-sonnet-5-5-high` | `claude-sonnet-4-5` |
 | `grunt_low` (`sonnet_low`) | **Fast Verifier / Grunt** *(light tier)*: linting, formatting, monitoring, atomic commits | `haiku` | `claude-sonnet-5-5-low` | `claude-haiku-4-5` |
 | `failover_grunt_high` (`hydrogen_high`) | **Failover Verifier / Grunt**: automatic failover when primary verifier/grunt quota `<= 2%` | `haiku` | `gemini-4-hydrogen-high` | `gemini-2.5-flash` |
@@ -223,15 +223,15 @@ Unattended multi-hour runs fail in two subtle ways: rolling `5h` RPC snapshots (
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Normal: "Primary Grunt > 2%, Builder >= 20%"
+    [*] --> Normal: "Primary Grunt > 2%, Builder >= 35%"
     Normal --> PrimaryExhausted: "swarm(models) <= 2% OR SYSTEM_MESSAGE/PostToolUse 429 (until ISO / Resets in ...)"
-    Normal --> BuilderConstrained: "5% <= Builder < 20%"
+    Normal --> BuilderConstrained: "5% <= Builder < 35% (Tier B steps down; Tier A stays >= 15%)"
     Normal --> BuilderExhausted: "Builder < 5% (Primary Grunt > 2%)"
     PrimaryExhausted --> PrimaryExhausted: "5h RPC healthy while now < claude_reset_ts\n(preserve exhausted=true, refresh builder_rem)"
     PrimaryExhausted --> Normal: "now >= claude_reset_ts OR newer step_ts > 2% (without active error_ts)"
-    BuilderConstrained --> Normal: "Builder >= 20%"
+    BuilderConstrained --> Normal: "Builder >= 35%"
     BuilderConstrained --> BuilderExhausted: "Builder < 5%"
-    BuilderExhausted --> Normal: "Builder >= 20%"
+    BuilderExhausted --> Normal: "Builder >= 35%"
     Normal --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity"
     PrimaryExhausted --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity"
     BuilderExhausted --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity\n(zero Verifier/Failover overflow)"
@@ -310,7 +310,7 @@ model-router/
 ├── examples/             # Drop-in Claude Code, workspace override, and multi-provider JSON templates
 ├── assets/               # SVG header, emblem, favicon & 1280x640 OpenGraph preview
 ├── benchmarks/           # Warm decide() & cold subprocess latency harness (bench_router.py)
-├── tests/                # 64 stdlib unittest / pytest tests covering routing, quota, guards & hygiene
+├── tests/                # 70 stdlib unittest / pytest tests covering routing, quota, guards & hygiene
 └── docs/                 # ARCHITECTURE.md (module topology, hook adapters & state machines)
 ```
 

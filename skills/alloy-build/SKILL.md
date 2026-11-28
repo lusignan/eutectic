@@ -20,7 +20,7 @@ Once an unambiguous mathematical and file-level specification is locked (via Pla
 
 This skill explicitly authorizes invoking `swarm(action="add", ...)` for each stage worker below (or `Task` / `Agent` subagent calls under Claude Code with the `claude-code` preset).
 
-> **Vendor-neutral tags & turn flags:** Every worker header accepts vendor-neutral role tags (`[architect]`, `[architect-dyad]`, `[architect-build]`, `[builder]`, `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]`, `[grunt]`, `[grunt-low]`, `[forensic]`) alongside legacy aliases (`[carbon*]`, `[neon*]`, `[opus]`). Parent turns accept `[architect-builder-only]` (`[carbon-neon]`), `[primary-exhausted]` (`[claude-exhausted]`), `[allow-inline]` (`[allow-gemini]`, `[inline-gemini]`) to bypass inline edit caps only while keeping worker routing enforced, and `[bypass-router]` for full turn-level bypass.
+> **Vendor-neutral tags & turn flags:** Every worker header accepts vendor-neutral role tags (`[architect]`, `[architect-dyad]`, `[architect-build]`, `[builder]`, `[builder-xhigh]`, `[builder-high]`, `[builder-research]`, `[builder-dyad]`, `[grunt]`, `[grunt-low]`, `[forensic]`) alongside legacy aliases (`[carbon*]`, `[neon*]`, `[opus]`). Parent turns accept `[architect-builder-only]` (`[carbon-neon]`), `[primary-exhausted]` (`[claude-exhausted]`), `[allow-inline]` (`[allow-gemini]`, `[inline-gemini]`) to bypass inline edit caps only while keeping worker routing enforced, and `[bypass-router]` for full turn-level bypass.
 
 ## The Four Stages
 
@@ -30,9 +30,12 @@ Lock every design decision **before** editing code (`[architect]` / `[architect-
 - Exact file list, public signatures, schema contracts, and acceptance tests.
 - On heavy threads (`>= 1 MB` transcript), the Architect may only perform a surgical inline edit if the entire fix fits in **1 parallel batch of `<= 4` files** (unless `[allow-inline]` / `[bypass-router]` / `[allow-gemini]` is set on the turn); anything larger goes directly to Stage 2.
 
-### Stage 2: Primary Code Build (`builder_xhigh` slot, default `gemini-4-neon-xhigh`)
-Dispatch all core module, numerical kernel, simulation, and pipeline implementation to **Builder XHigh** (`[builder]` / `[builder-xhigh]`; legacy: `[neon]` / `[neon-kernel]`):
-- Never run multi-turn Python edit-test-fix loops on the Architect (Model Router intercepts Architect coding loops via `carbon.coding_loop_redirect` and rewrites them to `builder_xhigh`).
+### Stage 2: Primary Code Build (`builder_xhigh` / `builder_high` 3-tier `75/25` split, default `gemini-4-neon-xhigh` / `gemini-4-neon-high`)
+Dispatch core module, numerical kernel, simulation, and pipeline implementation across the 3-tier `75/25` Builder policy (`gemini_neon_xhigh_floor = 0.35`, `gemini_healthy_specialist_quota = 0.15`):
+- **Tier A (`builder_xhigh` down to `15%`):** `[builder-xhigh]` / `[builder-research]` / `[builder-dyad]` / `[neon-kernel]` / `[neon-research]` / `[neon-dyad]` / `neon_xhigh_keywords` (heavy numerical kernels, full-repo X-ray, dyad sweeps).
+- **Tier B (`builder_xhigh` at `>= 35%`, stepping down to `builder_high` at `15%-34%`):** `[builder]` / `[neon]` and untagged substantive code builds (`core_code_build_keywords`, `carbon_code_loop_markers`).
+- **Tier C (`builder_high` always):** explicit `[builder-high]` / `[neon-high]`, small untagged tweaks without substantive build keywords, and exclusivity plumbing.
+- Never run multi-turn Python edit-test-fix loops on the Architect (Model Router intercepts Architect coding loops via `carbon.coding_loop_redirect` and rewrites them to the Builder tier).
 - Never drain Grunt quota on core numerical/modeling builds (Model Router redirects non-grunt Claude builds via `sonnet.code_redirect` unless `[sonnet]` is explicitly requested).
 - Run fast syntax/compile checks, 1-unit canaries, and targeted unit tests during build; leave full slow multi-suite regression sweeps to Stage 3 so heavy suites execute once rather than twice.
 
@@ -40,7 +43,7 @@ Dispatch all core module, numerical kernel, simulation, and pipeline implementat
 Once Stage 2 freezes code and outputs, run Stage 3's parallelized verification sweep (`[grunt]`) **concurrently** with Stage 4's read-only Gatekeeper audit (`[architect]` / `[carbon]`), then finish mechanical repository plumbing once both pass:
 - `[grunt]` (`grunt_high`, auto-failing over to `failover_grunt_high` when primary quota `<= 2%` or `[primary-exhausted]` / `[claude-exhausted]` is set): executes the single parallelized full `compileall && unittest/pytest && guards` verification sweep concurrently with Stage 4's audit, then runs docs/ledger/status synchronization and HTML/CSV export scripts once both Stage 3 verification and Stage 4 audit pass.
 - `[grunt-low]` (`grunt_low`, auto-failing over to `failover_grunt_low`): linting, formatting, log tailing, swarm monitoring/narration, and atomic `git commit`s once both Stage 3 verification and Stage 4 audit pass.
-- Under `[architect-builder-only]` (`[carbon-neon]`) exclusivity, Stage 3 verification and plumbing route to `builder_xhigh` / `builder_high` rather than Grunt/Failover.
+- Under `[architect-builder-only]` (`[carbon-neon]`) exclusivity, Stage 3 verification and plumbing route to `builder_high` (Tier C) rather than Grunt/Failover, keeping `builder_xhigh` reserved for Tier A/B builds.
 
 ### Stage 4: Gatekeeper Audit (`architect` slot, default `gemini-4-carbon-high`)
 Dispatched **concurrently** with Stage 3's parallelized verification sweep once Stage 2 freezes outputs, **Architect** (`[architect]` / `[carbon]`) performs a read-only audit of:
@@ -48,7 +51,7 @@ Dispatched **concurrently** with Stage 3's parallelized verification sweep once 
 2. Evaluation scorecard and quantitative test outputs.
 3. Tail, boundary, and subgroup diagnostic slices (including Parquet/OOS subgroup audits in quantitative repos) to confirm zero subtle shortcuts, silent defaults, or leakage slipped into the implementation.
 
-Once both Stage 3 verification and Stage 4 audit pass, `[grunt]` / `[grunt-low]` (or `builder_xhigh` / `builder_high` under `[architect-builder-only]` / `[carbon-neon]` exclusivity) completes export/ledger synchronization and atomic commit.
+Once both Stage 3 verification and Stage 4 audit pass, `[grunt]` / `[grunt-low]` (or `builder_high` under `[architect-builder-only]` / `[carbon-neon]` exclusivity) completes export/ledger synchronization and atomic commit.
 
 ## Batching & Inline Edit Budget Discipline
 
@@ -77,13 +80,13 @@ Always apply three batching habits inside every stage:
 
 Model Router tracks dual-window quota state across `transcript_full.jsonl` (`swarm(action="models")` weekly snapshots and `<SYSTEM_MESSAGE>` third-party `429` alerts with `Resets in <duration>`, polled before 5h RPC across `claude-*` and `gpt-*` pools) and Language Server `GetCascadeModelConfigData` (5h window) with `resetTime`-aware caching:
 
-| Quota Regime | Condition | Grunt Routing | Builder Routing |
+| Quota Regime | Condition | Grunt Routing | Builder Routing (`75/25` 3-Tier Policy) |
 |---|---|---|---|
-| **Normal** | Primary Grunt `> 2%`, Builder `>= 20%` | `grunt_high` / `grunt_low` | `builder_xhigh` |
-| **Primary / Third-Party Exhausted** | Primary Grunt or GPT `<= 2%` (before `reset_ts`) or `[primary-exhausted]` (`[claude-exhausted]`), Builder `> 5%` | `failover_grunt_high` / `failover_grunt_low` | `builder_xhigh` |
-| **Builder Constrained** | Builder `5%-19%` | `grunt_high` / `grunt_low` | `builder_high` (or `builder_xhigh` if `>= 15%` + specialist tag/keyword) |
+| **Normal** | Primary Grunt `> 2%`, Builder `>= 35%` | `grunt_high` / `grunt_low` | `builder_xhigh` (Tier A/B); `builder_high` (Tier C: explicit `[builder-high]`/`[neon-high]`, small untagged tweaks) |
+| **Primary / Third-Party Exhausted** | Primary Grunt or GPT `<= 2%` (before `reset_ts`) or `[primary-exhausted]` (`[claude-exhausted]`), Builder `> 5%` | `failover_grunt_high` / `failover_grunt_low` | `builder_xhigh` (Tier A `>= 15%`, Tier B `>= 35%`); `builder_high` (Tier C or step-down) |
+| **Builder Constrained** | Builder `5%-34%` | `grunt_high` / `grunt_low` | `builder_high` (Tier B/C step-down across `15%-34%`; Tier A stays `builder_xhigh` down to `15%`, steps down `< 15%`) |
 | **Builder Exhausted** | Builder `< 5%`, Primary Grunt `> 2%` | `grunt_high` / `grunt_low` | Overflow to `grunt_high` |
-| **Exclusivity (`[architect-builder-only]` / `[carbon-neon]` / config `"exclusivity"`)** | Flag, phrase, or config active | Locked to `builder_xhigh` / `builder_high` | Locked to `builder_xhigh` / `builder_high` (zero Grunt/Failover overflow) |
+| **Exclusivity (`[architect-builder-only]` / `[carbon-neon]` / config `"exclusivity"`)** | Flag, phrase, or config active | Locked to `builder_high` (Tier C plumbing) | `builder_xhigh` (Tier A `>= 15%`, Tier B `>= 35%`) / `builder_high` (Tier C or step-down; zero Grunt/Failover overflow) |
 
 ## Ready-to-Use Swarm Dispatch Templates (Antigravity Preset)
 

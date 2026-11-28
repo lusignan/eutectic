@@ -447,8 +447,8 @@ class TestGuardsAndCli(RouterTestBase):
             )
             self.assertEqual(res, {"decision": "allow"})
 
-        # Generic role markers ([builder], [architect], [forensic]) also exempt workers without SYSTEM_MESSAGE.
-        for marker in ("[builder]", "[builder-xhigh]", "[architect]", "[forensic]"):
+        # Generic role markers (including [builder-high]/[neon-high]) exempt workers without SYSTEM_MESSAGE.
+        for marker in ("[builder]", "[builder-xhigh]", "[builder-high]", "[neon-high]", "[architect]", "[forensic]"):
             with self.subTest(marker=marker):
                 self.transcript_path.write_text(
                     json.dumps({"step_index": 1, "type": "USER_INPUT", "content": f"@worker {marker}\nTask"}) + "\n",
@@ -618,6 +618,7 @@ class TestGuardsAndCli(RouterTestBase):
         self.assertEqual(loaded_ws.config_warnings, ())
         self.assertEqual(loaded_ws.thresholds.max_inline_doc_edits, 10)
         self.assertEqual(loaded_ws.thresholds.max_inline_doc_batches, 2)
+        self.assertAlmostEqual(loaded_ws.thresholds.gemini_neon_xhigh_floor, 0.35)
 
         mp_example = REPO_ROOT / "examples" / "multi-provider.example.json"
         with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(mp_example)}):

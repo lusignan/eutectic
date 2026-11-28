@@ -1,9 +1,10 @@
 """The Model Alloy Component: 8-stage cognitive-asymmetry & Paired Research Dyad classifier."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
+import re
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from .config import RouterConfig, prose_audit_state_path
@@ -63,6 +64,10 @@ _FORENSIC_TAGS: frozenset[str] = frozenset({
     "[opus]",
     "[forensic]",
 })
+_NEON_HIGH_TAGS: frozenset[str] = frozenset({
+    "[neon-high]",
+    "[builder-high]",
+})
 _NEON_UPGRADE_TAGS: frozenset[str] = frozenset({
     "[neon-kernel]",
     "[neon-research]",
@@ -75,11 +80,28 @@ _NEON_UPGRADE_TAGS: frozenset[str] = frozenset({
 _NEON_EXPLICIT_TAGS: frozenset[str] = _NEON_UPGRADE_TAGS | {"[neon]", "[builder]"}
 _NON_GRUNT_TAGS: frozenset[str] = (
     _NEON_EXPLICIT_TAGS
+    | _NEON_HIGH_TAGS
     | _ARCHITECT_ROLE_TAGS
     | _ARCHITECT_BUILD_TAGS
     | _FORENSIC_TAGS
     | {"[carbon-neon]", "[architect-builder-only]"}
 )
+_EXCL_NON_GRUNT_TAGS: frozenset[str] = _NON_GRUNT_TAGS - {
+    "[carbon-neon]",
+    "[architect-builder-only]",
+}
+_STRICT_PLUMBING_NAME_TOKENS: tuple[str, ...] = ("grunt", "plumb", "monitor", "narrator")
+_IMPERATIVE_BUILD_VERB_RE = re.compile(
+    r"\b(?:implement|refactor|vectorize|vectorise|architect|derive)\b",
+    re.IGNORECASE,
+)
+_TOOL_ONLY_MARKERS: frozenset[str] = frozenset({
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+})
 
 
 @dataclass(frozen=True)
@@ -135,6 +157,25 @@ class RouteExplanation:
         }
 
 
+def _is_pure_commit_worker(nm: str, raw_txt: str, clean_txt: str) -> bool:
+    """Return True for pure git-commit workers even when commit descriptions cite prior refactors/kernels."""
+    is_commit_name = nm in ("commit", "git-commit") or nm.startswith("commit-")
+    if not is_commit_name or any(w in nm for w in _BUILD_NAME_TOKENS):
+        return False
+    if any(k in raw_txt for k in ("git commit", "atomic commit", "stage and commit")):
+        return True
+    return not bool(_IMPERATIVE_BUILD_VERB_RE.search(clean_txt))
+
+
+def _has_substantive_loop_marker(scrubbed_low: str, conf: RouterConfig) -> bool:
+    """Return True when scrubbed text matches non-tool-only coding-loop markers."""
+    return any(
+        m in scrubbed_low
+        for m in conf.carbon_code_loop_markers
+        if m not in _TOOL_ONLY_MARKERS
+    )
+
+
 def is_light_grunt(name: str, brief: str, cfg: RouterConfig | None = None) -> bool:
     """Detect pure mechanical/monitoring/commit/lint tasks suited for Grunt Low / Failover Low."""
     conf = cfg or RouterConfig.default()
@@ -152,7 +193,9 @@ def is_light_grunt(name: str, brief: str, cfg: RouterConfig | None = None) -> bo
         return False
     if any(k in raw_txt for k in conf.plumbing_grunt_keywords):
         return False
-    has_code_verbs = any(k in clean_txt for k in ("implement", "refactor", "architect", "derive"))
+    if _is_pure_commit_worker(nm, raw_txt, clean_txt):
+        return True
+    has_code_verbs = bool(_IMPERATIVE_BUILD_VERB_RE.search(clean_txt))
     if any(g in nm for g in ("lint", "commit")) and not has_code_verbs:
         return True
     return any(k in raw_txt for k in conf.light_grunt_keywords) and not has_code_verbs
@@ -187,14 +230,77 @@ def grunt_model(name: str, brief: str, claude_exhausted: bool, cfg: RouterConfig
     return conf.models.failover_grunt_high if claude_exhausted else conf.models.grunt_high
 
 
+def _is_plumbing_for_builder(name: str, brief: str, conf: RouterConfig) -> bool:
+    """Return True when a worker represents plumbing/mechanical work for Builder tiering."""
+    if is_grunt_task(name, brief, conf):
+        return True
+    if not has_plumbing_only_name(name, conf):
+        return False
+    nm = name.strip().lower()
+    if any(tok in nm for tok in _STRICT_PLUMBING_NAME_TOKENS):
+        return True
+    stripped_brief = strip_code_spans(brief)
+    b_low = f"{name}\n{stripped_brief}".lower()
+    raw_txt = f"{nm}\n{brief}".lower()
+    if _is_pure_commit_worker(nm, raw_txt, b_low):
+        return True
+    scrubbed_low = f"{name}\n{scrub_negated_coding_markers(stripped_brief)}".lower()
+    has_code_signal = (
+        bool(_IMPERATIVE_BUILD_VERB_RE.search(b_low))
+        or any(k in b_low for k in conf.core_code_build_keywords)
+        or any(k in b_low for k in conf.neon_xhigh_keywords)
+        or _has_substantive_loop_marker(scrubbed_low, conf)
+    )
+    return not has_code_signal
+
+
 def is_neon_xhigh_task(name: str, brief: str, cfg: RouterConfig | None = None) -> bool:
-    """Detect numerical/vectorized/modeling builds & 1M empirical research partner tasks."""
+    """Detect Tier A numerical/vectorized/modeling builds & 1M empirical research partner tasks."""
     conf = cfg or RouterConfig.default()
     tags = extract_worker_tags(name, brief)
-    if tags & _NEON_EXPLICIT_TAGS:
+    if tags & _NEON_UPGRADE_TAGS:
         return True
+    if tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"}):
+        return False
+    if _is_plumbing_for_builder(name, brief, conf) and not (tags & _EXCL_NON_GRUNT_TAGS):
+        return False
     b_low = f"{name}\n{strip_code_spans(brief)}".lower()
     return any(k in b_low for k in conf.neon_xhigh_keywords)
+
+
+def is_substantive_builder_task(name: str, brief: str, cfg: RouterConfig | None = None) -> bool:
+    """Detect Tier B substantive code/architecture/research builds eligible for Builder XHigh >= floor."""
+    conf = cfg or RouterConfig.default()
+    tags = extract_worker_tags(name, brief)
+    if (tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"})) and not (tags & _NEON_UPGRADE_TAGS):
+        return False
+    if _is_plumbing_for_builder(name, brief, conf) and not (tags & _EXCL_NON_GRUNT_TAGS):
+        return False
+    if tags & (_NEON_EXPLICIT_TAGS | _ARCHITECT_ROLE_TAGS | _ARCHITECT_BUILD_TAGS | _FORENSIC_TAGS):
+        return True
+    stripped_brief = strip_code_spans(brief)
+    b_low = f"{name}\n{stripped_brief}".lower()
+    scrubbed_low = f"{name}\n{scrub_negated_coding_markers(stripped_brief)}".lower()
+    return (
+        any(k in b_low for k in conf.core_code_build_keywords)
+        or _has_substantive_loop_marker(scrubbed_low, conf)
+        or any(k in b_low for k in conf.carbon_spec_research_audit_keywords)
+    )
+
+
+def _select_neon_tier(name: str, brief: str, conf: RouterConfig, gem_rem: float) -> str:
+    """Select Builder XHigh vs Builder High under the 3-tier 75/25 quota policy."""
+    th = conf.thresholds
+    tags = extract_worker_tags(name, brief)
+    if (tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"})) and not (tags & _NEON_UPGRADE_TAGS):
+        return conf.models.builder_high
+    if _is_plumbing_for_builder(name, brief, conf) and not (tags & _EXCL_NON_GRUNT_TAGS):
+        return conf.models.builder_high
+    if is_neon_xhigh_task(name, brief, conf) and gem_rem >= th.gemini_healthy_specialist_quota:
+        return conf.models.builder_xhigh
+    if is_substantive_builder_task(name, brief, conf) and gem_rem >= th.gemini_neon_xhigh_floor:
+        return conf.models.builder_xhigh
+    return conf.models.builder_high
 
 
 def neon_builder_model(
@@ -210,11 +316,7 @@ def neon_builder_model(
     gem_rem = gemini_remaining_fraction(override=gemini_quota_override)
     if gem_rem < th.gemini_min_fallback_quota and not claude_exhausted:
         return conf.models.grunt_high
-    if is_neon_xhigh_task(name, brief, conf) and gem_rem >= th.gemini_healthy_specialist_quota:
-        return conf.models.builder_xhigh
-    if gem_rem >= th.gemini_neon_xhigh_floor:
-        return conf.models.builder_xhigh
-    return conf.models.builder_high
+    return _select_neon_tier(name, brief, conf, gem_rem)
 
 
 def neon_strict_gemini_model(
@@ -226,9 +328,7 @@ def neon_strict_gemini_model(
     """Select Builder tier without overflowing to Grunt/Failover (for [carbon-neon] exclusivity)."""
     conf = cfg or RouterConfig.default()
     gem_rem = gemini_remaining_fraction(override=gemini_quota_override)
-    if is_neon_xhigh_task(name, brief, conf) or gem_rem >= conf.thresholds.gemini_neon_xhigh_floor:
-        return conf.models.builder_xhigh
-    return conf.models.builder_high
+    return _select_neon_tier(name, brief, conf, gem_rem)
 
 
 def has_plumbing_only_name(name: str, cfg: RouterConfig | None = None) -> bool:
@@ -503,7 +603,18 @@ def _evaluate_swarm_route(
         target_neon = neon_strict_gemini_model(
             w_name, brief, conf, gemini_quota_override=gemini_quota_override
         )
-        if req_lower in neon_xhigh_aliases:
+        demoted_to_high = (
+            bool(worker_tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"}))
+            and not bool(worker_tags & _NEON_UPGRADE_TAGS)
+        ) or (
+            _is_plumbing_for_builder(w_name, brief, conf)
+            and not bool(worker_tags & _EXCL_NON_GRUNT_TAGS)
+        )
+        if (
+            req_lower in neon_xhigh_aliases
+            and not demoted_to_high
+            and gem_rem >= conf.thresholds.gemini_healthy_specialist_quota
+        ):
             return _make(
                 "exclusivity.neon",
                 "[carbon-neon] exclusivity: explicit Builder XHigh request preserved.",
@@ -682,17 +793,53 @@ def _evaluate_swarm_route(
             exhausted_state=exhausted,
         )
 
-    # Stage 5: Explicit Builder requests & dyad/research/kernel upgrades
-    if req_lower in neon_xhigh_aliases and gemini_headroom_ok(
-        conf, gemini_quota_override=gemini_quota_override
-    ):
-        return _make(
-            "neon.explicit_xhigh",
-            "Explicit Builder XHigh request preserved with healthy headroom.",
-            overwrite_model=None,
-            effective_model=conf.models.builder_xhigh,
-            exhausted_state=exhausted,
-        )
+    # Stage 5: Explicit Builder requests & 3-tier dyad/research/kernel/high routing
+    if req_lower in neon_xhigh_aliases:
+        if (
+            (worker_tags & _NEON_HIGH_TAGS)
+            and not (worker_tags & _NEON_UPGRADE_TAGS)
+            and gemini_headroom_ok(
+                conf,
+                conf.thresholds.gemini_min_fallback_quota,
+                gemini_quota_override=gemini_quota_override,
+            )
+        ):
+            overwrite = None if req_lower == conf.models.builder_high.lower() else conf.models.builder_high
+            return _make(
+                "neon.tag_high",
+                "Explicit [builder-high]/[neon-high] worker tag routed to Builder High.",
+                overwrite_model=overwrite,
+                effective_model=conf.models.builder_high,
+                exhausted_state=exhausted,
+            )
+        if gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override):
+            return _make(
+                "neon.explicit_xhigh",
+                "Explicit Builder XHigh request preserved with healthy headroom.",
+                overwrite_model=None,
+                effective_model=conf.models.builder_xhigh,
+                exhausted_state=exhausted,
+            )
+        if gemini_headroom_ok(
+            conf,
+            conf.thresholds.gemini_min_fallback_quota,
+            gemini_quota_override=gemini_quota_override,
+        ):
+            target = neon_builder_model(
+                w_name,
+                brief,
+                conf,
+                claude_exhausted=exhausted,
+                gemini_quota_override=gemini_quota_override,
+            )
+            overwrite = None if req_lower == target.lower() else target
+            return _make(
+                "neon.xhigh_quota_stepdown",
+                f"Explicit Builder XHigh stepped down to {target} under constrained Builder headroom.",
+                overwrite_model=overwrite,
+                effective_model=target,
+                exhausted_state=exhausted,
+            )
 
     if req_lower in neon_high_aliases:
         if (worker_tags & _NEON_UPGRADE_TAGS) and gemini_headroom_ok(
@@ -717,15 +864,72 @@ def _evaluate_swarm_route(
                 exhausted_state=exhausted,
             )
 
-    if (worker_tags & _NEON_EXPLICIT_TAGS) and gemini_headroom_ok(
-        conf, gemini_quota_override=gemini_quota_override
+    if worker_tags & _NEON_UPGRADE_TAGS:
+        if gemini_headroom_ok(
+            conf,
+            conf.thresholds.gemini_healthy_specialist_quota,
+            gemini_quota_override=gemini_quota_override,
+        ):
+            return _make(
+                "neon.tag_xhigh",
+                "Explicit Tier A Builder/dyad/research/kernel worker tag routed to Builder XHigh.",
+                overwrite_model=conf.models.builder_xhigh,
+                exhausted_state=exhausted,
+            )
+        if gemini_headroom_ok(
+            conf,
+            conf.thresholds.gemini_min_fallback_quota,
+            gemini_quota_override=gemini_quota_override,
+        ):
+            return _make(
+                "neon.tag_high_quota_saver",
+                "Explicit Tier A Builder worker tag stepped down to Builder High under constrained Builder headroom.",
+                overwrite_model=conf.models.builder_high,
+                exhausted_state=exhausted,
+            )
+
+    if (worker_tags & _NEON_HIGH_TAGS) and gemini_headroom_ok(
+        conf,
+        conf.thresholds.gemini_min_fallback_quota,
+        gemini_quota_override=gemini_quota_override,
     ):
         return _make(
-            "neon.tag_xhigh",
-            "Explicit Builder/dyad worker tag routed to Builder XHigh.",
-            overwrite_model=conf.models.builder_xhigh,
+            "neon.tag_high",
+            "Explicit [builder-high]/[neon-high] worker tag routed to Builder High.",
+            overwrite_model=conf.models.builder_high,
             exhausted_state=exhausted,
         )
+
+    if worker_tags & {"[builder]", "[neon]"}:
+        if gemini_headroom_ok(
+            conf,
+            conf.thresholds.gemini_neon_xhigh_floor,
+            gemini_quota_override=gemini_quota_override,
+        ) or (
+            is_neon_xhigh_task(w_name, brief, conf)
+            and gemini_headroom_ok(
+                conf,
+                conf.thresholds.gemini_healthy_specialist_quota,
+                gemini_quota_override=gemini_quota_override,
+            )
+        ):
+            return _make(
+                "neon.tag_xhigh",
+                "Explicit Builder worker tag routed to Builder XHigh.",
+                overwrite_model=conf.models.builder_xhigh,
+                exhausted_state=exhausted,
+            )
+        if gemini_headroom_ok(
+            conf,
+            conf.thresholds.gemini_min_fallback_quota,
+            gemini_quota_override=gemini_quota_override,
+        ):
+            return _make(
+                "neon.tag_high_quota_saver",
+                "Explicit Builder worker tag stepped down to Builder High under moderate Builder headroom.",
+                overwrite_model=conf.models.builder_high,
+                exhausted_state=exhausted,
+            )
 
     # Stage 6: Claude Exhaustion Regime
     if exhausted:
@@ -948,10 +1152,9 @@ def explain_swarm_route(
     if is_prose_audit_allowed:
         state[conv_key] = {"count": current_rounds + 1, "ts": cur_now}
         dirty = True
-    elif is_builder_spawn:
-        if current_rounds != 0 or conv_key in state:
-            state[conv_key] = {"count": 0, "ts": cur_now}
-            dirty = True
+    elif is_builder_spawn and (current_rounds != 0 or conv_key in state):
+        state[conv_key] = {"count": 0, "ts": cur_now}
+        dirty = True
 
     if dirty:
         atomic_write_json(prose_audit_state_path(), state)

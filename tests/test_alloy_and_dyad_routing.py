@@ -11,7 +11,15 @@ from unittest import mock
 from tests.helpers import RouterTestBase, swarm_payload
 
 # isort: split
-from model_router import AlloyConfig, RouterConfig, decide, explain_swarm_route, load_config, main
+from model_router import (
+    AlloyConfig,
+    RouterConfig,
+    decide,
+    explain_swarm_route,
+    is_substantive_builder_task,
+    load_config,
+    main,
+)
 
 
 class TestAlloyAndDyadRouting(RouterTestBase):
@@ -201,7 +209,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                     res = decide(
                         swarm_payload("sync-status", doc_grunt_brief, model=req_model, last_input=last_in)
                     )
-                    self.assertEqual(res, {"decision": "allow", "overwrite": {"model": self.models.neon_xhigh}})
+                    self.assertEqual(res, {"decision": "allow", "overwrite": {"model": self.models.neon_high}})
 
                 with mock.patch.dict(
                     os.environ, {"MODEL_ROUTER_GEMINI_QUOTA": "0.03", "AGY_ROUTER_GEMINI_QUOTA": "0.03"}
@@ -214,9 +222,9 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                             last_input=last_in,
                         )
                     )
-                    self.assertIn(
-                        res_low["overwrite"]["model"],
-                        (self.models.neon_xhigh, self.models.neon_high),
+                    self.assertEqual(
+                        res_low,
+                        {"decision": "allow", "overwrite": {"model": self.models.neon_high}},
                     )
 
                 deny_sub = decide(
@@ -337,7 +345,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 self.assertEqual(exp.rule_id, "carbon.explicit_authorized")
                 self.assertIsNone(exp.overwrite_model)
 
-        # Builder XHigh keywords stay on builder_xhigh under moderate Gemini quota (0.15 <= q < 0.20).
+        # Builder XHigh keywords stay on builder_xhigh under moderate Gemini quota (0.15 <= q < 0.35).
         for kw in ("full-repo", "call-graph", "lock-free", "distributed", "benchmark sweep"):
             with self.subTest(xhigh_keyword=kw):
                 exp = explain_swarm_route(
@@ -404,7 +412,20 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 )
                 self.assertTrue(exp_grunt.carbon_neon_exclusive)
                 self.assertEqual(exp_grunt.rule_id, "exclusivity.neon")
-                self.assertEqual(exp_grunt.overwrite_model, self.models.neon_xhigh)
+                self.assertEqual(exp_grunt.overwrite_model, self.models.neon_high)
+
+                exp_build = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "core-builder",
+                        "model": self.models.sonnet_high,
+                        "brief": "Implement schema migration in src/migrations.py.",
+                    },
+                    cfg=cfg,
+                )
+                self.assertTrue(exp_build.carbon_neon_exclusive)
+                self.assertEqual(exp_build.rule_id, "exclusivity.neon")
+                self.assertEqual(exp_build.overwrite_model, self.models.neon_xhigh)
 
                 exp_arch = explain_swarm_route(
                     {
@@ -605,6 +626,278 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 {"action": "add", "name": f"carbon-stateless-{idx}", "model": self.models.carbon, "brief": audit_brief}
             )
             self.assertEqual(exp_stateless.rule_id, "carbon.explicit_authorized")
+
+    def test_three_tier_75_25_builder_quota_boundaries(self) -> None:
+        default_cfg = RouterConfig.default()
+        self.assertAlmostEqual(default_cfg.thresholds.gemini_neon_xhigh_floor, 0.35)
+
+        # Tier C: untagged trivial tweak at high quota (0.95) routes to builder_high.
+        trivial_brief = "Rename constant MAX_RETRIES to MAX_ATTEMPTS in utils.py."
+        self.assertFalse(is_substantive_builder_task("small-tweak", trivial_brief, default_cfg))
+        exp_trivial = explain_swarm_route(
+            {"action": "add", "name": "small-tweak", "brief": trivial_brief},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.95,
+        )
+        self.assertEqual(exp_trivial.rule_id, "default.alloy_classify")
+        self.assertEqual(exp_trivial.overwrite_model, self.models.neon_high)
+
+        # Tier B: standard [builder] tag and untagged core_code_build_keywords at 0.36 -> xhigh, 0.25 -> high.
+        tier_b_cases = (
+            ("tagged-builder", "@tagged-builder [builder]\nUpdate config helper defaults.", "neon.tag_xhigh", "neon.tag_high_quota_saver"),
+            ("service-dev", "Implement schema migration in src/db.py.", "default.alloy_classify", "default.alloy_classify"),
+        )
+        for name, brief, rule_hi, rule_mid in tier_b_cases:
+            with self.subTest(tier_b=name):
+                self.assertTrue(is_substantive_builder_task(name, brief, default_cfg))
+                exp_36 = explain_swarm_route(
+                    {"action": "add", "name": name, "brief": brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.36,
+                )
+                self.assertEqual(exp_36.rule_id, rule_hi)
+                self.assertEqual(exp_36.overwrite_model, self.models.neon_xhigh)
+
+                exp_25 = explain_swarm_route(
+                    {"action": "add", "name": name, "brief": brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.25,
+                )
+                self.assertEqual(exp_25.rule_id, rule_mid)
+                self.assertEqual(exp_25.overwrite_model, self.models.neon_high)
+
+        # Tier A: [builder-xhigh], [neon-dyad], and neon_xhigh_keywords stay on xhigh at 0.25 and step down at 0.10.
+        tier_a_cases = (
+            ("deep-worker", "@deep-worker [builder-xhigh]\nImplement core pipeline updates."),
+            ("dyad-partner", "@dyad-partner [neon-dyad]\nInspect cross-module invariants."),
+            ("kernel-worker", "Implement cholesky quadrature solver in src/solver.py."),
+        )
+        for name, brief in tier_a_cases:
+            with self.subTest(tier_a=name):
+                exp_25 = explain_swarm_route(
+                    {"action": "add", "name": name, "brief": brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.25,
+                )
+                self.assertEqual(exp_25.overwrite_model, self.models.neon_xhigh)
+
+                exp_10 = explain_swarm_route(
+                    {"action": "add", "name": name, "brief": brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.10,
+                )
+                self.assertEqual(exp_10.overwrite_model, self.models.neon_high)
+
+        # Explicit neon_xhigh below 0.15 (>= 0.05) steps down cleanly inside Stage 5 rather than falling into Stage 8.
+        exp_explicit_stepdown = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "kernel-worker",
+                "model": self.models.neon_xhigh,
+                "brief": "Implement cholesky quadrature solver in src/solver.py.",
+            },
+            claude_quota_override=0.60,
+            gemini_quota_override=0.10,
+        )
+        self.assertEqual(exp_explicit_stepdown.rule_id, "neon.xhigh_quota_stepdown")
+        self.assertEqual(exp_explicit_stepdown.overwrite_model, self.models.neon_high)
+
+    def test_explicit_builder_high_and_neon_high_tags_route_to_neon_high(self) -> None:
+        for tag in ("[builder-high]", "[neon-high]"):
+            brief = f"@helper {tag}\nImplement parser in src/parser.py."
+            self.assertFalse(is_substantive_builder_task("helper", brief))
+            for req_model in ("", self.models.sonnet_high, self.models.neon_xhigh):
+                with self.subTest(tag=tag, req_model=req_model):
+                    exp = explain_swarm_route(
+                        {"action": "add", "name": "helper", "model": req_model, "brief": brief},
+                        claude_quota_override=0.60,
+                        gemini_quota_override=0.95,
+                    )
+                    self.assertEqual(exp.rule_id, "neon.tag_high")
+                    self.assertEqual(exp.overwrite_model, self.models.neon_high)
+
+        # Explicit [builder-high] on plumbing text is not intercepted by Stage 3 grunt heuristics.
+        exp_doc_high = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "doc-helper",
+                "brief": "@doc-helper [builder-high]\nUpdate STATUS.md with release notes.",
+            },
+            claude_quota_override=0.60,
+            gemini_quota_override=0.95,
+        )
+        self.assertEqual(exp_doc_high.rule_id, "neon.tag_high")
+        self.assertEqual(exp_doc_high.overwrite_model, self.models.neon_high)
+
+    def test_exclusivity_plumbing_routes_to_neon_high_while_substantive_build_respects_floor(self) -> None:
+        excl_turn = "[architect-builder-only] Keep all workers strictly on Architect and Builder."
+
+        # Explicit model=neon_xhigh on a [grunt] worker under exclusivity steps down to neon_high.
+        exp_grunt_xhigh = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "grunt-verify",
+                "model": self.models.neon_xhigh,
+                "brief": "@grunt-verify [grunt]\nRun compileall and unittest suite on frozen build.",
+            },
+            last_input=excl_turn,
+            gemini_quota_override=0.93,
+        )
+        self.assertTrue(exp_grunt_xhigh.carbon_neon_exclusive)
+        self.assertEqual(exp_grunt_xhigh.rule_id, "exclusivity.neon")
+        self.assertEqual(exp_grunt_xhigh.overwrite_model, self.models.neon_high)
+
+        # Substantive [builder] task under exclusivity routes to neon_xhigh at 0.93 and neon_high at 0.25.
+        build_brief = "@neon-builder [builder]\nImplement schema migration in src/migrations.py."
+        exp_build_93 = explain_swarm_route(
+            {"action": "add", "name": "neon-builder", "brief": build_brief},
+            last_input=excl_turn,
+            gemini_quota_override=0.93,
+        )
+        self.assertTrue(exp_build_93.carbon_neon_exclusive)
+        self.assertEqual(exp_build_93.rule_id, "exclusivity.neon")
+        self.assertEqual(exp_build_93.overwrite_model, self.models.neon_xhigh)
+
+        exp_build_25 = explain_swarm_route(
+            {"action": "add", "name": "neon-builder", "brief": build_brief},
+            last_input=excl_turn,
+            gemini_quota_override=0.25,
+        )
+        self.assertTrue(exp_build_25.carbon_neon_exclusive)
+        self.assertEqual(exp_build_25.rule_id, "exclusivity.neon")
+        self.assertEqual(exp_build_25.overwrite_model, self.models.neon_high)
+
+        # Tier A dyad under exclusivity stays on neon_xhigh at 0.25 and steps down at 0.10.
+        dyad_brief = "@neon-dyad [builder-dyad]\nRun full-repo call-graph audit."
+        exp_dyad_25 = explain_swarm_route(
+            {"action": "add", "name": "neon-dyad", "brief": dyad_brief},
+            last_input=excl_turn,
+            gemini_quota_override=0.25,
+        )
+        self.assertEqual(exp_dyad_25.overwrite_model, self.models.neon_xhigh)
+
+        exp_dyad_10 = explain_swarm_route(
+            {"action": "add", "name": "neon-dyad", "brief": dyad_brief},
+            last_input=excl_turn,
+            gemini_quota_override=0.10,
+        )
+        self.assertEqual(exp_dyad_10.overwrite_model, self.models.neon_high)
+
+    def test_plumbing_name_tokens_with_core_code_keywords_stay_tier_b_while_verifiers_and_docs_stay_tier_c(
+        self,
+    ) -> None:
+        excl_turn = "[architect-builder-only] Keep all workers strictly on Architect and Builder."
+
+        # Core code builders whose names include plumbing tokens stay Tier B neon_xhigh at q=0.95.
+        core_cases = (
+            ("sync-engine", "Build state machine and concurrency dispatcher in src/sync_engine.py."),
+            ("sync-worker", "Optimize polars join pipeline in src/sync_worker.py."),
+            ("schema-registry", "Add schema migration and serializer in src/registry.py."),
+            ("auth-guard", "Write middleware concurrency parser in src/auth_guard.py."),
+        )
+        for name, brief in core_cases:
+            with self.subTest(core_builder=name):
+                self.assertTrue(is_substantive_builder_task(name, brief))
+                exp_norm = explain_swarm_route(
+                    {"action": "add", "name": name, "brief": brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.95,
+                )
+                self.assertEqual(exp_norm.overwrite_model, self.models.neon_xhigh)
+
+                exp_excl = explain_swarm_route(
+                    {"action": "add", "name": name, "model": self.models.neon_xhigh, "brief": brief},
+                    last_input=excl_turn,
+                    gemini_quota_override=0.95,
+                )
+                self.assertEqual(exp_excl.rule_id, "exclusivity.neon")
+                self.assertIsNone(exp_excl.overwrite_model)
+                self.assertEqual(exp_excl.effective_model, self.models.neon_xhigh)
+
+        # Workspace custom core_code_build_keywords also keep sync-* core builders on Tier B neon_xhigh.
+        custom_cfg_file = self.tmp_dir / "custom_core_kw.json"
+        custom_cfg_file.write_text(
+            json.dumps({"core_code_build_keywords": ["pricing_engine.py"]}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(custom_cfg_file)}):
+            custom_cfg = load_config()
+        exp_custom = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "sync-pricing",
+                "brief": "Update pricing_engine.py fee calculation rules.",
+            },
+            cfg=custom_cfg,
+            claude_quota_override=0.60,
+            gemini_quota_override=0.95,
+        )
+        self.assertEqual(exp_custom.overwrite_model, self.models.neon_xhigh)
+
+        # Read-only verifiers and doc updaters citing negated or bare edit_file/write_file stay Tier C neon_high.
+        ro_and_doc_cases = (
+            (
+                "verify-ro",
+                "Run compileall and unittest discover on frozen checkout. Do NOT call edit_file or write_file.",
+            ),
+            (
+                "pytest-ro",
+                "Run verification checks on frozen checkout. Do NOT call edit_file or write_file.",
+            ),
+            (
+                "doc-updater",
+                "Update docs/ARCHITECTURE.md using edit_file.",
+            ),
+        )
+        for name, brief in ro_and_doc_cases:
+            for req_model in ("", self.models.neon_xhigh):
+                with self.subTest(tier_c=name, req_model=req_model):
+                    self.assertFalse(is_substantive_builder_task(name, brief))
+                    exp_excl = explain_swarm_route(
+                        {"action": "add", "name": name, "model": req_model, "brief": brief},
+                        last_input=excl_turn,
+                        gemini_quota_override=0.95,
+                    )
+                    self.assertEqual(exp_excl.rule_id, "exclusivity.neon")
+                    self.assertEqual(exp_excl.overwrite_model, self.models.neon_high)
+
+    def test_commit_export_exclusivity_plumbing_and_stage5_upgrade_tag_stepdown(self) -> None:
+        excl_turn = "[architect-builder-only] Keep all workers strictly on Architect and Builder."
+
+        # Commit and HTML/CSV export workers stay strict Tier C neon_high under exclusivity even with model=neon_xhigh.
+        plumbing_cases = (
+            ("commit-release", "Commit the refactored kalman solver changes."),
+            ("commit-step", "Stage modified files from kalman refactor and git commit."),
+            ("export-csv", "Generate CSV summary and HTML tables from results.parquet."),
+            ("html-report", "Write HTML dashboard and CSV metrics using write_file."),
+        )
+        for name, brief in plumbing_cases:
+            for req_model in ("", self.models.neon_xhigh):
+                with self.subTest(plumbing=name, req_model=req_model):
+                    exp_excl = explain_swarm_route(
+                        {"action": "add", "name": name, "model": req_model, "brief": brief},
+                        last_input=excl_turn,
+                        gemini_quota_override=0.95,
+                    )
+                    self.assertEqual(exp_excl.rule_id, "exclusivity.neon")
+                    self.assertEqual(exp_excl.overwrite_model, self.models.neon_high)
+
+        # Stage 5 symmetric step-down for _NEON_UPGRADE_TAGS at 0.05 <= q < 0.15 across sonnet_high and gpt-4o.
+        for tag in ("[builder-xhigh]", "[neon-dyad]"):
+            for req_model in (self.models.sonnet_high, "gpt-4o"):
+                with self.subTest(tag=tag, req_model=req_model):
+                    exp_stepdown = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "deep-worker",
+                            "model": req_model,
+                            "brief": f"@deep-worker {tag}\nRun full-repo call-graph ablation.",
+                        },
+                        claude_quota_override=0.60,
+                        gemini_quota_override=0.10,
+                    )
+                    self.assertEqual(exp_stepdown.rule_id, "neon.tag_high_quota_saver")
+                    self.assertEqual(exp_stepdown.overwrite_model, self.models.neon_high)
 
 
 if __name__ == "__main__":

@@ -369,7 +369,7 @@ class TestTagAndNegationSafety(RouterTestBase):
                 )
                 self.assertEqual(exp_grunt.rule_id, "exclusivity.neon")
                 self.assertTrue(exp_grunt.carbon_neon_exclusive)
-                self.assertEqual(exp_grunt.overwrite_model, self.models.neon_xhigh)
+                self.assertEqual(exp_grunt.overwrite_model, self.models.neon_high)
 
         # Worker header [architect-builder-only] also enforces exclusivity.
         exp_hdr_excl = explain_swarm_route(
@@ -381,7 +381,7 @@ class TestTagAndNegationSafety(RouterTestBase):
             }
         )
         self.assertEqual(exp_hdr_excl.rule_id, "exclusivity.neon")
-        self.assertEqual(exp_hdr_excl.overwrite_model, self.models.neon_xhigh)
+        self.assertEqual(exp_hdr_excl.overwrite_model, self.models.neon_high)
 
         # Backticked generic exclusivity phrase does not trigger exclusivity.
         res_quoted = decide(
