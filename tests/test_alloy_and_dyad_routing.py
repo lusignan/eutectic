@@ -19,6 +19,7 @@ from model_router import (
     is_substantive_builder_task,
     load_config,
     main,
+    opus_authorized,
 )
 
 
@@ -564,26 +565,72 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         audit_brief = "@carbon-audit [architect]\nAdversarial audit of causal spec; do NOT call edit_file."
         build_brief = "@neon-builder [builder]\nImplement vectorized Kalman filter in src/filter.py."
 
-        # Normal mode: rounds 1 and 2 allowed on Carbon; round 3 redirected to Neon XHigh.
-        conv = "conv-prose-normal"
-        r1 = decide(swarm_payload("carbon-audit-1", audit_brief, model=self.models.carbon, conv_id=conv))
-        r2 = decide(swarm_payload("carbon-audit-2", audit_brief, model=self.models.carbon, conv_id=conv))
-        self.assertEqual(r1, {"decision": "allow"})
-        self.assertEqual(r2, {"decision": "allow"})
+        # Healthy normal mode (antigravity & multi-provider): rounds 1-2 allowed on Architect,
+        # rounds 3-4 overflow to Forensic (non-Builder does not reset counter), and an intervening
+        # Builder spawn resets count=0 so Architect is allowed again.
+        for preset in ("antigravity", "multi-provider"):
+            with self.subTest(healthy_preset=preset):
+                cfg = RouterConfig.default(preset)
+                conv = f"conv-prose-healthy-{preset}"
+                r1 = decide(
+                    swarm_payload("arch-audit-1", audit_brief, model=cfg.models.architect, conv_id=conv),
+                    cfg=cfg,
+                )
+                r2 = decide(
+                    swarm_payload("arch-audit-2", audit_brief, model=cfg.models.architect, conv_id=conv),
+                    cfg=cfg,
+                )
+                self.assertEqual(r1, {"decision": "allow"})
+                self.assertEqual(r2, {"decision": "allow"})
 
-        exp3 = explain_swarm_route(
-            {"action": "add", "name": "carbon-audit-3", "model": self.models.carbon, "brief": audit_brief},
-            conv_id=conv,
+                exp3 = explain_swarm_route(
+                    {"action": "add", "name": "arch-audit-3", "model": cfg.models.architect, "brief": audit_brief},
+                    cfg=cfg,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp3.rule_id, "carbon.prose_audit_cap_redirect")
+                self.assertEqual(exp3.overwrite_model, cfg.models.forensic)
+                self.assertEqual(exp3.effective_model, cfg.models.forensic)
+                self.assertIn("max_prose_audit_rounds=2", exp3.reason)
+
+                # Round 4 stays on Forensic (non-Builder overflow does not reset the counter).
+                exp4 = explain_swarm_route(
+                    {"action": "add", "name": "arch-audit-4", "model": cfg.models.architect, "brief": audit_brief},
+                    cfg=cfg,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp4.rule_id, "carbon.prose_audit_cap_redirect")
+                self.assertEqual(exp4.overwrite_model, cfg.models.forensic)
+                self.assertEqual(exp4.effective_model, cfg.models.forensic)
+
+                # Intervening Builder spawn resets the counter so next Architect audit is allowed again.
+                rb = decide(
+                    swarm_payload("builder-impl", build_brief, model=cfg.models.builder_xhigh, conv_id=conv),
+                    cfg=cfg,
+                )
+                self.assertEqual(rb, {"decision": "allow"})
+                r_after = decide(
+                    swarm_payload("arch-audit-5", audit_brief, model=cfg.models.architect, conv_id=conv),
+                    cfg=cfg,
+                )
+                self.assertEqual(r_after, {"decision": "allow"})
+
+        # Exhausted third-party mode (claude_quota_override=0.0): round 3 redirects to Builder XHigh.
+        conv_exh = "conv-prose-exhausted"
+        for idx in (1, 2):
+            exp_ok = explain_swarm_route(
+                {"action": "add", "name": f"carbon-ex-{idx}", "model": self.models.carbon, "brief": audit_brief},
+                claude_quota_override=0.0,
+                conv_id=conv_exh,
+            )
+            self.assertEqual(exp_ok.rule_id, "carbon.explicit_authorized")
+        exp_exh3 = explain_swarm_route(
+            {"action": "add", "name": "carbon-ex-3", "model": self.models.carbon, "brief": audit_brief},
+            claude_quota_override=0.0,
+            conv_id=conv_exh,
         )
-        self.assertEqual(exp3.rule_id, "carbon.prose_audit_cap_redirect")
-        self.assertEqual(exp3.overwrite_model, self.models.neon_xhigh)
-        self.assertIn("max_prose_audit_rounds=2", exp3.reason)
-
-        # Intervening Builder spawn resets the counter so next Architect audit is allowed again.
-        rb = decide(swarm_payload("neon-builder", build_brief, model=self.models.neon_xhigh, conv_id=conv))
-        self.assertEqual(rb, {"decision": "allow"})
-        r_after = decide(swarm_payload("carbon-audit-4", audit_brief, model=self.models.carbon, conv_id=conv))
-        self.assertEqual(r_after, {"decision": "allow"})
+        self.assertEqual(exp_exh3.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp_exh3.overwrite_model, self.models.neon_xhigh)
 
         # [carbon-neon] exclusivity mode also enforces cap at round 3 and redirects to strict Neon.
         conv_excl = "conv-prose-excl"
@@ -604,6 +651,24 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         self.assertEqual(exp_excl3.rule_id, "carbon.prose_audit_cap_redirect")
         self.assertEqual(exp_excl3.overwrite_model, self.models.neon_xhigh)
 
+        # claude-code preset (architect == forensic == "opus"): round 3 redirects to Builder ("sonnet").
+        cc_cfg = RouterConfig.default("claude-code")
+        conv_cc = "conv-prose-claude-code"
+        for idx in (1, 2):
+            exp_cc_ok = explain_swarm_route(
+                {"action": "add", "name": f"cc-audit-{idx}", "model": "opus", "brief": audit_brief},
+                cfg=cc_cfg,
+                conv_id=conv_cc,
+            )
+            self.assertEqual(exp_cc_ok.rule_id, "carbon.explicit_authorized")
+        exp_cc3 = explain_swarm_route(
+            {"action": "add", "name": "cc-audit-3", "model": "opus", "brief": audit_brief},
+            cfg=cc_cfg,
+            conv_id=conv_cc,
+        )
+        self.assertEqual(exp_cc3.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp_cc3.overwrite_model, "sonnet")
+
         # JSON thresholds.max_prose_audit_rounds override works (cap=1 redirects on 2nd consecutive audit).
         cfg_file = self.tmp_dir / "prose_cap_1.json"
         cfg_file.write_text(json.dumps({"thresholds": {"max_prose_audit_rounds": 1}}), encoding="utf-8")
@@ -617,7 +682,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         )
         self.assertEqual(
             decide(swarm_payload("carbon-c2", audit_brief, model=self.models.carbon, conv_id=conv_cap1), cfg=cfg1),
-            {"decision": "allow", "overwrite": {"model": self.models.neon_xhigh}},
+            {"decision": "allow", "overwrite": {"model": self.models.forensic}},
         )
 
         # Stateless explain_swarm_route (no conv_id / transcript_path) does not trigger cap across repeated calls.
@@ -898,6 +963,469 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                     )
                     self.assertEqual(exp_stepdown.rule_id, "neon.tag_high_quota_saver")
                     self.assertEqual(exp_stepdown.overwrite_model, self.models.neon_high)
+
+    def test_exhausted_third_party_auditors_failover_to_architect_while_coders_failover_to_builder(
+        self,
+    ) -> None:
+        forensic_audit_brief = (
+            "@fable-audit [forensic]\n"
+            "Perform adversarial gate audit of calibration residuals; do NOT call edit_file."
+        )
+        gpt_audit_brief = (
+            "Gate audit of posterior tail invariants and subgroup residuals; do NOT call edit_file."
+        )
+        root_cause_brief = (
+            "@bug-hunter [forensic]\n"
+            "Find root cause of intermittent NaN gradient in pipeline.py."
+        )
+        coding_brief = "Implement vectorized Kalman filter in src/solver.py."
+
+        for preset in ("antigravity", "multi-provider"):
+            with self.subTest(preset=preset):
+                cfg = RouterConfig.default(preset)
+
+                # Exhausted @fable-audit [forensic] (model=forensic/opus) fails over to Architect.
+                exp_fable = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "fable-audit",
+                        "model": cfg.models.forensic,
+                        "brief": forensic_audit_brief,
+                    },
+                    cfg=cfg,
+                    claude_quota_override=0.0,
+                    gemini_quota_override=0.90,
+                )
+                self.assertEqual(exp_fable.rule_id, "claude.exhausted_failover")
+                self.assertTrue(exp_fable.claude_exhausted)
+                self.assertEqual(exp_fable.overwrite_model, cfg.models.architect)
+
+                # Omitted-model [forensic] root-cause worker fails over to Architect when exhausted.
+                exp_omitted = explain_swarm_route(
+                    {"action": "add", "name": "bug-hunter", "model": "", "brief": root_cause_brief},
+                    cfg=cfg,
+                    claude_quota_override=0.0,
+                    gemini_quota_override=0.90,
+                )
+                self.assertEqual(exp_omitted.rule_id, "claude.exhausted_failover")
+                self.assertTrue(exp_omitted.claude_exhausted)
+                self.assertEqual(exp_omitted.overwrite_model, cfg.models.architect)
+
+                # Exhausted @astra-audit (model=gpt-oss-120b-medium, gate audit prose) fails over to Architect
+                # via both Stage 6 (claude_quota=0.0) and Stage 7 (MODEL_ROUTER_GPT_QUOTA=0.0).
+                exp_astra_s6 = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "astra-audit",
+                        "model": "gpt-oss-120b-medium",
+                        "brief": gpt_audit_brief,
+                    },
+                    cfg=cfg,
+                    claude_quota_override=0.0,
+                    gemini_quota_override=0.90,
+                )
+                self.assertEqual(exp_astra_s6.rule_id, "claude.exhausted_failover")
+                self.assertEqual(exp_astra_s6.overwrite_model, cfg.models.architect)
+
+                with mock.patch.dict(os.environ, {"MODEL_ROUTER_GPT_QUOTA": "0.0"}):
+                    exp_astra_s7 = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "astra-audit",
+                            "model": "gpt-oss-120b-medium",
+                            "brief": gpt_audit_brief,
+                        },
+                        cfg=cfg,
+                        gemini_quota_override=0.90,
+                    )
+                    self.assertEqual(exp_astra_s7.rule_id, "claude.exhausted_failover")
+                    self.assertEqual(exp_astra_s7.overwrite_model, cfg.models.architect)
+
+                    # Coding solver-dev still fails over to Builder XHigh (Stage 6 & Stage 7).
+                    exp_code_gpt = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "solver-dev",
+                            "model": "gpt-oss-120b-medium",
+                            "brief": coding_brief,
+                        },
+                        cfg=cfg,
+                        gemini_quota_override=0.90,
+                    )
+                    self.assertEqual(exp_code_gpt.rule_id, "claude.exhausted_failover")
+                    self.assertEqual(exp_code_gpt.overwrite_model, cfg.models.builder_xhigh)
+
+                exp_code_opus = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "solver-dev",
+                        "model": cfg.models.forensic,
+                        "brief": coding_brief,
+                    },
+                    cfg=cfg,
+                    claude_quota_override=0.0,
+                    gemini_quota_override=0.90,
+                )
+                self.assertEqual(exp_code_opus.rule_id, "claude.exhausted_failover")
+                self.assertEqual(exp_code_opus.overwrite_model, cfg.models.builder_xhigh)
+
+                # 3rd consecutive exhausted @astra-audit is capped via max_prose_audit_rounds -> Builder XHigh.
+                conv_gpt = f"conv-astra-gpt-{preset}"
+                with mock.patch.dict(os.environ, {"MODEL_ROUTER_GPT_QUOTA": "0.0"}):
+                    for idx in (1, 2):
+                        exp_r = explain_swarm_route(
+                            {
+                                "action": "add",
+                                "name": f"astra-audit-{idx}",
+                                "model": "gpt-oss-120b-medium",
+                                "brief": gpt_audit_brief,
+                            },
+                            cfg=cfg,
+                            gemini_quota_override=0.90,
+                            conv_id=conv_gpt,
+                        )
+                        self.assertEqual(exp_r.rule_id, "claude.exhausted_failover")
+                        self.assertEqual(exp_r.overwrite_model, cfg.models.architect)
+
+                    exp_r3 = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "astra-audit-3",
+                            "model": "gpt-oss-120b-medium",
+                            "brief": gpt_audit_brief,
+                        },
+                        cfg=cfg,
+                        gemini_quota_override=0.90,
+                        conv_id=conv_gpt,
+                    )
+                    self.assertEqual(exp_r3.rule_id, "carbon.prose_audit_cap_redirect")
+                    self.assertEqual(exp_r3.overwrite_model, cfg.models.builder_xhigh)
+
+        # Low Gemini headroom (< 15%) prevents exhausted forensic failover from burning scarce Architect quota.
+        exp_low_gem = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "fable-audit",
+                "model": self.models.opus,
+                "brief": forensic_audit_brief,
+            },
+            claude_quota_override=0.0,
+            gemini_quota_override=0.10,
+        )
+        self.assertEqual(exp_low_gem.rule_id, "claude.exhausted_failover")
+        self.assertEqual(exp_low_gem.overwrite_model, self.models.neon_high)
+
+    def test_cross_audit_and_triad_audit_routing_across_regimes(self) -> None:
+        excl_turn = "[architect-builder-only] Lock workers strictly to Architect and Builder."
+
+        for tag in ("[cross-audit]", "[triad-audit]"):
+            audit_brief = f"@reviewer {tag}\nAudit diff and calibration invariants; do NOT call edit_file."
+            loop_brief = f"@patch-builder {tag}\nApply patch 2 and call edit_file on src/filter.py."
+
+            for preset in ("antigravity", "multi-provider"):
+                cfg = RouterConfig.default(preset)
+                with self.subTest(tag=tag, preset=preset):
+                    # Healthy mode: omitted or Architect model routes to Forensic; explicit Forensic passes through.
+                    exp_omitted = explain_swarm_route(
+                        {"action": "add", "name": "reviewer", "model": "", "brief": audit_brief},
+                        cfg=cfg,
+                        claude_quota_override=0.60,
+                        gemini_quota_override=0.90,
+                    )
+                    self.assertEqual(exp_omitted.rule_id, "cross_audit.forensic")
+                    self.assertEqual(exp_omitted.overwrite_model, cfg.models.forensic)
+                    self.assertEqual(exp_omitted.effective_model, cfg.models.forensic)
+                    self.assertFalse(exp_omitted.claude_exhausted)
+
+                    exp_from_arch = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "reviewer",
+                            "model": cfg.models.architect,
+                            "brief": audit_brief,
+                        },
+                        cfg=cfg,
+                        claude_quota_override=0.60,
+                        gemini_quota_override=0.90,
+                    )
+                    self.assertEqual(exp_from_arch.rule_id, "cross_audit.forensic")
+                    self.assertEqual(exp_from_arch.overwrite_model, cfg.models.forensic)
+
+                    exp_explicit_forensic = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "reviewer",
+                            "model": cfg.models.forensic,
+                            "brief": audit_brief,
+                        },
+                        cfg=cfg,
+                        claude_quota_override=0.60,
+                        gemini_quota_override=0.90,
+                    )
+                    self.assertEqual(exp_explicit_forensic.rule_id, "cross_audit.forensic")
+                    self.assertIsNone(exp_explicit_forensic.overwrite_model)
+                    self.assertEqual(exp_explicit_forensic.effective_model, cfg.models.forensic)
+
+                    # Exhausted mode: falls back to Architect dyad reviewer and honors max_prose_audit_rounds.
+                    conv_cross = f"conv-cross-{tag}-{preset}"
+                    exp_ex1 = explain_swarm_route(
+                        {"action": "add", "name": "reviewer-1", "model": "", "brief": audit_brief},
+                        cfg=cfg,
+                        claude_quota_override=0.0,
+                        gemini_quota_override=0.90,
+                        conv_id=conv_cross,
+                    )
+                    self.assertEqual(exp_ex1.rule_id, "cross_audit.dyad_fallback")
+                    self.assertTrue(exp_ex1.claude_exhausted)
+                    self.assertEqual(exp_ex1.overwrite_model, cfg.models.architect)
+
+                    exp_ex2 = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "reviewer-2",
+                            "model": cfg.models.architect,
+                            "brief": audit_brief,
+                        },
+                        cfg=cfg,
+                        claude_quota_override=0.0,
+                        gemini_quota_override=0.90,
+                        conv_id=conv_cross,
+                    )
+                    self.assertEqual(exp_ex2.rule_id, "cross_audit.dyad_fallback")
+                    self.assertIsNone(exp_ex2.overwrite_model)
+                    self.assertEqual(exp_ex2.effective_model, cfg.models.architect)
+
+                    exp_ex3 = explain_swarm_route(
+                        {"action": "add", "name": "reviewer-3", "model": "", "brief": audit_brief},
+                        cfg=cfg,
+                        claude_quota_override=0.0,
+                        gemini_quota_override=0.90,
+                        conv_id=conv_cross,
+                    )
+                    self.assertEqual(exp_ex3.rule_id, "carbon.prose_audit_cap_redirect")
+                    self.assertEqual(exp_ex3.overwrite_model, cfg.models.builder_xhigh)
+
+                    # [architect-builder-only] exclusivity locks [cross-audit]/[triad-audit] to Architect.
+                    exp_excl = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "reviewer",
+                            "model": cfg.models.forensic,
+                            "brief": audit_brief,
+                        },
+                        last_input=excl_turn,
+                        cfg=cfg,
+                        gemini_quota_override=0.90,
+                    )
+                    self.assertTrue(exp_excl.carbon_neon_exclusive)
+                    self.assertEqual(exp_excl.rule_id, "exclusivity.carbon")
+                    self.assertEqual(exp_excl.overwrite_model, cfg.models.architect)
+
+                    # Coding loop on [cross-audit]/[triad-audit] redirects to Builder.
+                    exp_loop = explain_swarm_route(
+                        {"action": "add", "name": "patch-builder", "model": "", "brief": loop_brief},
+                        cfg=cfg,
+                        claude_quota_override=0.60,
+                        gemini_quota_override=0.90,
+                    )
+                    self.assertEqual(exp_loop.rule_id, "carbon.coding_loop_redirect")
+                    self.assertEqual(exp_loop.overwrite_model, cfg.models.builder_xhigh)
+
+                    exp_loop_same = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "patch-builder",
+                            "model": cfg.models.builder_xhigh,
+                            "brief": loop_brief,
+                        },
+                        cfg=cfg,
+                        claude_quota_override=0.60,
+                        gemini_quota_override=0.90,
+                    )
+                    self.assertEqual(exp_loop_same.rule_id, "carbon.coding_loop_redirect")
+                    self.assertIsNone(exp_loop_same.overwrite_model)
+                    self.assertEqual(exp_loop_same.effective_model, cfg.models.builder_xhigh)
+
+    def test_forensic_coding_loops_and_plumbing_redirect_to_builder_across_stages(self) -> None:
+        coding_cases = (
+            ("patch-builder", "@patch-builder [forensic]\nApply patch 2 and call edit_file on src/filter.py."),
+            ("patch-builder", "@patch-builder [opus]\nApply patch 2 and call edit_file on src/filter.py."),
+            ("patch-builder", "Find root cause and apply patch 2 via edit_file on src/filter.py."),
+        )
+        plumbing_cases = (
+            ("sync-status", "@sync-status [forensic]\nUpdate STATUS.md with calibration summary."),
+            ("sync-status", "@sync-status [opus]\nUpdate STATUS.md with calibration summary."),
+            ("helper", "Run pytest and compileall to check root cause."),
+        )
+
+        for preset in ("antigravity", "multi-provider", "claude-code"):
+            cfg = RouterConfig.default(preset)
+            for name, brief in coding_cases:
+                self.assertFalse(opus_authorized(name, brief, cfg))
+                for claude_q in (0.60, 0.0):
+                    for stage, req_model in (
+                        ("stage2-argon", "gemini-4-argon-high"),
+                        ("stage4or7-forensic", cfg.models.forensic),
+                        ("stage8-omitted", ""),
+                    ):
+                        with self.subTest(preset=preset, name=name, stage=stage, claude_q=claude_q):
+                            exp = explain_swarm_route(
+                                {"action": "add", "name": name, "model": req_model, "brief": brief},
+                                cfg=cfg,
+                                claude_quota_override=claude_q,
+                                gemini_quota_override=0.90,
+                            )
+                            self.assertEqual(exp.effective_model, cfg.models.builder_xhigh)
+                            self.assertNotEqual(exp.rule_id, "opus.gated")
+
+            for name, brief in plumbing_cases:
+                self.assertFalse(opus_authorized(name, brief, cfg))
+                for claude_q in (0.60, 0.0):
+                    for req_model in ("gemini-4-argon-high", cfg.models.forensic, ""):
+                        with self.subTest(
+                            preset=preset, plumbing=name, req_model=req_model, claude_q=claude_q
+                        ):
+                            exp = explain_swarm_route(
+                                {"action": "add", "name": name, "model": req_model, "brief": brief},
+                                cfg=cfg,
+                                claude_quota_override=claude_q,
+                                gemini_quota_override=0.90,
+                            )
+                            self.assertNotEqual(exp.rule_id, "opus.gated")
+                            self.assertNotEqual(exp.effective_model, cfg.models.forensic)
+                            self.assertNotEqual(exp.effective_model, cfg.models.architect)
+
+    def test_claude_code_prose_audit_cap_forensic_cross_audit_grunt_no_reset_and_dyad_overwrite(
+        self,
+    ) -> None:
+        cc_cfg = RouterConfig.default("claude-code")
+        cross_brief = "@reviewer [cross-audit]\nAudit diff and calibration invariants; do NOT call edit_file."
+        forensic_tag_brief = "@bug-hunter [forensic]\nFind root cause of intermittent NaN gradient in pipeline.py."
+        short_rc_brief = "Find root cause of intermittent NaN gradient in pipeline.py."
+        grunt_brief = "@grunt-verify [grunt]\nRun compileall and unittest suite on frozen checkout."
+        untagged_grunt_brief = "Run pytest and compileall on frozen checkout."
+        builder_brief = "@core-builder [builder]\nImplement schema parser in src/parser.py."
+
+        # 1. claude-code [cross-audit]: rounds 1-2 on opus, intervening [grunt] on sonnet does NOT reset,
+        # round 3 redirects to sonnet, intervening [builder] resets count so opus is allowed again.
+        conv_cross = "conv-cc-cross-cap"
+        for idx in (1, 2):
+            exp_ok = explain_swarm_route(
+                {"action": "add", "name": f"reviewer-{idx}", "model": "", "brief": cross_brief},
+                cfg=cc_cfg,
+                claude_quota_override=0.60,
+                conv_id=conv_cross,
+            )
+            self.assertEqual(exp_ok.rule_id, "cross_audit.forensic")
+            self.assertEqual(exp_ok.effective_model, "opus")
+
+        exp_grunt = explain_swarm_route(
+            {"action": "add", "name": "grunt-verify", "model": "sonnet", "brief": grunt_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_cross,
+        )
+        self.assertEqual(exp_grunt.rule_id, "grunt.explicit_tag")
+        self.assertEqual(exp_grunt.effective_model, "sonnet")
+
+        exp_cross3 = explain_swarm_route(
+            {"action": "add", "name": "reviewer-3", "model": "opus", "brief": cross_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_cross,
+        )
+        self.assertEqual(exp_cross3.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp_cross3.overwrite_model, "sonnet")
+        self.assertEqual(exp_cross3.effective_model, "sonnet")
+
+        exp_build = explain_swarm_route(
+            {"action": "add", "name": "core-builder", "model": "sonnet", "brief": builder_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_cross,
+        )
+        self.assertEqual(exp_build.effective_model, "sonnet")
+        exp_after = explain_swarm_route(
+            {"action": "add", "name": "reviewer-4", "model": "", "brief": cross_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_cross,
+        )
+        self.assertEqual(exp_after.rule_id, "cross_audit.forensic")
+        self.assertEqual(exp_after.effective_model, "opus")
+
+        # 2. claude-code Stage 8 [forensic] + Stage 4 opus.gated: untagged grunt does NOT reset;
+        # round 3 (model="opus") and round 4 (model="", [forensic]) both redirect to sonnet.
+        conv_forensic = "conv-cc-forensic-cap"
+        exp_f1 = explain_swarm_route(
+            {"action": "add", "name": "bug-hunter-1", "model": "", "brief": forensic_tag_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_forensic,
+        )
+        self.assertEqual(exp_f1.rule_id, "default.alloy_classify")
+        self.assertEqual(exp_f1.overwrite_model, "opus")
+
+        exp_f2 = explain_swarm_route(
+            {"action": "add", "name": "bug-hunter-2", "model": "opus", "brief": short_rc_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_forensic,
+        )
+        self.assertEqual(exp_f2.rule_id, "opus.gated")
+        self.assertIsNone(exp_f2.overwrite_model)
+        self.assertEqual(exp_f2.effective_model, "opus")
+
+        exp_grunt_heur = explain_swarm_route(
+            {"action": "add", "name": "test-runner", "model": "sonnet", "brief": untagged_grunt_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_forensic,
+        )
+        self.assertEqual(exp_grunt_heur.rule_id, "grunt.heuristic")
+        self.assertEqual(exp_grunt_heur.effective_model, "sonnet")
+
+        exp_f3 = explain_swarm_route(
+            {"action": "add", "name": "bug-hunter-3", "model": "opus", "brief": short_rc_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_forensic,
+        )
+        self.assertEqual(exp_f3.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp_f3.overwrite_model, "sonnet")
+
+        exp_f4 = explain_swarm_route(
+            {"action": "add", "name": "bug-hunter-4", "model": "", "brief": forensic_tag_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_forensic,
+        )
+        self.assertEqual(exp_f4.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp_f4.overwrite_model, "sonnet")
+
+        # Exhausted claude-code short root-cause request on opus does not bypass via opus.gated.
+        exp_cc_exh = explain_swarm_route(
+            {"action": "add", "name": "bug-hunter", "model": "opus", "brief": short_rc_brief},
+            cfg=cc_cfg,
+            claude_quota_override=0.0,
+        )
+        self.assertNotEqual(exp_cc_exh.rule_id, "opus.gated")
+        self.assertEqual(exp_cc_exh.overwrite_model, "sonnet")
+
+        # 3. cross_audit.dyad_fallback with preset="multi-provider" and req_model="gemini-4-carbon-high"
+        # must emit overwrite_model="o3" (not None via Antigravity carbon_aliases).
+        mp_cfg = RouterConfig.default("multi-provider")
+        for legacy_req in ("gemini-4-carbon-high", "orchestrator (carbon)"):
+            with self.subTest(legacy_req=legacy_req):
+                exp_mp = explain_swarm_route(
+                    {"action": "add", "name": "reviewer", "model": legacy_req, "brief": cross_brief},
+                    cfg=mp_cfg,
+                    claude_quota_override=0.0,
+                    gemini_quota_override=0.90,
+                )
+                self.assertEqual(exp_mp.rule_id, "cross_audit.dyad_fallback")
+                self.assertEqual(exp_mp.overwrite_model, "o3")
+                self.assertEqual(exp_mp.effective_model, "o3")
 
 
 if __name__ == "__main__":

@@ -64,19 +64,22 @@ flowchart TD
     S2 -- "Yes" --> R_ARG["Alloy Classify\nrule: argon.superseded"]
     S2 -- "No" --> S3{"Stage 3: Untagged\nGrunt Task?"}
     S3 -- "Yes" --> R_G3["Grunt <-> Failover\nrule: grunt.heuristic"]
-    S3 -- "No" --> S4{"Stage 4: Explicit Architect\nor [architect*]/[carbon*]?"}
+    S3 -- "No" --> S4{"Stage 4: [cross-audit]/[triad-audit],\nExplicit Architect, or [architect*]/[carbon*]?"}
+    S4 -- "Cross-audit (healthy)" --> R_XA["Forensic Reviewer\nrule: cross_audit.forensic"]
+    S4 -- "Cross-audit (exhausted)" --> R_XD["Architect Dyad Fallback\nrule: cross_audit.dyad_fallback"]
     S4 -- "Forensic Opus authorized" --> R_OP4["Forensic Specialist\nrule: opus.gated"]
-    S4 -- "Authorized & Headroom OK" --> R_C4["Architect\nrule: carbon.explicit_authorized / tag_authorized"]
+    S4 -- "Authorized & Headroom OK (under cap)" --> R_C4["Architect\nrule: carbon.explicit_authorized / tag_authorized"]
+    S4 -- "Prose-audit cap reached" --> R_CAP["Forensic (healthy) / Builder\nrule: carbon.prose_audit_cap_redirect"]
     S4 -- "Coding Loop Detected" --> R_CR["Builder XHigh\nrule: carbon.coding_loop_redirect"]
     S4 -- "No" --> S5{"Stage 5: Explicit Builder or\n[builder*]/[neon*]/[dyad]?"}
     S5 -- "Builder High + dyad/research/kernel" --> R_NU["Builder XHigh\nrule: neon.dyad_or_kernel_upgrade"]
     S5 -- "Explicit Builder / Tag" --> R_N5["Builder XHigh / High\nrule: neon.explicit_* / tag_xhigh / tag_high*"]
     S5 -- "No" --> S6{"Stage 6: Primary Grunt Exhausted\n([primary-exhausted] / quota <= 2%)?"}
-    S6 -- "Yes" --> R_EXH["Failover / Builder\nrule: claude.exhausted_failover"]
+    S6 -- "Yes" --> R_EXH["Architect (auditors) / Builder / Failover\nrule: claude.exhausted_failover"]
     S6 -- "No" --> S7{"Stage 7: Explicit\n[forensic]/Opus / Sonnet / GPT?"}
     S7 -- "Forensic gated" --> R_OP["Forensic Specialist\nrule: opus.gated"]
     S7 -- "Sonnet code build" --> R_SC["Builder XHigh\nrule: sonnet.code_redirect"]
-    S7 -- "GPT pool exhausted" --> R_GEX["Alloy Failover\nrule: claude.exhausted_failover"]
+    S7 -- "GPT pool exhausted" --> R_GEX["Architect (auditors) / Builder\nrule: claude.exhausted_failover"]
     S7 -- "No (Stage 8: Omitted)" --> R_DEF["Alloy Classify\nrule: default.alloy_classify"]
 ```
 
@@ -89,6 +92,14 @@ To balance frontier build quality against Builder pool longevity (`gemini_neon_x
 - **Tier A (Specialist / Dyad / Numerical Kernels):** `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]`, `[neon-kernel]`, `[neon-research]`, `[neon-dyad]`, `[dyad]`, or `neon_xhigh_keywords` (`is_neon_xhigh_task()`). Runs on `builder_xhigh` down to `15%` remaining Builder quota and steps down to `builder_high` below `15%`.
 - **Tier B (Substantive Code Builds):** `[builder]`, `[neon]`, or untagged substantive briefs matching `core_code_build_keywords`, `carbon_code_loop_markers`, or `carbon_spec_research_audit_keywords` (`is_substantive_builder_task()`). Runs on `builder_xhigh` at `>= 35%` Builder quota and steps down to `builder_high` across `15%-34%` (and `< 15%`).
 - **Tier C (Light Tweaks, Explicit High & Exclusivity Plumbing):** explicit `[builder-high]` / `[neon-high]` (`neon.tag_high`), untagged trivial tweaks without substantive build keywords, and plumbing/verification workers under `[architect-builder-only]` / `[carbon-neon]` exclusivity (including `[grunt]`/`[grunt-low]` even if `model=builder_xhigh` was passed). Always targets `builder_high` so `builder_xhigh` stays reserved for heavy builds and research dyads.
+
+### Bidirectional `Builder != Auditor` Anti-Self-Grading & Prose-Audit Cap
+
+To prevent a Builder model from auditing its own code under both healthy and quota-exhausted regimes, `alloy.py` enforces bidirectional `Builder != Auditor` separation across Stages 0, 2, 4, 6, and 7:
+
+- **`[cross-audit]` / `[triad-audit]` (Stage 4 & Stage 0):** Authorized review briefs carrying `[cross-audit]` or `[triad-audit]` route to the third-family `forensic` reviewer (`cross_audit.forensic`) whenever primary/third-party quota is healthy, fall back to `architect` (`cross_audit.dyad_fallback`) when exhausted and Architect headroom is healthy, lock to `architect` (`exclusivity.carbon`) under `[architect-builder-only]` / `[carbon-neon]` exclusivity, and redirect coding loops or plumbing-only names to `builder_*` (`carbon.coding_loop_redirect`).
+- **Exhausted Third-Party Auditor Failover (Stages 6 & 7):** When primary/third-party quota (`claude-*` or `gpt-*`) is exhausted, `[forensic]` / `[opus]` workers (including omitted-model root-cause workers) and untagged audit/review briefs requesting `opus`, `forensic`, or `gpt-*` fail over to `architect` (`claude.exhausted_failover`) whenever Architect headroom is healthy (`>= 15%`), while coding briefs (`solver-dev`) still fail over to `builder_*`.
+- **Prose-Audit Round Cap Overflow (`max_prose_audit_rounds`, default `2`):** Consecutive non-build Architect dispatches across `exclusivity.carbon`, `carbon.explicit_authorized`, `carbon.tag_authorized`, `cross_audit.forensic`, `cross_audit.dyad_fallback`, `opus.gated`, `claude.exhausted_failover`, `argon.superseded`, and `default.alloy_classify` (always gated on `effective_model == architect`, so distinct multi-provider `forensic` spawns never increment the counter) increment the per-conversation counter. Once the cap is reached, `_prose_cap_overflow_model()` overflows to `forensic` (`carbon.prose_audit_cap_redirect`) whenever normal mode is healthy and `forensic != architect` (`antigravity` and `multi-provider`), and falls back to `builder_*` only under third-party exhaustion, `[architect-builder-only]` exclusivity, or single-provider presets where `architect == forensic` (`claude-code`). Non-Builder and Grunt dispatches (`grunt.explicit_tag`, `grunt.heuristic`) never reset the counter; an intervening Builder spawn resets `count = 0`.
 
 ### Vendor-Neutral Tags & Turn Flags (with Legacy Aliases)
 
@@ -103,7 +114,8 @@ All routing tags and parent turn flags accept vendor-neutral names alongside leg
 | **Worker Tag** | `[architect]`, `[architect-dyad]`, `[architect-build]` | `[carbon]`, `[carbon-dyad]`, `[carbon-build]` | Route authorized architecture, dyad research, review, or explicit Architect build to `architect`. |
 | **Worker Tag** | `[builder]`, `[builder-xhigh]`, `[builder-high]`, `[builder-research]`, `[builder-dyad]` | `[neon]`, `[neon-kernel]`, `[neon-high]`, `[neon-research]`, `[neon-dyad]` | Route core implementation, empirical X-ray, dyad partner, or explicit light-tier work across the 3-tier `75/25` `builder_xhigh` / `builder_high` split (`gemini_neon_xhigh_floor = 0.35`). |
 | **Worker Tag** | `[grunt]`, `[grunt-low]` | `[grunt]`, `[grunt-low]` | Route verification, docs/exports, linting, and commits to `grunt_high` / `grunt_low` (with automatic failover). |
-| **Worker Tag** | `[forensic]` | `[opus]` | Authorize gated unspec'd root-cause debugging on the `forensic` slot when primary quota is healthy. |
+| **Worker Tag** | `[cross-audit]`, `[triad-audit]` | *(none)* | Route authorized reviews to third-family `forensic` when healthy (`cross_audit.forensic`), fall back to `architect` on exhaustion (`cross_audit.dyad_fallback`) or exclusivity (`exclusivity.carbon`), and redirect coding loops to `builder_*`. |
+| **Worker Tag** | `[forensic]` | `[opus]` | Authorize gated unspec'd root-cause debugging on `forensic` when healthy, failing over to `architect` (when non-coding and headroom OK) on third-party exhaustion. |
 
 ---
 
@@ -179,7 +191,7 @@ When `PostToolUse` carries a quota/429 error (on Antigravity or Claude Code `too
 - **Lean threads (`< 1 MB`):** up to `5` code file edits across up to `2` `PLANNER_RESPONSE` batches per user turn.
 - **Heavy threads (`>= 1 MB`):** `1` parallel surgical batch of up to `4` code files; any 2nd planner batch is denied so multi-turn build loops move to an isolated Builder worker (`5-10x+` reduction in frontier rebilling).
 - **Separate documentation / governance budget (`DOC_EXTENSIONS`: `.md`, `.mdx`, `.rst`, `.txt`):** tracked independently via `doc_count` / `doc_batches` (`<= 10` doc files across `<= 2` planner batches on both lean and heavy threads, configurable via `thresholds.max_inline_doc_edits` and `thresholds.max_inline_doc_batches`) so writing specs, docs, and status logs never consumes the code edit budget.
-- **Exemptions:** Artifact writes, `/.gemini/` or `/brain/` paths, `[allow-inline]` / `[allow-gemini]` / `[inline-gemini]` / `[bypass-router]` turn flags, non-Architect parent sessions, and spawned swarm workers (`<swarm_worker>` or `step_index == 0, SYSTEM_MESSAGE`).
+- **Exemptions:** Artifact writes, `/.gemini/` or `/brain/` paths, `[allow-inline]` / `[allow-gemini]` / `[inline-gemini]` / `[bypass-router]` turn flags, non-Architect parent sessions, and spawned swarm workers (`<swarm_worker>`, worker role header markers including `[cross-audit]` / `[triad-audit]`, or `step_index == 0, SYSTEM_MESSAGE`).
 
 ### Cross-Platform State File Paths (`config.py`)
 

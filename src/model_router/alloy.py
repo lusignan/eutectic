@@ -60,6 +60,10 @@ _ARCHITECT_BUILD_TAGS: frozenset[str] = frozenset({
     "[carbon-build]",
     "[architect-build]",
 })
+_CROSS_AUDIT_TAGS: frozenset[str] = frozenset({
+    "[cross-audit]",
+    "[triad-audit]",
+})
 _FORENSIC_TAGS: frozenset[str] = frozenset({
     "[opus]",
     "[forensic]",
@@ -83,6 +87,7 @@ _NON_GRUNT_TAGS: frozenset[str] = (
     | _NEON_HIGH_TAGS
     | _ARCHITECT_ROLE_TAGS
     | _ARCHITECT_BUILD_TAGS
+    | _CROSS_AUDIT_TAGS
     | _FORENSIC_TAGS
     | {"[carbon-neon]", "[architect-builder-only]"}
 )
@@ -276,7 +281,13 @@ def is_substantive_builder_task(name: str, brief: str, cfg: RouterConfig | None 
         return False
     if _is_plumbing_for_builder(name, brief, conf) and not (tags & _EXCL_NON_GRUNT_TAGS):
         return False
-    if tags & (_NEON_EXPLICIT_TAGS | _ARCHITECT_ROLE_TAGS | _ARCHITECT_BUILD_TAGS | _FORENSIC_TAGS):
+    if tags & (
+        _NEON_EXPLICIT_TAGS
+        | _ARCHITECT_ROLE_TAGS
+        | _ARCHITECT_BUILD_TAGS
+        | _CROSS_AUDIT_TAGS
+        | _FORENSIC_TAGS
+    ):
         return True
     stripped_brief = strip_code_spans(brief)
     b_low = f"{name}\n{stripped_brief}".lower()
@@ -331,6 +342,34 @@ def neon_strict_gemini_model(
     return _select_neon_tier(name, brief, conf, gem_rem)
 
 
+def _prose_cap_overflow_model(
+    name: str,
+    brief: str,
+    conf: RouterConfig,
+    claude_exhausted: bool,
+    carbon_neon_only: bool,
+    gemini_quota_override: float | None = None,
+) -> str:
+    """Select overflow model when consecutive Architect prose-audit cap is reached."""
+    if (
+        not carbon_neon_only
+        and not claude_exhausted
+        and conf.models.forensic.lower() != conf.models.architect.lower()
+    ):
+        return conf.models.forensic
+    if carbon_neon_only:
+        return neon_strict_gemini_model(
+            name, brief, conf, gemini_quota_override=gemini_quota_override
+        )
+    return neon_builder_model(
+        name,
+        brief,
+        conf,
+        claude_exhausted=claude_exhausted,
+        gemini_quota_override=gemini_quota_override,
+    )
+
+
 def has_plumbing_only_name(name: str, cfg: RouterConfig | None = None) -> bool:
     """Return True when a worker's name signals pure plumbing rather than research/audit."""
     conf = cfg or RouterConfig.default()
@@ -369,7 +408,7 @@ def is_carbon_authorized_role(name: str, brief: str, cfg: RouterConfig | None = 
         return False
     if is_carbon_coding_loop(name, brief, conf) or has_plumbing_only_name(name, conf):
         return False
-    if tags & _ARCHITECT_ROLE_TAGS:
+    if tags & (_ARCHITECT_ROLE_TAGS | _CROSS_AUDIT_TAGS):
         return True
     if is_grunt_task(name, brief, conf):
         return False
@@ -381,8 +420,14 @@ def opus_authorized(name: str, brief: str, cfg: RouterConfig | None = None) -> b
     """Allow Forensic specialist only when explicitly tagged [opus]/[forensic] or for short forensic briefs."""
     conf = cfg or RouterConfig.default()
     tags = extract_worker_tags(name, brief)
+    if tags & {"[grunt]", "[grunt-low]"}:
+        return False
+    if is_carbon_coding_loop(name, brief, conf) or has_plumbing_only_name(name, conf):
+        return False
     if tags & _FORENSIC_TAGS:
         return True
+    if is_grunt_task(name, brief, conf):
+        return False
     b_low = strip_code_spans(brief).lower()
     return len(brief) < conf.thresholds.opus_spec_len_max and any(
         k in b_low for k in conf.opus_forensic_keywords
@@ -395,6 +440,7 @@ def classify_alloy_worker(
     cfg: RouterConfig | None = None,
     claude_exhausted: bool = False,
     gemini_quota_override: float | None = None,
+    allow_untagged_audit_to_architect: bool = False,
 ) -> str:
     """Route omitted/default workers under the Model Alloy cognitive-asymmetry stack."""
     conf = cfg or RouterConfig.default()
@@ -403,14 +449,29 @@ def classify_alloy_worker(
         return grunt_model(name, brief, claude_exhausted, conf)
     if is_grunt_task(name, brief, conf) and not (tags & _NON_GRUNT_TAGS):
         return grunt_model(name, brief, claude_exhausted, conf)
+    if (tags & _CROSS_AUDIT_TAGS) and is_carbon_authorized_role(name, brief, conf):
+        if not claude_exhausted:
+            return conf.models.forensic
+        if gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override):
+            return conf.models.architect
     if (
         (tags & _ARCHITECT_ROLE_TAGS)
         and is_carbon_authorized_role(name, brief, conf)
         and gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override)
     ):
         return conf.models.architect
-    if (tags & _FORENSIC_TAGS) and not claude_exhausted:
-        return conf.models.forensic
+    if (tags & _FORENSIC_TAGS) and opus_authorized(name, brief, conf):
+        if not claude_exhausted:
+            return conf.models.forensic
+        if gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override):
+            return conf.models.architect
+    if (
+        claude_exhausted
+        and allow_untagged_audit_to_architect
+        and is_carbon_authorized_role(name, brief, conf)
+        and gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override)
+    ):
+        return conf.models.architect
     return neon_builder_model(
         name,
         brief,
@@ -563,7 +624,7 @@ def _evaluate_swarm_route(
             is_build_override
             or (is_explicit_carbon and is_carbon_authorized_role(w_name, brief, conf))
             or (
-                bool(worker_tags & _ARCHITECT_ROLE_TAGS)
+                bool(worker_tags & (_ARCHITECT_ROLE_TAGS | _CROSS_AUDIT_TAGS))
                 and is_carbon_authorized_role(w_name, brief, conf)
             )
         )
@@ -573,16 +634,23 @@ def _evaluate_swarm_route(
             gemini_quota_override=gemini_quota_override,
         ):
             if prose_cap_reached and not is_build_override:
-                target_neon = neon_strict_gemini_model(
-                    w_name, brief, conf, gemini_quota_override=gemini_quota_override
+                target_overflow = _prose_cap_overflow_model(
+                    w_name,
+                    brief,
+                    conf,
+                    claude_exhausted=True,
+                    carbon_neon_only=True,
+                    gemini_quota_override=gemini_quota_override,
                 )
+                overwrite = None if req_lower == target_overflow.lower() else target_overflow
                 return _make(
                     "carbon.prose_audit_cap_redirect",
                     (
                         f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                        f"without an intervening Builder spawn; redirected to {target_neon}."
+                        f"without an intervening Builder spawn; redirected to {target_overflow}."
                     ),
-                    overwrite_model=target_neon,
+                    overwrite_model=overwrite,
+                    effective_model=target_overflow,
                     exclusive_state=True,
                 )
             if is_explicit_carbon:
@@ -676,11 +744,12 @@ def _evaluate_swarm_route(
             and not is_build_override
             and target.lower() == conf.models.architect.lower()
         ):
-            target = neon_builder_model(
+            target = _prose_cap_overflow_model(
                 w_name,
                 brief,
                 conf,
                 claude_exhausted=exhausted,
+                carbon_neon_only=False,
                 gemini_quota_override=gemini_quota_override,
             )
             return _make(
@@ -690,6 +759,7 @@ def _evaluate_swarm_route(
                     f"without an intervening Builder spawn; redirected to {target}."
                 ),
                 overwrite_model=target,
+                effective_model=target,
                 exhausted_state=exhausted,
             )
         return _make(
@@ -712,35 +782,143 @@ def _evaluate_swarm_route(
             exhausted_state=exhausted,
         )
 
-    # Stage 4: Explicit Architect requests & explicit Architect role headers
-    if is_explicit_carbon:
-        if "opus" in req_lower and opus_authorized(w_name, brief, conf):
+    # Stage 4: Explicit [cross-audit]/[triad-audit], Architect requests & Architect role headers
+    if worker_tags & _CROSS_AUDIT_TAGS:
+        if is_carbon_authorized_role(w_name, brief, conf):
+            if not exhausted:
+                if (
+                    prose_cap_reached
+                    and not is_build_override
+                    and conf.models.forensic.lower() == conf.models.architect.lower()
+                ):
+                    target = _prose_cap_overflow_model(
+                        w_name,
+                        brief,
+                        conf,
+                        claude_exhausted=False,
+                        carbon_neon_only=False,
+                        gemini_quota_override=gemini_quota_override,
+                    )
+                    overwrite = None if req_lower == target.lower() else target
+                    return _make(
+                        "carbon.prose_audit_cap_redirect",
+                        (
+                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                            f"without an intervening Builder spawn; redirected to {target}."
+                        ),
+                        overwrite_model=overwrite,
+                        effective_model=target,
+                        exhausted_state=False,
+                    )
+                overwrite = None if req_lower == conf.models.forensic.lower() else conf.models.forensic
+                return _make(
+                    "cross_audit.forensic",
+                    "Explicit [cross-audit]/[triad-audit] header routed to Forensic third-family reviewer.",
+                    overwrite_model=overwrite,
+                    effective_model=conf.models.forensic,
+                    exhausted_state=False,
+                )
+            if gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override):
+                if prose_cap_reached and not is_build_override:
+                    target = _prose_cap_overflow_model(
+                        w_name,
+                        brief,
+                        conf,
+                        claude_exhausted=True,
+                        carbon_neon_only=False,
+                        gemini_quota_override=gemini_quota_override,
+                    )
+                    overwrite = None if req_lower == target.lower() else target
+                    return _make(
+                        "carbon.prose_audit_cap_redirect",
+                        (
+                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                            f"without an intervening Builder spawn; redirected to {target}."
+                        ),
+                        overwrite_model=overwrite,
+                        effective_model=target,
+                        exhausted_state=True,
+                    )
+                overwrite = None if req_lower == conf.models.architect.lower() else conf.models.architect
+                return _make(
+                    "cross_audit.dyad_fallback",
+                    "Primary/forensic pool exhausted; [cross-audit]/[triad-audit] failed over to Architect dyad reviewer.",
+                    overwrite_model=overwrite,
+                    effective_model=conf.models.architect,
+                    exhausted_state=True,
+                )
+        else:
+            target = neon_builder_model(
+                w_name,
+                brief,
+                conf,
+                claude_exhausted=exhausted,
+                gemini_quota_override=gemini_quota_override,
+            )
+            overwrite = None if req_lower == target.lower() else target
             return _make(
-                "opus.gated",
-                "Opus request authorized via [opus]/[forensic] tag or short forensic root-cause brief.",
-                overwrite_model=None,
-                effective_model=req_model,
+                "carbon.coding_loop_redirect",
+                f"Coding/plumbing brief on [cross-audit]/[triad-audit] redirected to {target}.",
+                overwrite_model=overwrite,
+                effective_model=target,
                 exhausted_state=exhausted,
             )
-        if is_build_override or (
-            is_carbon_authorized_role(w_name, brief, conf)
-            and gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override)
-        ):
-            if prose_cap_reached and not is_build_override:
-                target = neon_builder_model(
+
+    if is_explicit_carbon:
+        if not exhausted and "opus" in req_lower and opus_authorized(w_name, brief, conf):
+            if (
+                prose_cap_reached
+                and not is_build_override
+                and conf.models.forensic.lower() == conf.models.architect.lower()
+            ):
+                target = _prose_cap_overflow_model(
                     w_name,
                     brief,
                     conf,
-                    claude_exhausted=exhausted,
+                    claude_exhausted=False,
+                    carbon_neon_only=False,
                     gemini_quota_override=gemini_quota_override,
                 )
+                overwrite = None if req_lower == target.lower() else target
                 return _make(
                     "carbon.prose_audit_cap_redirect",
                     (
                         f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
                         f"without an intervening Builder spawn; redirected to {target}."
                     ),
-                    overwrite_model=target,
+                    overwrite_model=overwrite,
+                    effective_model=target,
+                    exhausted_state=False,
+                )
+            return _make(
+                "opus.gated",
+                "Opus request authorized via [opus]/[forensic] tag or short forensic root-cause brief.",
+                overwrite_model=None,
+                effective_model=req_model,
+                exhausted_state=False,
+            )
+        if is_build_override or (
+            is_carbon_authorized_role(w_name, brief, conf)
+            and gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override)
+        ):
+            if prose_cap_reached and not is_build_override:
+                target = _prose_cap_overflow_model(
+                    w_name,
+                    brief,
+                    conf,
+                    claude_exhausted=exhausted,
+                    carbon_neon_only=False,
+                    gemini_quota_override=gemini_quota_override,
+                )
+                overwrite = None if req_lower == target.lower() else target
+                return _make(
+                    "carbon.prose_audit_cap_redirect",
+                    (
+                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                        f"without an intervening Builder spawn; redirected to {target}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=target,
                     exhausted_state=exhausted,
                 )
             return _make(
@@ -770,20 +948,23 @@ def _evaluate_swarm_route(
         and gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override)
     ):
         if prose_cap_reached and not is_build_override:
-            target = neon_builder_model(
+            target = _prose_cap_overflow_model(
                 w_name,
                 brief,
                 conf,
                 claude_exhausted=exhausted,
+                carbon_neon_only=False,
                 gemini_quota_override=gemini_quota_override,
             )
+            overwrite = None if req_lower == target.lower() else target
             return _make(
                 "carbon.prose_audit_cap_redirect",
                 (
                     f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
                     f"without an intervening Builder spawn; redirected to {target}."
                 ),
-                overwrite_model=target,
+                overwrite_model=overwrite,
+                effective_model=target,
                 exhausted_state=exhausted,
             )
         return _make(
@@ -947,23 +1128,79 @@ def _evaluate_swarm_route(
                 effective_model=req_model,
                 exhausted_state=True,
             )
+        allow_audit_failover = (
+            ("opus" in req_lower)
+            or (req_lower == conf.models.forensic.lower())
+            or req_lower.startswith("gpt-")
+        )
         target = classify_alloy_worker(
             w_name,
             brief,
             conf,
             claude_exhausted=True,
             gemini_quota_override=gemini_quota_override,
+            allow_untagged_audit_to_architect=allow_audit_failover,
         )
+        if (
+            prose_cap_reached
+            and not is_build_override
+            and target.lower() == conf.models.architect.lower()
+        ):
+            target = _prose_cap_overflow_model(
+                w_name,
+                brief,
+                conf,
+                claude_exhausted=True,
+                carbon_neon_only=False,
+                gemini_quota_override=gemini_quota_override,
+            )
+            overwrite = None if req_lower == target.lower() else target
+            return _make(
+                "carbon.prose_audit_cap_redirect",
+                (
+                    f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                    f"without an intervening Builder spawn; redirected to {target}."
+                ),
+                overwrite_model=overwrite,
+                effective_model=target,
+                exhausted_state=True,
+            )
+        overwrite = None if req_lower == target.lower() else target
         return _make(
             "claude.exhausted_failover",
             f"Claude pool exhausted (<= {conf.thresholds.claude_exhausted_threshold:.0%}); failed over to {target}.",
-            overwrite_model=target,
+            overwrite_model=overwrite,
+            effective_model=target,
             exhausted_state=True,
         )
 
     # Stage 7: Normal Regime: Explicit Claude & GPT requests
     if ("opus" in req_lower and "claude" in req_lower) or req_lower == conf.models.forensic.lower():
         if opus_authorized(w_name, brief, conf):
+            if (
+                prose_cap_reached
+                and not is_build_override
+                and req_lower == conf.models.architect.lower()
+            ):
+                target = _prose_cap_overflow_model(
+                    w_name,
+                    brief,
+                    conf,
+                    claude_exhausted=False,
+                    carbon_neon_only=False,
+                    gemini_quota_override=gemini_quota_override,
+                )
+                overwrite = None if req_lower == target.lower() else target
+                return _make(
+                    "carbon.prose_audit_cap_redirect",
+                    (
+                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                        f"without an intervening Builder spawn; redirected to {target}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=target,
+                    exhausted_state=False,
+                )
             return _make(
                 "opus.gated",
                 "Opus request authorized via [opus]/[forensic] tag or short forensic root-cause brief.",
@@ -1024,14 +1261,41 @@ def _evaluate_swarm_route(
                 conf,
                 claude_exhausted=True,
                 gemini_quota_override=gemini_quota_override,
+                allow_untagged_audit_to_architect=True,
             )
+            if (
+                prose_cap_reached
+                and not is_build_override
+                and target.lower() == conf.models.architect.lower()
+            ):
+                target = _prose_cap_overflow_model(
+                    w_name,
+                    brief,
+                    conf,
+                    claude_exhausted=True,
+                    carbon_neon_only=False,
+                    gemini_quota_override=gemini_quota_override,
+                )
+                overwrite = None if req_lower == target.lower() else target
+                return _make(
+                    "carbon.prose_audit_cap_redirect",
+                    (
+                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                        f"without an intervening Builder spawn; redirected to {target}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=target,
+                    exhausted_state=True,
+                )
+            overwrite = None if req_lower == target.lower() else target
             return _make(
                 "claude.exhausted_failover",
                 (
                     f"GPT/third-party pool exhausted (<= {conf.thresholds.claude_exhausted_threshold:.0%}); "
                     f"failed over to {target}."
                 ),
-                overwrite_model=target,
+                overwrite_model=overwrite,
+                effective_model=target,
                 exhausted_state=True,
             )
         return _make(
@@ -1050,10 +1314,36 @@ def _evaluate_swarm_route(
         claude_exhausted=exhausted,
         gemini_quota_override=gemini_quota_override,
     )
+    if (
+        prose_cap_reached
+        and not is_build_override
+        and target.lower() == conf.models.architect.lower()
+    ):
+        target = _prose_cap_overflow_model(
+            w_name,
+            brief,
+            conf,
+            claude_exhausted=exhausted,
+            carbon_neon_only=False,
+            gemini_quota_override=gemini_quota_override,
+        )
+        overwrite = None if req_lower == target.lower() else target
+        return _make(
+            "carbon.prose_audit_cap_redirect",
+            (
+                f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                f"without an intervening Builder spawn; redirected to {target}."
+            ),
+            overwrite_model=overwrite,
+            effective_model=target,
+            exhausted_state=exhausted,
+        )
+    overwrite = None if req_lower == target.lower() else target
     return _make(
         "default.alloy_classify",
         f"Omitted/default model classified by Model Alloy policy to {target}.",
-        overwrite_model=target,
+        overwrite_model=overwrite,
+        effective_model=target,
         exhausted_state=exhausted,
     )
 
@@ -1062,6 +1352,12 @@ _PROSE_AUDIT_ALLOWED_RULES: frozenset[str] = frozenset({
     "exclusivity.carbon",
     "carbon.explicit_authorized",
     "carbon.tag_authorized",
+    "cross_audit.forensic",
+    "cross_audit.dyad_fallback",
+    "opus.gated",
+    "claude.exhausted_failover",
+    "argon.superseded",
+    "default.alloy_classify",
 })
 
 
@@ -1145,7 +1441,7 @@ def explain_swarm_route(
         and eff_low == conf.models.architect.lower()
     )
     is_builder_spawn = (
-        exp.rule_id != "carbon.prose_audit_cap_redirect"
+        exp.rule_id not in ("carbon.prose_audit_cap_redirect", "grunt.explicit_tag", "grunt.heuristic")
         and eff_low in builder_models
     )
 

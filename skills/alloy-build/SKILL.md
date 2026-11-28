@@ -20,7 +20,7 @@ Once an unambiguous mathematical and file-level specification is locked (via Pla
 
 This skill explicitly authorizes invoking `swarm(action="add", ...)` for each stage worker below (or `Task` / `Agent` subagent calls under Claude Code with the `claude-code` preset).
 
-> **Vendor-neutral tags & turn flags:** Every worker header accepts vendor-neutral role tags (`[architect]`, `[architect-dyad]`, `[architect-build]`, `[builder]`, `[builder-xhigh]`, `[builder-high]`, `[builder-research]`, `[builder-dyad]`, `[grunt]`, `[grunt-low]`, `[forensic]`) alongside legacy aliases (`[carbon*]`, `[neon*]`, `[opus]`). Parent turns accept `[architect-builder-only]` (`[carbon-neon]`), `[primary-exhausted]` (`[claude-exhausted]`), `[allow-inline]` (`[allow-gemini]`, `[inline-gemini]`) to bypass inline edit caps only while keeping worker routing enforced, and `[bypass-router]` for full turn-level bypass.
+> **Vendor-neutral tags & turn flags:** Every worker header accepts vendor-neutral role tags (`[architect]`, `[architect-dyad]`, `[architect-build]`, `[cross-audit]`, `[triad-audit]`, `[builder]`, `[builder-xhigh]`, `[builder-high]`, `[builder-research]`, `[builder-dyad]`, `[grunt]`, `[grunt-low]`, `[forensic]`) alongside legacy aliases (`[carbon*]`, `[neon*]`, `[opus]`). Parent turns accept `[architect-builder-only]` (`[carbon-neon]`), `[primary-exhausted]` (`[claude-exhausted]`), `[allow-inline]` (`[allow-gemini]`, `[inline-gemini]`) to bypass inline edit caps only while keeping worker routing enforced, and `[bypass-router]` for full turn-level bypass.
 
 ## The Four Stages
 
@@ -45,11 +45,13 @@ Once Stage 2 freezes code and outputs, run Stage 3's parallelized verification s
 - `[grunt-low]` (`grunt_low`, auto-failing over to `failover_grunt_low`): linting, formatting, log tailing, swarm monitoring/narration, and atomic `git commit`s once both Stage 3 verification and Stage 4 audit pass.
 - Under `[architect-builder-only]` (`[carbon-neon]`) exclusivity, Stage 3 verification and plumbing route to `builder_high` (Tier C) rather than Grunt/Failover, keeping `builder_xhigh` reserved for Tier A/B builds.
 
-### Stage 4: Gatekeeper Audit (`architect` slot, default `gemini-4-carbon-high`)
-Dispatched **concurrently** with Stage 3's parallelized verification sweep once Stage 2 freezes outputs, **Architect** (`[architect]` / `[carbon]`) performs a read-only audit of:
+### Stage 4: Gatekeeper Audit (`architect` or `[cross-audit]`/`[triad-audit]` -> `forensic`)
+Dispatched **concurrently** with Stage 3's parallelized verification sweep once Stage 2 freezes outputs, **Architect** (`[architect]` / `[carbon]`) or a third-family **Cross-Audit Reviewer** (`[cross-audit]` / `[triad-audit]`, routing to `forensic` via `cross_audit.forensic` when healthy and falling back to `architect` via `cross_audit.dyad_fallback` on exhaustion or `exclusivity.carbon` under exclusivity) performs a read-only audit of:
 1. Full `git diff` against the Stage 1 locked specification.
 2. Evaluation scorecard and quantitative test outputs.
 3. Tail, boundary, and subgroup diagnostic slices (including Parquet/OOS subgroup audits in quantitative repos) to confirm zero subtle shortcuts, silent defaults, or leakage slipped into the implementation.
+
+**Bidirectional `Builder != Auditor` Anti-Self-Grading:** Never grade a Builder's patch with the same Builder tier while an independent frontier auditor is available. Under Model Router, exhausted third-party auditors (`[forensic]`/`opus` and untagged `gpt-*` audit briefs) fail over to `architect` (`claude.exhausted_failover`) rather than `builder_*`, and consecutive Architect prose audits exceeding `max_prose_audit_rounds` (default `2`) overflow to `forensic` (`carbon.prose_audit_cap_redirect`) in healthy multi-provider sessions (falling back to `builder_*` only when third-party quota is exhausted, exclusivity is active, or `architect == forensic`) until an intervening Builder spawn resets the counter.
 
 Once both Stage 3 verification and Stage 4 audit pass, `[grunt]` / `[grunt-low]` (or `builder_high` under `[architect-builder-only]` / `[carbon-neon]` exclusivity) completes export/ledger synchronization and atomic commit.
 
@@ -118,6 +120,7 @@ swarm(
   brief="@carbon-audit [architect]\nConcurrently audit the frozen git diff and evaluation/diagnostic slices against <spec_path>. Verify zero silent fallbacks, zero step-function cliffs, and strict boundary compliance. Do NOT call edit_file; post PASS or blocking defects to @coordinator."
 )
 ```
+*(Swap `[architect]` for `[cross-audit]` or `[triad-audit]` when requesting a third-family `forensic` gate audit with automatic `architect` fallback on third-party exhaustion.)*
 
 ### Stage 3b (Post-Audit Delivery): Docs/Ledger Sync & Atomic Commit
 ```text

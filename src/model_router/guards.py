@@ -46,6 +46,8 @@ _SWARM_TRANSCRIPT_MARKERS: tuple[str, ...] = (
     "[architect-dyad]",
     "[architect-build]",
     "[architect]",
+    "[cross-audit]",
+    "[triad-audit]",
     "[forensic]",
     "<swarm_worker>",
 )

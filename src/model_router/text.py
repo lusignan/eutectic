@@ -31,7 +31,7 @@ _WORKER_TAG_RE = re.compile(
     r"|builder-xhigh|builder-research|builder-dyad|builder-high|builder"
     r"|carbon-build|carbon-dyad|carbon-neon|carbon"
     r"|architect-build|architect-dyad|architect-builder-only|architect"
-    r"|dyad|opus|forensic|sonnet|claude-exhausted|primary-exhausted)\]",
+    r"|cross-audit|triad-audit|dyad|opus|forensic|sonnet|claude-exhausted|primary-exhausted)\]",
     re.IGNORECASE,
 )
 

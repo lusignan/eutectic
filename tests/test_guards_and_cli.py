@@ -447,8 +447,18 @@ class TestGuardsAndCli(RouterTestBase):
             )
             self.assertEqual(res, {"decision": "allow"})
 
-        # Generic role markers (including [builder-high]/[neon-high]) exempt workers without SYSTEM_MESSAGE.
-        for marker in ("[builder]", "[builder-xhigh]", "[builder-high]", "[neon-high]", "[architect]", "[forensic]"):
+        # Generic role markers (including [builder-high]/[neon-high] and [cross-audit]/[triad-audit])
+        # exempt workers without SYSTEM_MESSAGE.
+        for marker in (
+            "[builder]",
+            "[builder-xhigh]",
+            "[builder-high]",
+            "[neon-high]",
+            "[architect]",
+            "[cross-audit]",
+            "[triad-audit]",
+            "[forensic]",
+        ):
             with self.subTest(marker=marker):
                 self.transcript_path.write_text(
                     json.dumps({"step_index": 1, "type": "USER_INPUT", "content": f"@worker {marker}\nTask"}) + "\n",
