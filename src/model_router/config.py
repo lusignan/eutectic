@@ -257,11 +257,21 @@ _MODEL_ROLE_ALIASES: dict[str, str] = {
     "forensic": "opus",
 }
 
+_KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset({
+    "preset",
+    "exclusivity",
+    "models",
+    "thresholds",
+    *_KEYWORD_FIELDS,
+})
+
 _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_inline_edits_lean",
     "max_inline_batches_lean",
     "max_inline_edits_heavy",
     "max_inline_batches_heavy",
+    "max_inline_doc_edits",
+    "max_inline_doc_batches",
     "heavy_transcript_bytes",
     "transcript_quota_scan_bytes",
     "opus_spec_len_max",
@@ -375,6 +385,8 @@ class Thresholds:
     gemini_min_fallback_quota: float = 0.05
     gemini_healthy_specialist_quota: float = 0.15
     gemini_neon_xhigh_floor: float = 0.20
+    max_inline_doc_edits: int = 10
+    max_inline_doc_batches: int = 2
 
 
 @dataclass(frozen=True)
@@ -394,6 +406,8 @@ class RouterConfig:
     opus_forensic_keywords: tuple[str, ...] = DEFAULT_OPUS_FORENSIC_KEYWORDS
     specialist_subagents: tuple[str, ...] = DEFAULT_SPECIALIST_SUBAGENTS
     sources: tuple[str, ...] = ("defaults",)
+    exclusivity: str = ""
+    config_warnings: tuple[str, ...] = ()
 
     @classmethod
     def default(cls, preset: str = "antigravity") -> RouterConfig:
@@ -433,13 +447,55 @@ def _merge_override(
     """Merge a validated JSON override dictionary into an immutable RouterConfig."""
     preset = cfg.preset
     models = cfg.models
+    exclusivity = cfg.exclusivity
+    warnings: list[str] = list(cfg.config_warnings)
+    seen_warnings: set[str] = set(warnings)
 
-    raw_preset = raw.get("preset")
-    if allow_preset_change and isinstance(raw_preset, str):
-        norm_preset = raw_preset.strip().lower()
-        if norm_preset in MODEL_PRESETS:
-            preset = norm_preset
-            models = MODEL_PRESETS[norm_preset]
+    def _warn(msg: str) -> None:
+        if msg not in seen_warnings:
+            seen_warnings.add(msg)
+            warnings.append(msg)
+
+    for raw_key in sorted(raw.keys()):
+        if raw_key not in _KNOWN_TOP_LEVEL_KEYS:
+            _warn(f"{source_label}: unknown top-level key '{raw_key}'")
+
+    if "preset" in raw:
+        raw_preset = raw.get("preset")
+        if isinstance(raw_preset, str):
+            norm_preset = raw_preset.strip().lower()
+            if norm_preset in MODEL_PRESETS:
+                if allow_preset_change:
+                    preset = norm_preset
+                    models = MODEL_PRESETS[norm_preset]
+            else:
+                valid_presets = ", ".join(sorted(MODEL_PRESETS.keys()))
+                _warn(f"{source_label}: unknown preset '{raw_preset}' (valid: {valid_presets})")
+        else:
+            _warn(f"{source_label}: invalid preset value {raw_preset!r} (expected string)")
+
+    if "exclusivity" in raw:
+        raw_excl = raw.get("exclusivity")
+        if raw_excl is True:
+            exclusivity = "architect-builder-only"
+        elif raw_excl is False or raw_excl is None:
+            exclusivity = ""
+        elif isinstance(raw_excl, str):
+            norm_excl = raw_excl.strip().lower().replace("_", "-")
+            if norm_excl in ("architect-builder-only", "carbon-neon"):
+                exclusivity = "architect-builder-only"
+            elif norm_excl in ("", "none", "off", "false"):
+                exclusivity = ""
+            else:
+                _warn(
+                    f"{source_label}: unknown exclusivity '{raw_excl}' "
+                    "(expected 'architect-builder-only', 'carbon-neon', 'none', or boolean)"
+                )
+        else:
+            _warn(
+                f"{source_label}: invalid exclusivity value {raw_excl!r} "
+                "(expected 'architect-builder-only', 'carbon-neon', 'none', or boolean)"
+            )
 
     raw_models = raw.get("models")
     if allow_model_override and isinstance(raw_models, dict):
@@ -506,6 +562,12 @@ def _merge_override(
                 gemini_neon_xhigh_floor=float_updates.get(
                     "gemini_neon_xhigh_floor", thresholds.gemini_neon_xhigh_floor
                 ),
+                max_inline_doc_edits=int_updates.get(
+                    "max_inline_doc_edits", thresholds.max_inline_doc_edits
+                ),
+                max_inline_doc_batches=int_updates.get(
+                    "max_inline_doc_batches", thresholds.max_inline_doc_batches
+                ),
             )
 
     kw_updates: dict[str, tuple[str, ...]] = {}
@@ -519,6 +581,8 @@ def _merge_override(
         thresholds=thresholds,
         preset=preset,
         sources=(*cfg.sources, source_label),
+        exclusivity=exclusivity,
+        config_warnings=tuple(warnings),
         **kw_updates,
     )
 
@@ -568,6 +632,54 @@ def _global_config_candidates() -> list[tuple[Path, bool]]:
     return candidates
 
 
+def _resolve_worktree_main_repo(git_file: Path) -> Path | None:
+    """Resolve the main repository root from a git worktree's .git pointer file."""
+    try:
+        if not git_file.is_file():
+            return None
+        first_line = ""
+        for line in git_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if stripped:
+                first_line = stripped
+                break
+        if not first_line.lower().startswith("gitdir:"):
+            return None
+        raw_gitdir = first_line.split(":", 1)[1].strip()
+        if not raw_gitdir:
+            return None
+        gitdir_cand = Path(raw_gitdir)
+        gitdir = (
+            gitdir_cand.resolve()
+            if gitdir_cand.is_absolute()
+            else (git_file.parent / gitdir_cand).resolve()
+        )
+
+        common_dir: Path | None = None
+        commondir_file = gitdir / "commondir"
+        if commondir_file.is_file():
+            raw_common = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_common:
+                cand_common = Path(raw_common)
+                common_dir = (
+                    cand_common.resolve()
+                    if cand_common.is_absolute()
+                    else (gitdir / cand_common).resolve()
+                )
+        elif gitdir.parent.name == "worktrees":
+            common_dir = gitdir.parent.parent.resolve()
+
+        if common_dir is None or common_dir.name != ".git" or not common_dir.is_dir():
+            return None
+        main_repo = common_dir.parent.resolve()
+        wt_root = git_file.parent.resolve()
+        if main_repo == wt_root or not main_repo.is_dir():
+            return None
+        return main_repo
+    except OSError:
+        return None
+
+
 def _workspace_config_candidates(cwd: str = "", workspace_paths: Sequence[str] = ()) -> list[Path]:
     """Walk upward from cwd or workspace_paths[0] up to .git (inclusive) for workspace configs."""
     start_raw = cwd.strip() if cwd else ""
@@ -603,10 +715,25 @@ def _workspace_config_candidates(cwd: str = "", workspace_paths: Sequence[str] =
                 continue
         if level_hits:
             levels_bottom_up.append(level_hits)
+        git_entry = current / ".git"
         try:
-            has_git = (current / ".git").exists()
+            is_git_file = git_entry.is_file()
+            has_git = is_git_file or git_entry.exists()
         except OSError:
             break
+        if is_git_file:
+            main_repo = _resolve_worktree_main_repo(git_entry)
+            if main_repo is not None:
+                main_hits: list[Path] = []
+                for filename in ("alloy.json", "model-router.json"):
+                    candidate = main_repo / ".agents" / filename
+                    try:
+                        if candidate.is_file():
+                            main_hits.append(candidate)
+                    except OSError:
+                        continue
+                if main_hits:
+                    levels_bottom_up.append(main_hits)
         if has_git:
             break
         parent = current.parent

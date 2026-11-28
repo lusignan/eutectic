@@ -10,9 +10,16 @@ from typing import Any
 
 from .config import RouterConfig, turn_edits_state_path
 from .quota import atomic_write_json
-from .text import BYPASS_TURN_FLAGS
+from .text import BYPASS_TURN_FLAGS, INLINE_EDIT_TURN_FLAGS, extract_turn_flags
 
 ALLOW: dict[str, Any] = {"decision": "allow"}
+
+DOC_EXTENSIONS: frozenset[str] = frozenset({
+    ".md",
+    ".mdx",
+    ".rst",
+    ".txt",
+})
 
 EDIT_TOOLS: frozenset[str] = frozenset({
     "edit_file",
@@ -111,7 +118,9 @@ def handle_workflow(
                 parts.append(p.read_text(encoding="utf-8", errors="ignore"))
     src = "\n".join(parts)
     src_low = src.lower()
-    if "agent(" in src and not any(flag in src_low for flag in BYPASS_TURN_FLAGS):
+    if "agent(" in src and not any(
+        flag in src_low for flag in (BYPASS_TURN_FLAGS | INLINE_EDIT_TURN_FLAGS)
+    ):
         return {
             "decision": "deny",
             "reason": (
@@ -223,8 +232,11 @@ def handle_edit(
     cfg: RouterConfig | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Enforce lean (<1 MB) and heavy (>=1 MB) inline edit and planner-batch limits on Architect parents."""
+    """Enforce lean/heavy code edit caps and separate governance/doc edit caps on Architect parents."""
     if not is_gemini_parent(model_name):
+        return ALLOW
+
+    if extract_turn_flags(last_input) & (BYPASS_TURN_FLAGS | INLINE_EDIT_TURN_FLAGS):
         return ALLOW
 
     if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
@@ -245,7 +257,13 @@ def handle_edit(
     is_heavy = t_bytes >= th.heavy_transcript_bytes
     turn_salt, batch_id = latest_turn_and_batch_context(transcript_path)
 
-    if is_heavy:
+    target_ext = Path(normalized_target).suffix.lower() if normalized_target else ""
+    is_doc_target = target_ext in DOC_EXTENSIONS
+
+    if is_doc_target:
+        max_edits = th.max_inline_doc_edits
+        max_batches = th.max_inline_doc_batches
+    elif is_heavy:
         max_edits = th.max_inline_edits_heavy if batch_id else 1
         max_batches = th.max_inline_batches_heavy
     else:
@@ -273,27 +291,58 @@ def handle_edit(
     turn_key = f"{conv_id}:{digest}"
     raw_entry = pruned.get(turn_key)
     entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
-    prev_count = int(entry.get("count", 0))
-    raw_batches = entry.get("batches", [])
-    prev_batches = [str(b) for b in raw_batches if b] if isinstance(raw_batches, list) else []
+    prev_code_count = int(entry.get("count", 0))
+    raw_code_batches = entry.get("batches", [])
+    prev_code_batches = (
+        [str(b) for b in raw_code_batches if b] if isinstance(raw_code_batches, list) else []
+    )
+    prev_doc_count = int(entry.get("doc_count", 0))
+    raw_doc_batches = entry.get("doc_batches", [])
+    prev_doc_batches = (
+        [str(b) for b in raw_doc_batches if b] if isinstance(raw_doc_batches, list) else []
+    )
 
-    new_count = prev_count + 1
-    batches = [*prev_batches, batch_id] if batch_id and batch_id not in prev_batches else prev_batches
+    if is_doc_target:
+        new_count = prev_doc_count + 1
+        new_batches = (
+            [*prev_doc_batches, batch_id]
+            if batch_id and batch_id not in prev_doc_batches
+            else prev_doc_batches
+        )
+    else:
+        new_count = prev_code_count + 1
+        new_batches = (
+            [*prev_code_batches, batch_id]
+            if batch_id and batch_id not in prev_code_batches
+            else prev_code_batches
+        )
 
-    batch_ok = (len(batches) <= max_batches) if batch_id else True
+    batch_ok = (len(new_batches) <= max_batches) if batch_id else True
     if new_count <= max_edits and batch_ok:
-        pruned[turn_key] = {"count": new_count, "batches": batches, "ts": cur_now}
+        pruned[turn_key] = {
+            "count": prev_code_count if is_doc_target else new_count,
+            "batches": prev_code_batches if is_doc_target else new_batches,
+            "doc_count": new_count if is_doc_target else prev_doc_count,
+            "doc_batches": new_batches if is_doc_target else prev_doc_batches,
+            "ts": cur_now,
+        }
         atomic_write_json(state_file, pruned)
         return ALLOW
 
     if len(pruned) != len(state):
         atomic_write_json(state_file, pruned)
 
-    tier_note = (
-        f"heavy >=1 MB thread ({t_bytes // 1024} KB; {max_batches} parallel surgical batch / {max_edits} files max)"
-        if is_heavy
-        else f"lean <1 MB thread ({max_batches} batches / {max_edits} files max)"
-    )
+    if is_doc_target:
+        tier_note = (
+            f"documentation/governance edit budget ({max_batches} batches / {max_edits} doc files max)"
+        )
+    elif is_heavy:
+        tier_note = (
+            f"heavy >=1 MB thread ({t_bytes // 1024} KB; "
+            f"{max_batches} parallel surgical batch / {max_edits} files max)"
+        )
+    else:
+        tier_note = f"lean <1 MB thread ({max_batches} batches / {max_edits} files max)"
     if conf.models.builder_xhigh == conf.models.grunt_high:
         delegation_note = (
             f'Write the exact spec, dispatch code building to Builder ("{conf.models.builder_xhigh}"), '

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import RouterConfig
-from .quota import claude_pool_exhausted, gemini_headroom_ok, gemini_remaining_fraction
+from .quota import claude_pool_exhausted, gemini_headroom_ok, gemini_remaining_fraction, gpt_pool_exhausted
 from .text import (
     BYPASS_TURN_FLAGS,
     EXHAUSTED_FLAGS,
@@ -92,6 +92,7 @@ class RouteExplanation:
     carbon_neon_exclusive: bool = False
     preset: str = "antigravity"
     config_sources: tuple[str, ...] = ("defaults",)
+    config_warnings: tuple[str, ...] = ()
 
     def to_hook_response(self) -> dict[str, Any]:
         """Convert this explanation into the Antigravity PreToolUse JSON response."""
@@ -121,6 +122,7 @@ class RouteExplanation:
             "carbon_neon_exclusive": self.carbon_neon_exclusive,
             "preset": self.preset,
             "config_sources": list(self.config_sources),
+            "config_warnings": list(self.config_warnings),
             "hook_response": self.to_hook_response(),
         }
 
@@ -393,12 +395,13 @@ def explain_swarm_route(
             carbon_neon_exclusive=exclusive_state,
             preset=conf.preset,
             config_sources=conf.sources,
+            config_warnings=conf.config_warnings,
         )
 
     if turn_flags & BYPASS_TURN_FLAGS:
         return _make(
             "turn_flag.allow_gemini",
-            "Turn-level bypass flag ([allow-inline]/[bypass-router]/[allow-gemini]/[inline-gemini]) skips router overrides.",
+            "Turn-level [bypass-router] flag skips router overrides.",
         )
 
     if action not in ("add", "model"):
@@ -413,7 +416,13 @@ def explain_swarm_route(
             "Coordinator self-model switches are preserved as requested.",
         )
 
-    carbon_neon_only = is_carbon_neon_exclusive(worker_tags, turn_flags, last_input, brief)
+    carbon_neon_only = is_carbon_neon_exclusive(
+        worker_tags,
+        turn_flags,
+        last_input,
+        brief,
+        conf.exclusivity,
+    )
     carbon_aliases = {
         conf.models.architect.lower(),
         "gemini-4-carbon-high",
@@ -719,6 +728,27 @@ def explain_swarm_route(
         )
 
     if req_lower.startswith("gpt-"):
+        if (
+            claude_quota_override is None
+            and gem_rem > conf.thresholds.gemini_min_fallback_quota
+            and gpt_pool_exhausted(cfg=conf, gemini_quota_override=gemini_quota_override)
+        ):
+            target = classify_alloy_worker(
+                w_name,
+                brief,
+                conf,
+                claude_exhausted=True,
+                gemini_quota_override=gemini_quota_override,
+            )
+            return _make(
+                "claude.exhausted_failover",
+                (
+                    f"GPT/third-party pool exhausted (<= {conf.thresholds.claude_exhausted_threshold:.0%}); "
+                    f"failed over to {target}."
+                ),
+                overwrite_model=target,
+                exhausted_state=True,
+            )
         return _make(
             "gpt.passthrough",
             "Explicit GPT model request preserved.",

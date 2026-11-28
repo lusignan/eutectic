@@ -20,7 +20,7 @@ Once an unambiguous mathematical and file-level specification is locked (via Pla
 
 This skill explicitly authorizes invoking `swarm(action="add", ...)` for each stage worker below (or `Task` / `Agent` subagent calls under Claude Code with the `claude-code` preset).
 
-> **Vendor-neutral tags & turn flags:** Every worker header accepts vendor-neutral role tags (`[architect]`, `[architect-dyad]`, `[architect-build]`, `[builder]`, `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]`, `[grunt]`, `[grunt-low]`, `[forensic]`) alongside legacy aliases (`[carbon*]`, `[neon*]`, `[opus]`). Parent turns accept vendor-neutral flags (`[architect-builder-only]`, `[allow-inline]`, `[bypass-router]`, `[primary-exhausted]`) alongside legacy aliases (`[carbon-neon]`, `[allow-gemini]`, `[claude-exhausted]`).
+> **Vendor-neutral tags & turn flags:** Every worker header accepts vendor-neutral role tags (`[architect]`, `[architect-dyad]`, `[architect-build]`, `[builder]`, `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]`, `[grunt]`, `[grunt-low]`, `[forensic]`) alongside legacy aliases (`[carbon*]`, `[neon*]`, `[opus]`). Parent turns accept `[architect-builder-only]` (`[carbon-neon]`), `[primary-exhausted]` (`[claude-exhausted]`), `[allow-inline]` (`[allow-gemini]`, `[inline-gemini]`) to bypass inline edit caps only while keeping worker routing enforced, and `[bypass-router]` for full turn-level bypass.
 
 ## The Four Stages
 
@@ -52,10 +52,11 @@ Once both Stage 3 verification and Stage 4 audit pass, `[grunt]` / `[grunt-low]`
 
 ## Batching & Inline Edit Budget Discipline
 
-| Thread Size | Max Inline Edits / User Turn | Max Planner Batches / User Turn | Required Action When Exceeded |
+| Target & Thread Size | Max Inline Edits / User Turn | Max Planner Batches / User Turn | Required Action When Exceeded |
 |---|---|---|---|
-| **Lean (`< 1 MB`)** | `5` files | `2` batches | Dispatch `[builder]` (`[neon]`) builder |
-| **Heavy (`>= 1 MB`)** | `4` files | `1` parallel batch | Lock spec and dispatch `[builder]` (`[neon]`) builder immediately |
+| **Code - Lean (`< 1 MB`)** | `5` files | `2` batches | Dispatch `[builder]` (`[neon]`) builder |
+| **Code - Heavy (`>= 1 MB`)** | `4` files | `1` parallel batch | Lock spec and dispatch `[builder]` (`[neon]`) builder immediately |
+| **Docs / Governance (`.md`, `.mdx`, `.rst`, `.txt`)** | `10` files | `2` batches | Separate from code budget; dispatch `[grunt]` for bulk doc sweeps |
 
 Always apply three batching habits inside every stage:
 1. Batch all upfront `read_file` / search calls into **1** parallel turn.
@@ -74,15 +75,15 @@ Always apply three batching habits inside every stage:
 
 ## Quota Failover Regimes
 
-Model Router tracks dual-window quota state across both `transcript_full.jsonl` (`swarm(action="models")` weekly/effective snapshots) and Language Server `GetCascadeModelConfigData` (5h window) with `resetTime`-aware caching:
+Model Router tracks dual-window quota state across `transcript_full.jsonl` (`swarm(action="models")` weekly snapshots and `<SYSTEM_MESSAGE>` third-party `429` alerts with `Resets in <duration>`, polled before 5h RPC across `claude-*` and `gpt-*` pools) and Language Server `GetCascadeModelConfigData` (5h window) with `resetTime`-aware caching:
 
 | Quota Regime | Condition | Grunt Routing | Builder Routing |
 |---|---|---|---|
 | **Normal** | Primary Grunt `> 2%`, Builder `>= 20%` | `grunt_high` / `grunt_low` | `builder_xhigh` |
-| **Primary Exhausted** | Primary Grunt `<= 2%` (before `claude_reset_ts`) or `[primary-exhausted]` (`[claude-exhausted]`), Builder `> 5%` | `failover_grunt_high` / `failover_grunt_low` | `builder_xhigh` |
-| **Builder Constrained** | Builder `5%–19%` | `grunt_high` / `grunt_low` | `builder_high` (or `builder_xhigh` if `>= 15%` + specialist tag/keyword) |
+| **Primary / Third-Party Exhausted** | Primary Grunt or GPT `<= 2%` (before `reset_ts`) or `[primary-exhausted]` (`[claude-exhausted]`), Builder `> 5%` | `failover_grunt_high` / `failover_grunt_low` | `builder_xhigh` |
+| **Builder Constrained** | Builder `5%-19%` | `grunt_high` / `grunt_low` | `builder_high` (or `builder_xhigh` if `>= 15%` + specialist tag/keyword) |
 | **Builder Exhausted** | Builder `< 5%`, Primary Grunt `> 2%` | `grunt_high` / `grunt_low` | Overflow to `grunt_high` |
-| **Exclusivity (`[architect-builder-only]` / `[carbon-neon]`)** | Flag or phrase active | Locked to `builder_xhigh` / `builder_high` | Locked to `builder_xhigh` / `builder_high` (zero Grunt/Failover overflow) |
+| **Exclusivity (`[architect-builder-only]` / `[carbon-neon]` / config `"exclusivity"`)** | Flag, phrase, or config active | Locked to `builder_xhigh` / `builder_high` | Locked to `builder_xhigh` / `builder_high` (zero Grunt/Failover overflow) |
 
 ## Ready-to-Use Swarm Dispatch Templates (Antigravity Preset)
 

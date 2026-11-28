@@ -8,7 +8,7 @@ from .alloy import RouteExplanation, explain_swarm_route, is_swarm_control_tool
 from .config import RouterConfig
 from .guards import handle_edit
 from .quota import QUOTA_ERROR_MARKERS, handle_post_tool_use
-from .text import BYPASS_TURN_FLAGS, extract_turn_flags
+from .text import BYPASS_TURN_FLAGS, INLINE_EDIT_TURN_FLAGS, extract_turn_flags
 
 CLAUDE_CODE_EDIT_TOOLS: frozenset[str] = frozenset({
     "Edit",
@@ -143,6 +143,8 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
 
     # Case C: Inline file edits when an Architect-tier parent is active
     if tool_name in CLAUDE_CODE_EDIT_TOOLS:
+        if turn_flags & INLINE_EDIT_TURN_FLAGS:
+            return {}
         parent_model = str(payload.get("model") or os.environ.get("CLAUDE_MODEL") or "").strip().lower()
         if not _is_claude_code_architect_parent(parent_model, cfg):
             return {}

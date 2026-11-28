@@ -6,10 +6,13 @@ import re
 _CODE_SPAN_RE = re.compile(r"```.*?```|`[^`]*`", re.DOTALL)
 
 BYPASS_TURN_FLAGS: frozenset[str] = frozenset({
+    "[bypass-router]",
+})
+
+INLINE_EDIT_TURN_FLAGS: frozenset[str] = frozenset({
+    "[allow-inline]",
     "[allow-gemini]",
     "[inline-gemini]",
-    "[allow-inline]",
-    "[bypass-router]",
 })
 
 EXHAUSTED_FLAGS: frozenset[str] = frozenset({
@@ -113,8 +116,11 @@ def is_carbon_neon_exclusive(
     turn_flags: set[str],
     last_input: str,
     brief: str,
+    cfg_exclusivity: str = "",
 ) -> bool:
-    """Return True when the user or worker header explicitly requests strict Architect/Builder exclusivity."""
+    """Return True when config, user input, or worker header requests strict Architect/Builder exclusivity."""
+    if cfg_exclusivity.strip().lower() in ("architect-builder-only", "carbon-neon"):
+        return True
     if (worker_tags & EXCLUSIVITY_FLAGS) or (turn_flags & EXCLUSIVITY_FLAGS):
         return True
     clean_in = strip_code_spans(last_input)

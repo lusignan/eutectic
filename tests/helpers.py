@@ -26,32 +26,41 @@ def iso_utc(ts: float) -> str:
 
 def make_swarm_models_line(
     step_ts: float,
-    claude_pct: str,
+    claude_pct: str | None,
     gemini_pct: str = "93%",
     claude_reset_ts: float | None = None,
     gemini_reset_ts: float | None = None,
+    gpt_pct: str | None = None,
+    gpt_reset_ts: float | None = None,
 ) -> str:
     """Build a synthetic transcript_full.jsonl TOOL_RESULT line matching swarm(action='models')."""
     rst_c = iso_utc(claude_reset_ts if claude_reset_ts is not None else step_ts + 3600.0)
     rst_g = iso_utc(gemini_reset_ts if gemini_reset_ts is not None else step_ts + 3600.0)
+    rst_gpt = iso_utc(gpt_reset_ts if gpt_reset_ts is not None else step_ts + 3600.0)
+    quotas: dict[str, dict[str, str]] = {
+        "gemini-4-neon-xhigh": {"quota_remaining": gemini_pct, "quota_resets": rst_g},
+        "gemini-4-hydrogen-high": {"quota_remaining": gemini_pct, "quota_resets": rst_g},
+    }
+    models: list[str] = [
+        "gemini-4-carbon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen-high",
+    ]
+    if claude_pct is not None:
+        models = ["claude-sonnet-5-5-high", "claude-sonnet-5-5-low", *models]
+        quotas["claude-sonnet-5-5-high"] = {"quota_remaining": claude_pct, "quota_resets": rst_c}
+        quotas["claude-sonnet-5-5-low"] = {"quota_remaining": claude_pct, "quota_resets": rst_c}
+    if gpt_pct is not None:
+        models.append("gpt-5")
+        quotas["gpt-5"] = {"quota_remaining": gpt_pct, "quota_resets": rst_gpt}
     inner = {
-        "models": [
-            "claude-sonnet-5-5-high",
-            "claude-sonnet-5-5-low",
-            "gemini-4-carbon-high",
-            "gemini-4-neon-xhigh",
-            "gemini-4-hydrogen-high",
-        ],
+        "models": models,
         "display_names": {
             "claude-sonnet-5-5-high": "Claude Sonnet 5.5 High",
             "gemini-4-neon-xhigh": "Gemini 4 Neon XHigh",
+            "gpt-5": "GPT-5",
         },
-        "quotas": {
-            "claude-sonnet-5-5-high": {"quota_remaining": claude_pct, "quota_resets": rst_c},
-            "claude-sonnet-5-5-low": {"quota_remaining": claude_pct, "quota_resets": rst_c},
-            "gemini-4-neon-xhigh": {"quota_remaining": gemini_pct, "quota_resets": rst_g},
-            "gemini-4-hydrogen-high": {"quota_remaining": gemini_pct, "quota_resets": rst_g},
-        },
+        "quotas": quotas,
     }
     outer = {
         "step_index": 42,
@@ -60,6 +69,23 @@ def make_swarm_models_line(
         "content": json.dumps(inner),
     }
     return json.dumps(outer)
+
+
+def make_system_quota_error_line(
+    step_ts: float,
+    content: str,
+    source: str = "SYSTEM",
+    msg_type: str = "SYSTEM_MESSAGE",
+) -> str:
+    """Build a synthetic transcript_full.jsonl SYSTEM_MESSAGE (or prose) quota error line."""
+    rec: dict[str, Any] = {
+        "step_index": 55,
+        "type": msg_type,
+        "source": source,
+        "created_at": iso_utc(step_ts),
+        "content": content,
+    }
+    return json.dumps(rec)
 
 
 def swarm_payload(
@@ -109,6 +135,7 @@ class RouterTestBase(unittest.TestCase):
                 "MODEL_ROUTER_BRAIN_DIR": str(self.brain_dir),
                 "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
                 "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
+                "MODEL_ROUTER_GPT_QUOTA": "",
                 "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
                 "MODEL_ROUTER_CONFIG_PATH": "",
                 "AGY_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
@@ -116,6 +143,7 @@ class RouterTestBase(unittest.TestCase):
                 "AGY_ROUTER_BRAIN_DIR": str(self.brain_dir),
                 "AGY_ROUTER_CLAUDE_QUOTA": "0.55",
                 "AGY_ROUTER_GEMINI_QUOTA": "0.93",
+                "AGY_ROUTER_GPT_QUOTA": "",
                 "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
                 "AGY_ROUTER_CONFIG_PATH": "",
                 "PLUGIN_DATA": "",

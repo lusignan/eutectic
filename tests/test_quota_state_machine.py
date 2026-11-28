@@ -6,17 +6,27 @@ import os
 import unittest
 from unittest import mock
 
-from tests.helpers import RouterTestBase, iso_utc, make_swarm_models_line
+from tests.helpers import (
+    RouterTestBase,
+    iso_utc,
+    make_swarm_models_line,
+    make_system_quota_error_line,
+)
 
 # isort: split
 from model_router import (
     RouterConfig,
     claude_pool_exhausted,
     decide,
+    explain_swarm_route,
+    gpt_pool_exhausted,
     parse_iso_utc,
     parse_pct_fraction,
+    parse_reset_timestamp,
+    poll_transcripts_for_quota,
     refresh_quota_snapshot,
 )
+from model_router.quota import candidate_full_transcripts
 
 
 class TestQuotaStateMachine(RouterTestBase):
@@ -290,6 +300,504 @@ class TestQuotaStateMachine(RouterTestBase):
             self.assertTrue(refreshed["exhausted"])
             self.assertAlmostEqual(refreshed["snapshot"]["gemini_rem"], 0.91, places=3)
             self.assertEqual(refreshed["snapshot"]["claude_rem"], 0.0)
+
+    def test_parse_reset_timestamp_iso_and_relative_durations(self) -> None:
+        base = 1795340000.0
+        t_iso = base + 7200.0
+        parsed_iso = parse_reset_timestamp(f"HTTP 429 until {iso_utc(t_iso)}", base)
+        self.assertIsNotNone(parsed_iso)
+        assert parsed_iso is not None
+        self.assertAlmostEqual(parsed_iso, t_iso, places=2)
+
+        # 98h45m24s = 98*3600 + 45*60 + 24 = 355524s
+        parsed_rel = parse_reset_timestamp("Third-party quota reached. Resets in 98h45m24s.", base)
+        self.assertAlmostEqual(parsed_rel or 0.0, base + 355524.0, places=3)
+
+        # Days + hours + minutes + fractional seconds
+        parsed_full = parse_reset_timestamp("Resets in 4d 2h 10m 5.5s", base)
+        expected_full = base + 4 * 86400.0 + 2 * 3600.0 + 10 * 60.0 + 5.5
+        self.assertAlmostEqual(parsed_full or 0.0, expected_full, places=3)
+
+        # Single units and negative cases (ms, zero duration, prose without numbers)
+        self.assertAlmostEqual(parse_reset_timestamp("Resets in 15m", base) or 0.0, base + 900.0, places=3)
+        self.assertAlmostEqual(parse_reset_timestamp("Resets in 30s", base) or 0.0, base + 30.0, places=3)
+        self.assertIsNone(parse_reset_timestamp("Resets in 5ms", base))
+        self.assertIsNone(parse_reset_timestamp("Resets in 0s", base))
+        self.assertIsNone(parse_reset_timestamp("Resets in Monday", base))
+        self.assertIsNone(parse_reset_timestamp("", base))
+
+        # PostToolUse 429 with relative duration records exact reset timestamp for Claude & GPT.
+        with mock.patch("model_router.quota.time.time", return_value=base):
+            decide(
+                {
+                    "hookEventName": "PostToolUse",
+                    "transcriptPath": str(self.transcript_path),
+                    "error": "HTTP 429 Third-party quota reached. Resets in 98h45m24s.",
+                    "toolCall": {
+                        "name": "swarm",
+                        "args": {"action": "add", "name": "grunt-sync", "model": "claude-sonnet-5-5-high"},
+                    },
+                }
+            )
+        snap = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        self.assertTrue(snap["exhausted"])
+        self.assertAlmostEqual(snap["claude_reset_ts"], base + 355524.0, places=2)
+        self.assertAlmostEqual(snap["gpt_reset_ts"], base + 355524.0, places=2)
+
+    def test_ls_vs_transcript_preemption_race_weekly_exhaustion_wins(self) -> None:
+        now = 1795343200.0
+        t_step = now - 20.0
+        t_reset = now + 7200.0
+
+        # Transcript records weekly Claude exhaustion (0%), while LS 5h RPC still reports 100% healthy.
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(t_step, "0%", "60%", claude_reset_ts=t_reset) + "\n",
+            encoding="utf-8",
+        )
+        ls_healthy = {
+            "addr": "127.0.0.1:9999",
+            "ts": now,
+            "exhausted": False,
+            "claude_rem": 1.0,
+            "claude_reset_ts": now + 1800.0,
+            "gpt_rem": 1.0,
+            "gpt_reset_ts": now + 1800.0,
+            "gemini_rem": 0.88,
+            "gemini_reset_ts": now + 3600.0,
+            "source": "ls",
+        }
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "AGY_ROUTER_CLAUDE_QUOTA": "",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            },
+        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+            # Cold cache: transcript must be polled before LS so LS cannot preempt weekly exhaustion.
+            self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=now))
+            merged = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(merged["exhausted"])
+            self.assertEqual(merged["claude_rem"], 0.0)
+            self.assertAlmostEqual(merged["gemini_rem"], 0.88, places=3)
+            self.assertEqual(merged["source"], "transcript")
+
+        # Reverse: transcript is healthy (80%), but LS 5h RPC reports 0% exhausted -> must fail over.
+        self.cache_path.unlink()
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(t_step, "80%", "90%", claude_reset_ts=t_reset) + "\n",
+            encoding="utf-8",
+        )
+        ls_exhausted = dict(ls_healthy, exhausted=True, claude_rem=0.0)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "AGY_ROUTER_CLAUDE_QUOTA": "",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            },
+        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_exhausted):
+            self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=now))
+            merged2 = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(merged2["exhausted"])
+            self.assertEqual(merged2["claude_rem"], 0.0)
+
+        # If LS reports Gemini below fallback floor (<= 5%), failover must re-evaluate to False.
+        self.cache_path.unlink()
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(t_step, "0%", "90%", claude_reset_ts=t_reset) + "\n",
+            encoding="utf-8",
+        )
+        ls_low_gem = dict(ls_healthy, gemini_rem=0.02)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "AGY_ROUTER_CLAUDE_QUOTA": "",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            },
+        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_low_gem):
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=now))
+
+    def test_system_message_third_party_429_detection_and_prose_immunity(self) -> None:
+        t_err = 1795342000.0
+        expected_rst = t_err + 98 * 3600.0 + 45 * 60.0 + 24.0
+        alert_text = "Worker failed: Third-party quota reached (HTTP 429). Resets in 98h45m24s."
+
+        # Immunity check: USER_INPUT, PLANNER_RESPONSE, TOOL_RESULT, and non-SYSTEM source are ignored.
+        self.transcript_full_path.write_text(
+            "\n".join(
+                [
+                    make_system_quota_error_line(t_err, alert_text, source="USER", msg_type="USER_INPUT"),
+                    make_system_quota_error_line(t_err + 1, alert_text, source="AGENT", msg_type="PLANNER_RESPONSE"),
+                    make_system_quota_error_line(t_err + 2, alert_text, source="SYSTEM", msg_type="TOOL_RESULT"),
+                    make_system_quota_error_line(t_err + 3, alert_text, source="AGENT", msg_type="SYSTEM_MESSAGE"),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            self.assertIsNone(poll_transcripts_for_quota(str(self.transcript_path), now=t_err + 10.0))
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_err + 10.0))
+
+        # Genuine SYSTEM_MESSAGE third-party 429 triggers exhaustion for Claude and GPT until reset_ts.
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(t_err - 30.0, "65%", "91%", gpt_pct="65%")
+            + "\n"
+            + make_system_quota_error_line(t_err, alert_text, source="SYSTEM", msg_type="SYSTEM_MESSAGE")
+            + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t_err + 15.0))
+            snap = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(snap["exhausted"])
+            self.assertEqual(snap["claude_rem"], 0.0)
+            self.assertEqual(snap["gpt_rem"], 0.0)
+            self.assertAlmostEqual(snap["claude_reset_ts"], expected_rst, places=2)
+            self.assertAlmostEqual(snap["gpt_reset_ts"], expected_rst, places=2)
+            self.assertAlmostEqual(snap["error_ts"], t_err, places=2)
+            self.assertTrue(gpt_pool_exhausted(now=t_err + 15.0))
+
+            # Even if a newer swarm(models) step appears healthy before expected_rst, cached error_ts holds.
+            with self.transcript_full_path.open("a", encoding="utf-8") as fh:
+                fh.write(make_swarm_models_line(t_err + 60.0, "100%", "90%", gpt_pct="100%") + "\n")
+            self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t_err + 120.0))
+
+            # Once now >= expected_rst, exhaustion clears cleanly.
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=expected_rst + 5.0))
+            self.assertFalse(gpt_pool_exhausted(now=expected_rst + 5.0))
+
+        # Verify 7-day candidate horizon discovers a 3-day-old sibling transcript (within 604800s).
+        sib_log = self.brain_dir / "conv_old" / ".system_generated" / "logs" / "transcript_full.jsonl"
+        sib_log.parent.mkdir(parents=True, exist_ok=True)
+        sib_log.write_text("{}\n", encoding="utf-8")
+        three_days_ago = t_err - 3 * 86400.0
+        os.utime(sib_log, (three_days_ago, three_days_ago))
+        cands = candidate_full_transcripts(str(self.transcript_path), now=t_err)
+        self.assertIn(sib_log, cands)
+
+    def test_gpt_pool_exhausted_and_stage7_failover(self) -> None:
+        now = 1795343000.0
+        t_reset = now + 7200.0
+
+        # Snapshot with healthy Claude (55%) and exhausted GPT (0%): only GPT pool is exhausted.
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(
+                now - 10.0,
+                claude_pct="55%",
+                gemini_pct="92%",
+                gpt_pct="0%",
+                gpt_reset_ts=t_reset,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=now))
+            self.assertTrue(gpt_pool_exhausted(now=now))
+            self.assertFalse(gpt_pool_exhausted(now=t_reset + 10.0))
+
+        # Stage 7: explicit gpt-5 fails over when gpt_pool_exhausted is True (via cache or env).
+        with mock.patch("model_router.quota.time.time", return_value=now):
+            exp_fail = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": "solver-dev",
+                    "model": "gpt-5",
+                    "brief": "Implement vectorized Kalman filter in solver.py.",
+                }
+            )
+        self.assertEqual(exp_fail.rule_id, "claude.exhausted_failover")
+        self.assertTrue(exp_fail.claude_exhausted)
+        self.assertEqual(exp_fail.overwrite_model, RouterConfig.default().models.neon_xhigh)
+
+        # Env override MODEL_ROUTER_GPT_QUOTA=0.50 restores passthrough.
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_GPT_QUOTA": "0.50"}):
+            self.assertFalse(gpt_pool_exhausted(now=now))
+            exp_ok = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": "solver-dev",
+                    "model": "gpt-5",
+                    "brief": "Implement vectorized Kalman filter in solver.py.",
+                }
+            )
+        self.assertEqual(exp_ok.rule_id, "gpt.passthrough")
+        self.assertIsNone(exp_ok.overwrite_model)
+        self.assertFalse(exp_ok.claude_exhausted)
+
+        # GPT-only snapshot (no claude keys) is accepted by poll_transcripts_for_quota.
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(
+                now - 5.0,
+                claude_pct=None,
+                gemini_pct="90%",
+                gpt_pct="0%",
+                gpt_reset_ts=t_reset,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        snap_gpt_only = poll_transcripts_for_quota(str(self.transcript_path), now=now)
+        self.assertIsNotNone(snap_gpt_only)
+        assert snap_gpt_only is not None
+        self.assertEqual(snap_gpt_only["gpt_rem"], 0.0)
+        self.assertTrue(snap_gpt_only["exhausted"])
+
+    def test_post_tool_use_preserves_active_post_tool_error_and_system_message_429(self) -> None:
+        t_old_step = 1795340000.0
+        t_err = 1795342000.0
+        expected_rst = t_err + 98 * 3600.0 + 45 * 60.0 + 24.0
+
+        # 1A: Cold cache + older healthy swarm(models) in 7-day horizon, followed by HTTP 429 PostToolUse,
+        # then a non-error PostToolUse (e.g. swarm status). Active post_tool_error must NOT be clobbered.
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(t_old_step, "85%", "92%", gpt_pct="85%") + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            with mock.patch("model_router.quota.time.time", return_value=t_err):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "error": "HTTP 429 Third-party quota reached. Resets in 98h45m24s.",
+                        "toolCall": {
+                            "name": "swarm",
+                            "args": {"action": "add", "name": "grunt-sync", "model": "claude-sonnet-5-5-high"},
+                        },
+                    }
+                )
+            with mock.patch("model_router.quota.time.time", return_value=t_err + 5.0):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "swarm", "args": {"action": "status"}},
+                    }
+                )
+            after_non_err = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_non_err["source"], "post_tool_error")
+            self.assertTrue(after_non_err["exhausted"])
+            self.assertAlmostEqual(after_non_err["error_ts"], t_err, places=2)
+            self.assertAlmostEqual(after_non_err["claude_reset_ts"], expected_rst, places=2)
+            self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t_err + 45.0))
+
+        # 1B: <SYSTEM_MESSAGE> 429 cached, then a newer 5h "100%" swarm(models) flushes and PostToolUse fires.
+        self.cache_path.unlink()
+        alert_text = "Worker failed: Third-party quota reached (HTTP 429). Resets in 98h45m24s."
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(t_err - 30.0, "65%", "91%", gpt_pct="65%")
+            + "\n"
+            + make_system_quota_error_line(t_err, alert_text, source="SYSTEM", msg_type="SYSTEM_MESSAGE")
+            + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t_err + 10.0))
+            with self.transcript_full_path.open("a", encoding="utf-8") as fh:
+                fh.write(make_swarm_models_line(t_err + 60.0, "100%", "90%", gpt_pct="100%") + "\n")
+            with mock.patch("model_router.quota.time.time", return_value=t_err + 65.0):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "swarm", "args": {"action": "models"}},
+                    }
+                )
+            after_models = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(after_models["exhausted"])
+            self.assertEqual(after_models["claude_rem"], 0.0)
+            self.assertEqual(after_models["gpt_rem"], 0.0)
+            self.assertAlmostEqual(after_models["error_ts"], t_err, places=2)
+            self.assertAlmostEqual(after_models["claude_reset_ts"], expected_rst, places=2)
+            self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t_err + 120.0))
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=expected_rst + 5.0))
+
+    def test_refresh_quota_snapshot_preserves_active_post_tool_error_and_weekly_gpt_cap(self) -> None:
+        now = 1795343000.0
+        t_reset = now + 7200.0
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(now - 600.0, "80%", "75%", gpt_pct="80%") + "\n",
+            encoding="utf-8",
+        )
+        self.cache_path.write_text(
+            json.dumps(
+                {
+                    "ts": now - 60.0,
+                    "error_ts": now - 60.0,
+                    "exhausted": True,
+                    "claude_rem": 0.0,
+                    "claude_reset_ts": t_reset,
+                    "gpt_rem": 0.0,
+                    "gpt_reset_ts": t_reset,
+                    "gemini_rem": 0.60,
+                    "source": "post_tool_error",
+                }
+            ),
+            encoding="utf-8",
+        )
+        ls_healthy = {
+            "addr": "127.0.0.1:9999",
+            "ts": now,
+            "exhausted": False,
+            "claude_rem": 1.0,
+            "claude_reset_ts": now + 1800.0,
+            "gpt_rem": 1.0,
+            "gpt_reset_ts": now + 1800.0,
+            "gemini_rem": 0.89,
+            "gemini_reset_ts": now + 3600.0,
+            "source": "ls",
+        }
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "AGY_ROUTER_CLAUDE_QUOTA": "",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            },
+        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+            refreshed = refresh_quota_snapshot(
+                cfg=RouterConfig.default(),
+                transcript_path=str(self.transcript_path),
+                now=now,
+            )
+            self.assertTrue(refreshed["exhausted"])
+            self.assertEqual(refreshed["snapshot"]["source"], "post_tool_error")
+            self.assertTrue(refreshed["snapshot"]["exhausted"])
+            self.assertEqual(refreshed["snapshot"]["claude_rem"], 0.0)
+            self.assertEqual(refreshed["snapshot"]["gpt_rem"], 0.0)
+            self.assertAlmostEqual(refreshed["snapshot"]["gemini_rem"], 0.89, places=3)
+
+        # Also verify refresh_quota_snapshot preserves weekly gpt_rem=0.0 when Claude is healthy.
+        self.cache_path.write_text(
+            json.dumps(
+                {
+                    "ts": now - 60.0,
+                    "step_ts": now - 600.0,
+                    "exhausted": False,
+                    "claude_rem": 0.55,
+                    "claude_reset_ts": t_reset,
+                    "gpt_rem": 0.0,
+                    "gpt_reset_ts": t_reset,
+                    "gemini_rem": 0.75,
+                    "source": "transcript",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "AGY_ROUTER_CLAUDE_QUOTA": "",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            },
+        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+            refreshed_gpt = refresh_quota_snapshot(
+                cfg=RouterConfig.default(),
+                transcript_path=str(self.transcript_path),
+                now=now,
+            )
+            self.assertFalse(refreshed_gpt["exhausted"])
+            self.assertEqual(refreshed_gpt["snapshot"]["gpt_rem"], 0.0)
+            self.assertAlmostEqual(refreshed_gpt["snapshot"]["gpt_reset_ts"], t_reset, places=2)
+            self.assertTrue(gpt_pool_exhausted(now=now))
+
+    def test_ls_5h_rpc_preserves_weekly_gpt_cap_across_ttls_and_stage7_respects_gemini_override(
+        self,
+    ) -> None:
+        t0 = 1795343000.0
+        t_reset = t0 + 7200.0
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(
+                t0 - 10.0,
+                claude_pct="55%",
+                gemini_pct="92%",
+                gpt_pct="0%",
+                gpt_reset_ts=t_reset,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ls_healthy = {
+            "addr": "127.0.0.1:9999",
+            "ts": t0,
+            "exhausted": False,
+            "claude_rem": 1.0,
+            "claude_reset_ts": t0 + 1800.0,
+            "gpt_rem": 1.0,
+            "gpt_reset_ts": t0 + 1800.0,
+            "gemini_rem": 0.90,
+            "gemini_reset_ts": t0 + 3600.0,
+            "source": "ls",
+        }
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "AGY_ROUTER_CLAUDE_QUOTA": "",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            },
+        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+            # Initial poll loads transcript (Claude 55%, GPT 0%).
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t0))
+            self.assertTrue(gpt_pool_exhausted(now=t0))
+
+            # Across two consecutive 30s TTL expirations, 5h LS RPC must NOT clear weekly GPT cap.
+            for t_later in (t0 + 35.0, t0 + 75.0):
+                ls_tick = dict(ls_healthy, ts=t_later)
+                with mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_tick):
+                    self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_later))
+                    self.assertTrue(gpt_pool_exhausted(now=t_later))
+                    cached = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                    self.assertEqual(cached["gpt_rem"], 0.0)
+                    self.assertAlmostEqual(cached["gpt_reset_ts"], t_reset, places=2)
+
+            # Once now >= t_reset, LS refresh clears GPT exhaustion cleanly.
+            ls_after = dict(ls_healthy, ts=t_reset + 10.0)
+            with mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_after):
+                self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_reset + 10.0))
+                self.assertFalse(gpt_pool_exhausted(now=t_reset + 10.0))
+                cached_after = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                self.assertEqual(cached_after["gpt_rem"], 1.0)
+
+        # Stage 7 on gpt-oss-120b-medium respects simulated gemini_quota_override=0.01 (no failover when
+        # Gemini is below fallback floor) vs healthy Gemini headroom (fails over).
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_GPT_QUOTA": "0.0"}):
+            exp_low_gem = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": "solver-dev",
+                    "model": "gpt-oss-120b-medium",
+                    "brief": "Implement vectorized Kalman filter in solver.py.",
+                },
+                gemini_quota_override=0.01,
+            )
+            self.assertEqual(exp_low_gem.rule_id, "gpt.passthrough")
+            self.assertIsNone(exp_low_gem.overwrite_model)
+            self.assertFalse(exp_low_gem.claude_exhausted)
+
+            exp_healthy_gem = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": "solver-dev",
+                    "model": "gpt-oss-120b-medium",
+                    "brief": "Implement vectorized Kalman filter in solver.py.",
+                },
+                gemini_quota_override=0.90,
+            )
+            self.assertEqual(exp_healthy_gem.rule_id, "claude.exhausted_failover")
+            self.assertTrue(exp_healthy_gem.claude_exhausted)
+            self.assertEqual(exp_healthy_gem.overwrite_model, RouterConfig.default().models.neon_xhigh)
 
 
 if __name__ == "__main__":

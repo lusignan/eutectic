@@ -1,15 +1,17 @@
 """Tests for 4-Stage Model Alloy classification, Research Dyad upgrades, exclusivity, and layered config."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 from tests.helpers import RouterTestBase, swarm_payload
 
 # isort: split
-from model_router import AlloyConfig, RouterConfig, decide, explain_swarm_route, load_config
+from model_router import AlloyConfig, RouterConfig, decide, explain_swarm_route, load_config, main
 
 
 class TestAlloyAndDyadRouting(RouterTestBase):
@@ -373,6 +375,169 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 )
                 self.assertEqual(exp_up.rule_id, "neon.dyad_or_kernel_upgrade")
                 self.assertEqual(exp_up.overwrite_model, self.models.neon_xhigh)
+
+    def test_config_exclusivity_field_normalization_and_override(self) -> None:
+        raw_vals: tuple[object, ...] = (
+            True,
+            "architect-builder-only",
+            "carbon-neon",
+            "architect_builder_only",
+            "carbon_neon",
+        )
+        for idx, raw_val in enumerate(raw_vals):
+            with self.subTest(exclusivity=raw_val):
+                cfg_file = self.tmp_dir / f"excl_{idx}.json"
+                cfg_file.write_text(json.dumps({"exclusivity": raw_val}), encoding="utf-8")
+                with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(cfg_file)}):
+                    cfg = load_config()
+                self.assertEqual(cfg.exclusivity, "architect-builder-only")
+                self.assertEqual(cfg.config_warnings, ())
+
+                exp_grunt = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "sync-status",
+                        "model": self.models.sonnet_high,
+                        "brief": "Update STATUS.md and export HTML report.",
+                    },
+                    cfg=cfg,
+                )
+                self.assertTrue(exp_grunt.carbon_neon_exclusive)
+                self.assertEqual(exp_grunt.rule_id, "exclusivity.neon")
+                self.assertEqual(exp_grunt.overwrite_model, self.models.neon_xhigh)
+
+                exp_arch = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "arch-audit",
+                        "model": self.models.carbon,
+                        "brief": "@arch-audit [architect]\nAudit patch 1; do NOT call edit_file.",
+                    },
+                    cfg=cfg,
+                )
+                self.assertTrue(exp_arch.carbon_neon_exclusive)
+                self.assertEqual(exp_arch.rule_id, "exclusivity.carbon")
+                self.assertIsNone(exp_arch.overwrite_model)
+
+        # Workspace config can disable global exclusivity via False / None / "" / "none" / "off" / "false".
+        global_on = self.tmp_dir / "global_excl_on.json"
+        global_on.write_text(json.dumps({"exclusivity": "architect-builder-only"}), encoding="utf-8")
+        off_vals: tuple[object, ...] = (False, None, "", "none", "off", "false")
+        for idx, off_val in enumerate(off_vals):
+            with self.subTest(disable_val=off_val):
+                repo = self.tmp_dir / f"repo_off_{idx}"
+                (repo / ".git").mkdir(parents=True, exist_ok=True)
+                (repo / ".agents").mkdir(parents=True, exist_ok=True)
+                (repo / ".agents" / "model-router.json").write_text(
+                    json.dumps({"exclusivity": off_val}), encoding="utf-8"
+                )
+                with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(global_on)}):
+                    cfg_off = load_config(cwd=str(repo))
+                self.assertEqual(cfg_off.exclusivity, "")
+                self.assertEqual(cfg_off.config_warnings, ())
+
+    def test_config_warnings_surfaced_in_explain_json_and_pretty(self) -> None:
+        repo = self.tmp_dir / "warn_repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".agents").mkdir(parents=True)
+        (repo / ".agents" / "model-router.json").write_text(
+            json.dumps(
+                {
+                    "preset": "nonexistent-preset",
+                    "exclusivity": "strict-mode",
+                    "unknown_option": 42,
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_config(cwd=str(repo))
+        self.assertEqual(len(cfg.config_warnings), 3)
+        joined = "\n".join(cfg.config_warnings)
+        self.assertIn("unknown top-level key 'unknown_option'", joined)
+        self.assertIn("unknown preset 'nonexistent-preset'", joined)
+        self.assertIn("unknown exclusivity 'strict-mode'", joined)
+
+        buf_json = io.StringIO()
+        with redirect_stdout(buf_json):
+            rc = main(["--explain", "--cwd", str(repo), "--name", "sync-status", "--brief", "Update STATUS.md"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf_json.getvalue())
+        self.assertEqual(len(parsed["config_warnings"]), 3)
+
+        buf_pretty = io.StringIO()
+        with redirect_stdout(buf_pretty):
+            rc_p = main(
+                [
+                    "--explain",
+                    "--pretty",
+                    "--cwd",
+                    str(repo),
+                    "--name",
+                    "sync-status",
+                    "--brief",
+                    "Update STATUS.md",
+                ]
+            )
+        self.assertEqual(rc_p, 0)
+        pretty_out = buf_pretty.getvalue()
+        self.assertIn("Config warnings :", pretty_out)
+        self.assertIn("unknown_option", pretty_out)
+
+    def test_git_worktree_dot_git_file_inherits_main_repo_config_as_base_layer(self) -> None:
+        main_repo = self.tmp_dir / "main_repo"
+        wt_gitdir = main_repo / ".git" / "worktrees" / "wt1"
+        wt_gitdir.mkdir(parents=True)
+        (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+        (main_repo / ".agents").mkdir(parents=True)
+        (main_repo / ".agents" / "model-router.json").write_text(
+            json.dumps(
+                {
+                    "exclusivity": "architect-builder-only",
+                    "core_code_build_keywords": ["main_kernel.py"],
+                    "thresholds": {"max_inline_doc_edits": 12},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Linked worktree with .git pointer file (commondir resolution)
+        wt_dir = self.tmp_dir / "linked_wt1"
+        wt_sub = wt_dir / "src" / "pkg"
+        wt_sub.mkdir(parents=True)
+        (wt_dir / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+
+        cfg_inherited = load_config(cwd=str(wt_sub))
+        self.assertEqual(cfg_inherited.exclusivity, "architect-builder-only")
+        self.assertIn("main_kernel.py", cfg_inherited.core_code_build_keywords)
+        self.assertEqual(cfg_inherited.thresholds.max_inline_doc_edits, 12)
+
+        # Worktree's own .agents/model-router.json overrides main repo base layer while preserving unioned keywords.
+        (wt_dir / ".agents").mkdir(parents=True)
+        (wt_dir / ".agents" / "model-router.json").write_text(
+            json.dumps(
+                {
+                    "exclusivity": "none",
+                    "core_code_build_keywords": ["wt_kernel.py"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg_override = load_config(cwd=str(wt_sub))
+        self.assertEqual(cfg_override.exclusivity, "")
+        self.assertIn("main_kernel.py", cfg_override.core_code_build_keywords)
+        self.assertIn("wt_kernel.py", cfg_override.core_code_build_keywords)
+        self.assertEqual(cfg_override.thresholds.max_inline_doc_edits, 12)
+        self.assertEqual(len(cfg_override.sources), 3)
+
+        # Fallback resolution without commondir (relative gitdir under .git/worktrees/<name>)
+        wt_gitdir2 = main_repo / ".git" / "worktrees" / "wt2"
+        wt_gitdir2.mkdir(parents=True)
+        wt_dir2 = self.tmp_dir / "linked_wt2"
+        wt_dir2.mkdir(parents=True)
+        (wt_dir2 / ".git").write_text("gitdir: ../main_repo/.git/worktrees/wt2\n", encoding="utf-8")
+        cfg_rel = load_config(cwd=str(wt_dir2))
+        self.assertEqual(cfg_rel.exclusivity, "architect-builder-only")
+        self.assertIn("main_kernel.py", cfg_rel.core_code_build_keywords)
 
 
 if __name__ == "__main__":

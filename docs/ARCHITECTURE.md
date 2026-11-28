@@ -10,13 +10,13 @@ This document specifies the internal architecture of `model-router`: its cross-h
 
 | Module | Layer | Responsibility |
 |---|---|---|
-| `adapters.py` | Control Plane | Auto-detects hook schema (`antigravity` camelCase vs. `claude-code` snake_case), translates Claude Code `Task`/`Agent`/`*swarm*` rewrites into `hookSpecificOutput.updatedInput` while preserving all original keys, gates Architect inline edits (`Edit`/`MultiEdit`/`Write`/`NotebookEdit`), and forwards `PostToolUse` `tool_response` 429 errors. |
-| `config.py` | Control Plane | Immutable `RouterConfig` (`AlloyConfig` alias), `ModelPool` with semantic role-slot properties (`architect`, `builder_xhigh`, `builder_high`, `grunt_high`, `grunt_low`, `failover_grunt_high`, `failover_grunt_low`, `forensic`), named presets (`antigravity`, `claude-code`, `multi-provider`), `load_config(..., default_preset=...)` fallback selection, layered JSON discovery (`.agents/model-router.json` & `.agents/alloy.json`), and cross-platform state paths. |
-| `text.py` | Control Plane | Offset-preserving Markdown code-span masking (`mask_code_spans`, `strip_code_spans`), header-bounded worker tag extraction (`extract_worker_tags` supporting vendor-neutral and legacy aliases), turn-flag isolation (`extract_turn_flags`), exclusivity detection, and negation/audit-noun scrubbing (`scrub_negated_coding_markers`). |
-| `quota.py` | Control Plane | Dual-window `resetTime`-aware quota state machine: reverse-seek `transcript_full.jsonl` scanning, lazy `urllib.request` Language Server `GetCascadeModelConfigData` polling, asymmetric 5h-vs-weekly merge, `PostToolUse` flush-race invalidation, and `until <ISO>` 429 error circuit breaking. |
-| `guards.py` | Control Plane | `PreToolUse` guards: unmanaged `invoke_subagent` blocker (exempting configured specialists), `run_workflow` `agent(...)` blocker, and lean/heavy inline Architect edit & planner-batch capper. |
-| `alloy.py` | Policy Engine | **The Model Alloy component**: 8-stage cognitive-asymmetry & Research & Audit Dyad classifier returning structured `RouteExplanation` records with stable `rule_id`s. |
-| `cli.py` / `__main__.py` | Control Plane | Harness-aware `decide()` (detects harness before config load so unconfigured Claude Code payloads select `default_preset="claude-code"`), `--explain [--preset] [--harness] [--pretty]` diagnostic CLI (defaulting to `"claude-code"` when `--harness claude-code` is passed without `--preset`), and `--refresh-quota`. Fails open cleanly on malformed stdin (`{}` for Claude Code / `PostToolUse`, `{"decision":"allow"}` for Antigravity `PreToolUse`). |
+| `adapters.py` | Control Plane | Auto-detects hook schema (`antigravity` camelCase vs. `claude-code` snake_case), translates Claude Code `Task`/`Agent`/`*swarm*` rewrites into `hookSpecificOutput.updatedInput` while preserving all original keys, enforces split turn flags (`[bypass-router]` vs. `[allow-inline]`/`[allow-gemini]`/`[inline-gemini]`), gates Architect inline edits (`Edit`/`MultiEdit`/`Write`/`NotebookEdit`), and forwards `PostToolUse` `tool_response` 429 errors. |
+| `config.py` | Control Plane | Immutable `RouterConfig` (`AlloyConfig` alias), `ModelPool` with semantic role-slot properties (`architect`, `builder_xhigh`, `builder_high`, `grunt_high`, `grunt_low`, `failover_grunt_high`, `failover_grunt_low`, `forensic`), named presets (`antigravity`, `claude-code`, `multi-provider`), first-class `"exclusivity"` and `config_warnings` diagnostics, `load_config(..., default_preset=...)` fallback selection, layered JSON discovery (`.agents/model-router.json` & `.agents/alloy.json` with git worktree `.git`-file inheritance), and cross-platform state paths. |
+| `text.py` | Control Plane | Offset-preserving Markdown code-span masking (`mask_code_spans`, `strip_code_spans`), header-bounded worker tag extraction (`extract_worker_tags` supporting vendor-neutral and legacy aliases), split turn-flag sets (`BYPASS_TURN_FLAGS` vs. `INLINE_EDIT_TURN_FLAGS`), config + tag/phrase exclusivity detection, and negation/audit-noun scrubbing (`scrub_negated_coding_markers`). |
+| `quota.py` | Control Plane | Dual-window `resetTime`-aware quota state machine: reverse-seek `transcript_full.jsonl` scanning (7-day horizon, up to 8 recent transcripts) for `swarm(models)` snapshots and `<SYSTEM_MESSAGE>` third-party 429 alerts (`until <ISO>` and `Resets in <duration>`), transcript-first reconciliation with lazy `urllib.request` Language Server `GetCascadeModelConfigData` 5h polling, `claude-*` and `gpt-*` third-party pool tracking (`gpt_pool_exhausted`), and `PostToolUse` flush-race invalidation. |
+| `guards.py` | Control Plane | `PreToolUse` guards: unmanaged `invoke_subagent` blocker (exempting configured specialists), `run_workflow` `agent(...)` blocker, and lean/heavy inline Architect code edit caps plus an independent documentation/governance edit budget (`DOC_EXTENSIONS`: `.md`, `.mdx`, `.rst`, `.txt`). |
+| `alloy.py` | Policy Engine | **The Model Alloy component**: 8-stage cognitive-asymmetry & Research & Audit Dyad classifier (including config-driven Stage 0 exclusivity and Stage 7 `gpt-*` exhaustion failover) returning structured `RouteExplanation` records with stable `rule_id`s and `config_warnings`. |
+| `cli.py` / `__main__.py` | Control Plane | Harness-aware `decide()` (detects harness before config load so unconfigured Claude Code payloads select `default_preset="claude-code"`), `--explain [--preset] [--harness] [--pretty]` diagnostic CLI (printing `Config warnings` when non-empty and defaulting to `"claude-code"` when `--harness claude-code` is passed without `--preset`), and `--refresh-quota`. Fails open cleanly on malformed stdin (`{}` for Claude Code / `PostToolUse`, `{"decision":"allow"}` for Antigravity `PreToolUse`). |
 
 The executable hook shim `hooks/model_stack_router.py` prepends `src/` to `sys.path`, re-exports the public API, and invokes `cli.main()`.
 
@@ -53,9 +53,9 @@ Every worker dispatch passes through `explain_swarm_route()` in strict top-down 
 
 ```mermaid
 flowchart TD
-    In["Normalized Worker Dispatch\n(Antigravity swarm / Claude Code Task)"] --> TF{"Turn flag\n[allow-inline] / [bypass-router]\n(or [allow-gemini] / [inline-gemini])?"}
+    In["Normalized Worker Dispatch\n(Antigravity swarm / Claude Code Task)"] --> TF{"Turn flag\n[bypass-router]?"}
     TF -- "Yes" --> R_TF["ALLOW\nrule: turn_flag.allow_gemini"]
-    TF -- "No" --> EX{"Stage 0: [architect-builder-only]\nor [carbon-neon] Exclusivity?"}
+    TF -- "No" --> EX{"Stage 0: [architect-builder-only],\n[carbon-neon], or config exclusivity?"}
     EX -- "Yes + Authorized Architect" --> R_EC["Architect\nrule: exclusivity.carbon"]
     EX -- "Yes + Non-Architect" --> R_EN["Builder XHigh / High\nrule: exclusivity.neon"]
     EX -- "No" --> S1{"Stage 1: Header\n[grunt] / [grunt-low]?"}
@@ -76,6 +76,7 @@ flowchart TD
     S6 -- "No" --> S7{"Stage 7: Explicit\n[forensic]/Opus / Sonnet / GPT?"}
     S7 -- "Forensic gated" --> R_OP["Forensic Specialist\nrule: opus.gated"]
     S7 -- "Sonnet code build" --> R_SC["Builder XHigh\nrule: sonnet.code_redirect"]
+    S7 -- "GPT pool exhausted" --> R_GEX["Alloy Failover\nrule: claude.exhausted_failover"]
     S7 -- "No (Stage 8: Omitted)" --> R_DEF["Alloy Classify\nrule: default.alloy_classify"]
 ```
 
@@ -87,9 +88,10 @@ All routing tags and parent turn flags accept vendor-neutral names alongside leg
 
 | Scope | Vendor-Neutral Token(s) | Legacy Alias(es) | Behavior |
 |---|---|---|---|
-| **Turn Flag** | `[allow-inline]`, `[bypass-router]` | `[allow-gemini]`, `[inline-gemini]` | Bypass router overrides and inline edit caps for the current user turn. |
+| **Turn Flag (Full Bypass)** | `[bypass-router]` | *(none)* | Bypass all router overrides, subagent/workflow guards, and inline edit caps for the current user turn. |
+| **Turn Flag (Inline Edits Only)** | `[allow-inline]` | `[allow-gemini]`, `[inline-gemini]` | Bypass inline edit caps and `run_workflow` script checks for the current turn while keeping worker routing (`swarm`/`Task`) active. |
 | **Turn Flag** | `[primary-exhausted]` | `[claude-exhausted]` | Force primary Verifier/Grunt failover to `failover_grunt_*` for the current turn. |
-| **Turn Flag / Header** | `[architect-builder-only]` | `[carbon-neon]` | Lock all dispatches strictly to `architect` and `builder_*` with zero Grunt/Failover overflow. |
+| **Turn Flag / Header / Config** | `[architect-builder-only]` (`"exclusivity"`) | `[carbon-neon]` | Lock all dispatches strictly to `architect` and `builder_*` with zero Grunt/Failover overflow. |
 | **Worker Tag** | `[architect]`, `[architect-dyad]`, `[architect-build]` | `[carbon]`, `[carbon-dyad]`, `[carbon-build]` | Route authorized architecture, dyad research, review, or explicit Architect build to `architect`. |
 | **Worker Tag** | `[builder]`, `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]` | `[neon]`, `[neon-kernel]`, `[neon-research]`, `[neon-dyad]` | Route core implementation, empirical X-ray, or dyad partner work to `builder_xhigh` / `builder_high`. |
 | **Worker Tag** | `[grunt]`, `[grunt-low]` | `[grunt]`, `[grunt-low]` | Route verification, docs/exports, linting, and commits to `grunt_high` / `grunt_low` (with automatic failover). |
@@ -118,22 +120,23 @@ Naive substring classifiers suffer from three chronic false positives on enginee
 stateDiagram-v2
     [*] --> CacheCheck: "claude_pool_exhausted()"
     CacheCheck --> ReturnCached: "age <= 30s AND NOT (exhausted AND now >= claude_reset_ts)"
-    CacheCheck --> PollLS: "cache miss / expired / reset passed (LS env present)"
-    CacheCheck --> PollTranscript: "no LS env (stripped hook env)"
-    PollLS --> PreserveWeekly: "LS healthy (5h) BUT cached weekly exhaustion still valid (now < claude_reset_ts)"
+    CacheCheck --> PollTranscriptFirst: "cache miss / expired / ts == 0.0 / reset passed"
+    PollTranscriptFirst --> ReconcileWithLS: "found newer swarm(models) or SYSTEM_MESSAGE 429 (7-day horizon)"
+    PollTranscriptFirst --> PollLSOnly: "no newer transcript evidence (LS env present)"
+    PollTranscriptFirst --> FallbackCache: "no newer transcript evidence (no LS env)"
+    ReconcileWithLS --> WriteCache: "merge LS gemini_rem & 5h exhaustion, preserve active error_ts until claude_reset_ts"
+    PollLSOnly --> PreserveWeekly: "LS healthy (5h) BUT cached weekly exhaustion still valid (now < claude_reset_ts)"
     PreserveWeekly --> WriteCache: "keep exhausted=true, update gemini_rem"
-    PollLS --> WriteCache: "otherwise write LS snapshot (preserve step_ts)"
-    PollTranscript --> WriteCache: "found step_ts > min_ts"
-    PollTranscript --> FallbackCache: "no newer step_ts"
+    PollLSOnly --> WriteCache: "otherwise write LS snapshot (preserve step_ts & error_ts)"
     FallbackCache --> ExpireReset: "cached exhausted AND now >= claude_reset_ts"
     ExpireReset --> WriteCache: "set exhausted=false"
     FallbackCache --> KeepExhausted: "cached exhausted AND now < claude_reset_ts"
     KeepExhausted --> WriteCache: "refresh ts=now, return true"
 ```
 
-### Resolving the `PostToolUse` JSONL Disk-Flush Race
+### Resolving the `PostToolUse` JSONL Disk-Flush Race & `<SYSTEM_MESSAGE>` 429s
 
-In Antigravity, `PostToolUse` for `swarm(action="models")` can execute ~100–300 ms **before** the host flushes the newly completed `TOOL_RESULT` line (`created_at = t_step2 < t_post`) to `transcript_full.jsonl`. Separating **cache freshness (`ts`)** from **transcript watermark (`step_ts`)** prevents stale TTL locks:
+In Antigravity, `PostToolUse` for `swarm(action="models")` can execute ~100-300 ms **before** the host flushes the newly completed `TOOL_RESULT` line (`created_at = t_step2 < t_post`) to `transcript_full.jsonl`. Separating **cache freshness (`ts`)** from **transcript watermarks (`step_ts`, `error_ts`)** and polling transcripts **before** 5h Language Server RPC prevents stale TTL locks and LS-vs-transcript preemption:
 
 ```mermaid
 sequenceDiagram
@@ -151,13 +154,13 @@ sequenceDiagram
     Host->>Disk: Flush Step 2 (created_at = t_step2 < t_post, Claude 0%)
     Host->>Hook: PreToolUse(swarm add) at t_post + 0.2s
     Hook->>Cache: Read cache (ts = 0.0 -> cache expired!)
-    Hook->>Disk: poll_transcripts_for_quota(min_step_ts = t_step1)
+    Hook->>Disk: poll_transcripts_for_quota(min_step_ts = t_step1) [BEFORE LS 5h RPC]
     Disk-->>Hook: Step 2 (t_step2 > t_step1, exhausted = true)
     Hook->>Cache: atomic_write(step_ts = t_step2, ts = now, exhausted = true)
     Hook-->>Host: Overwrite grunt worker -> failover_grunt_high
 ```
 
-When `PostToolUse` carries a quota/429 error (on Antigravity or Claude Code `tool_response`), `handle_post_tool_use()` checks the error **before** scanning transcripts. It immediately persists `source="post_tool_error"`, `error_ts=now`, and `claude_reset_ts` parsed from `until <ISO-8601>`, so older healthy transcript snapshots (`step_ts < error_ts`) never mask an active 429 error.
+When `PostToolUse` carries a quota/429 error (on Antigravity or Claude Code `tool_response`), or when `poll_transcripts_for_quota()` detects a genuine `type == "SYSTEM_MESSAGE"` (`source in ("SYSTEM", "", None)`) third-party quota alert in `transcript_full.jsonl` (ignoring `USER_INPUT`/`PLANNER_RESPONSE` prose), `parse_reset_timestamp()` extracts either `until <ISO-8601>` or `Resets in <duration>` (for example `Resets in 98h45m24s`) and persists `error_ts`, `claude_reset_ts`, and `gpt_reset_ts` so older snapshots or 5h LS RPCs never mask an active weekly cap before reset.
 
 ---
 
@@ -165,9 +168,10 @@ When `PostToolUse` carries a quota/429 error (on Antigravity or Claude Code `too
 
 ### Architect Inline Edit Guard (`guards.py`)
 
-- **Lean threads (`< 1 MB`):** up to `5` file edits across up to `2` `PLANNER_RESPONSE` batches per user turn.
-- **Heavy threads (`>= 1 MB`):** `1` parallel surgical batch of up to `4` files; any 2nd planner batch is denied so multi-turn build loops move to an isolated Builder worker (`5–10x+` reduction in frontier rebilling).
-- **Exemptions:** Artifact writes, `/.gemini/` or `/brain/` paths, non-Architect parent sessions, and spawned swarm workers (`<swarm_worker>` or `step_index == 0, SYSTEM_MESSAGE`).
+- **Lean threads (`< 1 MB`):** up to `5` code file edits across up to `2` `PLANNER_RESPONSE` batches per user turn.
+- **Heavy threads (`>= 1 MB`):** `1` parallel surgical batch of up to `4` code files; any 2nd planner batch is denied so multi-turn build loops move to an isolated Builder worker (`5-10x+` reduction in frontier rebilling).
+- **Separate documentation / governance budget (`DOC_EXTENSIONS`: `.md`, `.mdx`, `.rst`, `.txt`):** tracked independently via `doc_count` / `doc_batches` (`<= 10` doc files across `<= 2` planner batches on both lean and heavy threads, configurable via `thresholds.max_inline_doc_edits` and `thresholds.max_inline_doc_batches`) so writing specs, docs, and status logs never consumes the code edit budget.
+- **Exemptions:** Artifact writes, `/.gemini/` or `/brain/` paths, `[allow-inline]` / `[allow-gemini]` / `[inline-gemini]` / `[bypass-router]` turn flags, non-Architect parent sessions, and spawned swarm workers (`<swarm_worker>` or `step_index == 0, SYSTEM_MESSAGE`).
 
 ### Cross-Platform State File Paths (`config.py`)
 

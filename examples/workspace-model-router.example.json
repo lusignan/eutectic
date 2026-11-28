@@ -1,5 +1,6 @@
 {
   "preset": "antigravity",
+  "exclusivity": "none",
   "models": {
     "architect": "gemini-4-carbon-high",
     "builder_xhigh": "gemini-4-neon-xhigh",
@@ -15,6 +16,8 @@
     "max_inline_batches_lean": 2,
     "max_inline_edits_heavy": 4,
     "max_inline_batches_heavy": 1,
+    "max_inline_doc_edits": 10,
+    "max_inline_doc_batches": 2,
     "claude_exhausted_threshold": 0.02,
     "gemini_min_fallback_quota": 0.05,
     "gemini_healthy_specialist_quota": 0.15,

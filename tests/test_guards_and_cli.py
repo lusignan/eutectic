@@ -16,6 +16,7 @@ from tests.helpers import HOOK_PATH, REPO_ROOT, RouterTestBase, iso_utc, swarm_p
 
 # isort: split
 from model_router import (
+    DOC_EXTENSIONS,
     RouterConfig,
     decide,
     load_config,
@@ -214,6 +215,219 @@ class TestGuardsAndCli(RouterTestBase):
         )
         self.assertEqual(second_batch["decision"], "deny")
 
+    def test_separate_doc_edit_budget_independent_of_code_budget_and_inline_flags(self) -> None:
+        self.assertEqual(DOC_EXTENSIONS, frozenset({".md", ".mdx", ".rst", ".txt"}))
+        self.transcript_path.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "created_at": iso_utc(1795340000.0)})
+            + "\n"
+            + json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": iso_utc(1795340001.0)})
+            + "\n",
+            encoding="utf-8",
+        )
+        self.transcript_full_path.write_text("x" * 1_050_000, encoding="utf-8")
+
+        # Exhaust heavy code budget (4 .py files in 1 batch); 5th code file is denied.
+        for i in range(4):
+            self.assertEqual(
+                decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": "orchestrator (carbon)",
+                        "conversationId": "conv-mixed",
+                        "lastUserInput": "Update kernel and docs",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "edit_file", "args": {"Path": f"/repo/src/m_{i}.py"}},
+                    }
+                ),
+                {"decision": "allow"},
+            )
+        fifth_code = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": "orchestrator (carbon)",
+                "conversationId": "conv-mixed",
+                "lastUserInput": "Update kernel and docs",
+                "transcriptPath": str(self.transcript_path),
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/m_4.py"}},
+            }
+        )
+        self.assertEqual(fifth_code["decision"], "deny")
+
+        # Separate doc/governance budget still allows 10 doc edits across 2 planner batches.
+        doc_targets_b1 = [
+            "/repo/README.md",
+            "/repo/docs/GUIDE.MDX",
+            "/repo/docs/api.rst",
+            "/repo/NOTES.txt",
+            "/repo/CHANGELOG.md",
+            "/repo/STATUS.md",
+        ]
+        for path in doc_targets_b1:
+            self.assertEqual(
+                decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": "orchestrator (carbon)",
+                        "conversationId": "conv-mixed",
+                        "lastUserInput": "Update kernel and docs",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "edit_file", "args": {"Path": path}},
+                    }
+                ),
+                {"decision": "allow"},
+            )
+
+        # Second planner batch: 4 more doc edits (total 10) still allowed; 11th denied without mutating state.
+        with self.transcript_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": iso_utc(1795340005.0)})
+                + "\n"
+            )
+        for i in range(4):
+            self.assertEqual(
+                decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": "orchestrator (carbon)",
+                        "conversationId": "conv-mixed",
+                        "lastUserInput": "Update kernel and docs",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "edit_file", "args": {"Path": f"/repo/docs/d_{i}.md"}},
+                    }
+                ),
+                {"decision": "allow"},
+            )
+
+        with mock.patch("model_router.guards.atomic_write_json") as mock_write:
+            eleventh_doc = decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": "orchestrator (carbon)",
+                    "conversationId": "conv-mixed",
+                    "lastUserInput": "Update kernel and docs",
+                    "transcriptPath": str(self.transcript_path),
+                    "toolCall": {"name": "edit_file", "args": {"Path": "/repo/docs/extra.md"}},
+                }
+            )
+            self.assertEqual(eleventh_doc["decision"], "deny")
+            self.assertIn("documentation/governance edit budget", eleventh_doc["reason"])
+            self.assertNotIn("\u2014", eleventh_doc["reason"])
+            mock_write.assert_not_called()
+
+        state = json.loads(self.edit_state_path.read_text(encoding="utf-8"))
+        entry = next(iter(state.values()))
+        self.assertEqual(entry["count"], 4)
+        self.assertEqual(entry["doc_count"], 10)
+        self.assertEqual(len(entry["doc_batches"]), 2)
+
+        # Third planner batch for doc edits is denied even when doc_count < 10.
+        for batch_step in (4, 5, 6):
+            with self.transcript_path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": batch_step,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": iso_utc(1795340005.0 + batch_step),
+                        }
+                    )
+                    + "\n"
+                )
+            res = decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": "orchestrator (carbon)",
+                    "conversationId": "conv-doc-batches",
+                    "lastUserInput": "Docs pass",
+                    "transcriptPath": str(self.transcript_path),
+                    "toolCall": {"name": "edit_file", "args": {"Path": f"/repo/docs/b_{batch_step}.md"}},
+                }
+            )
+            if batch_step in (4, 5):
+                self.assertEqual(res, {"decision": "allow"})
+            else:
+                self.assertEqual(res["decision"], "deny")
+
+        # Claude Code Edit under CLAUDE_MODEL=opus also honors separate doc budget and [allow-inline].
+        with mock.patch.dict(os.environ, {"CLAUDE_MODEL": "opus"}):
+            for i in range(4):
+                self.assertEqual(
+                    decide(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "session_id": "cc-doc-opus",
+                            "transcript_path": str(self.transcript_path),
+                            "tool_name": "Edit",
+                            "tool_input": {"file_path": f"/repo/src/c_{i}.py"},
+                        }
+                    ),
+                    {},
+                )
+            fifth_cc_code = decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "cc-doc-opus",
+                    "transcript_path": str(self.transcript_path),
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": "/repo/src/c_4.py"},
+                }
+            )
+            self.assertEqual(fifth_cc_code["hookSpecificOutput"]["permissionDecision"], "deny")
+
+            # Doc edits still succeed (10 allowed, 11th denied).
+            for i in range(10):
+                self.assertEqual(
+                    decide(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "session_id": "cc-doc-opus",
+                            "transcript_path": str(self.transcript_path),
+                            "tool_name": "Edit",
+                            "tool_input": {"file_path": f"/repo/docs/cc_{i}.md"},
+                        }
+                    ),
+                    {},
+                )
+            eleventh_cc_doc = decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "cc-doc-opus",
+                    "transcript_path": str(self.transcript_path),
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": "/repo/docs/cc_10.md"},
+                }
+            )
+            self.assertEqual(eleventh_cc_doc["hookSpecificOutput"]["permissionDecision"], "deny")
+
+            # [allow-inline] / [allow-gemini] bypasses inline Edit cap on Claude Code & Antigravity.
+            for flag in ("[allow-inline]", "[allow-gemini]", "[inline-gemini]"):
+                self.assertEqual(
+                    decide(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "session_id": "cc-doc-opus",
+                            "last_user_input": f"{flag} finish edit",
+                            "transcript_path": str(self.transcript_path),
+                            "tool_name": "Write",
+                            "tool_input": {"file_path": "/repo/src/c_5.py"},
+                        }
+                    ),
+                    {},
+                )
+                self.assertEqual(
+                    decide(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "modelName": "orchestrator (carbon)",
+                            "conversationId": "conv-mixed",
+                            "lastUserInput": f"{flag} finish edit",
+                            "transcriptPath": str(self.transcript_path),
+                            "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/m_99.py"}},
+                        }
+                    ),
+                    {"decision": "allow"},
+                )
+
     def test_swarm_worker_transcript_exempt_from_inline_edit_cap(self) -> None:
         self.transcript_path.write_text(
             json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "<swarm_worker> [neon-kernel]"}) + "\n",
@@ -401,6 +615,9 @@ class TestGuardsAndCli(RouterTestBase):
             loaded_ws = load_config()
         self.assertIn("pricing_engine.py", loaded_ws.core_code_build_keywords)
         self.assertIn(str(ws_example), loaded_ws.sources)
+        self.assertEqual(loaded_ws.config_warnings, ())
+        self.assertEqual(loaded_ws.thresholds.max_inline_doc_edits, 10)
+        self.assertEqual(loaded_ws.thresholds.max_inline_doc_batches, 2)
 
         mp_example = REPO_ROOT / "examples" / "multi-provider.example.json"
         with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(mp_example)}):
@@ -408,6 +625,7 @@ class TestGuardsAndCli(RouterTestBase):
         self.assertEqual(loaded_mp.preset, "multi-provider")
         self.assertEqual(loaded_mp.models.architect, "o3")
         self.assertEqual(loaded_mp.models.builder_xhigh, "gemini-2.5-pro")
+        self.assertEqual(loaded_mp.config_warnings, ())
 
         cc_example = json.loads(
             (REPO_ROOT / "examples" / "claude-code-settings.example.json").read_text(encoding="utf-8")

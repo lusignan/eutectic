@@ -174,7 +174,7 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 HTTP proxy routers (`LiteLLM`, `RouteLLM`) and `model-router` operate at different, composable layers of the stack: proxy routers dispatch individual API prompts for cost or latency, whereas `model-router` runs inside the agent harness at `PreToolUse`/`PostToolUse` boundaries to govern subagent lifecycle roles, rolling and weekly quota windows, and root edit budgets at `0` LLM tokens. Like metallurgy, which alloys distinct base metals so complementary strengths offset individual failure modes, `model-router`'s policy engine ([`src/model_router/alloy.py`](src/model_router/alloy.py)) binds separate model profiles to asymmetric lifecycle roles:
 
 - **Cross-family vs. single-family role separation:** Multi-provider presets (`antigravity`, `multi-provider`, and custom cross-vendor configs) route architecture/adversarial review, core implementation, and fast verification across distinct model families so no model grades its own work and **blind spots are less correlated**. The single-provider `claude-code` preset tiers roles across `opus`, `sonnet`, and `haiku`; both `architect` and `forensic` map to `opus` unless paired with an external reviewer in `.agents/model-router.json`.
-- **Semantic role slots (`ModelPool`):** Every rule resolves against abstract role slots (`architect`, `builder_xhigh`, `grunt_low`, and peers) decoupled from hardcoded vendor strings, switchable via `"preset"` in `.agents/model-router.json` or `--preset` on the CLI. Header routing supports vendor-neutral worker tags (`[architect]`, `[builder]`, `[grunt]`, `[forensic]`) and turn flags (`[allow-inline]`, `[bypass-router]`, `[primary-exhausted]`, `[architect-builder-only]`) alongside legacy aliases.
+- **Semantic role slots (`ModelPool`):** Every rule resolves against abstract role slots (`architect`, `builder_xhigh`, `grunt_low`, and peers) decoupled from hardcoded vendor strings, switchable via `"preset"` in `.agents/model-router.json` or `--preset` on the CLI. Header routing supports vendor-neutral worker tags (`[architect]`, `[builder]`, `[grunt]`, `[forensic]`) and scoped turn flags (`[allow-inline]` for inline edit caps only, `[bypass-router]` for full router bypass, `[primary-exhausted]`, `[architect-builder-only]`) alongside legacy aliases.
 - **Preventing self-grading and parent context bloat:** Isolating multi-file edits inside dedicated Builder subagents prevents single-model confirmation loops and keeps heavy parent contexts compact.
 
 | Role Slot (`models.*`) | Systems Role | `claude-code` *(Claude Code default)* | `antigravity` *(Antigravity default)* | `multi-provider` |
@@ -207,7 +207,7 @@ Naive keyword or regex classifiers fail constantly on real engineering prompts b
 
 ### 2. Parent-Context Inline Edit-Budget Guard (`guards.py`)
 
-Running a $K$-turn inline edit-test-fix loop inside a mature parent session (context $C_0 \approx 250{,}000$ tokens on a `1 MB` transcript, growing by $\Delta C$ per turn) triggers premature context compaction that degrades architectural reasoning and rebills the entire parent history on every turn. Capping heavy (`>= 1 MB`) Architect transcripts to `1` parallel surgical batch (`<= 4` files; lean `< 1 MB` threads allow `<= 2` batches / `<= 5` files) forces multi-file implementation into an isolated `Builder` worker starting from a compact spec ($C_{\text{spec}} \ll C_0$), leaving the Architect to spend only $2$ turns (spec + final diff audit $\Delta C_{\text{diff}}$):
+Running a $K$-turn inline edit-test-fix loop inside a mature parent session (context $C_0 \approx 250{,}000$ tokens on a `1 MB` transcript, growing by $\Delta C$ per turn) triggers premature context compaction that degrades architectural reasoning and rebills the entire parent history on every turn. Capping heavy (`>= 1 MB`) Architect transcripts to `1` parallel surgical batch (`<= 4` code files; lean `< 1 MB` threads allow `<= 2` batches / `<= 5` code files) while giving documentation and governance files (`.md`, `.mdx`, `.rst`, `.txt`) an independent budget (`<= 10` doc files across `<= 2` batches on both lean and heavy threads) forces multi-file code implementation into an isolated `Builder` worker starting from a compact spec ($C_{\text{spec}} \ll C_0$) without blocking spec or status updates, leaving the Architect to spend only $2$ turns (spec + final diff audit $\Delta C_{\text{diff}}$):
 
 $$T_{\text{monolith}}(K) = K C_0 + \frac{K(K-1)}{2}\Delta C \quad \text{vs.} \quad T_{\text{Architect}}^{\text{routed}} \approx 2 C_0 + \Delta C_{\text{diff}}$$
 
@@ -219,32 +219,32 @@ $$T_{\text{monolith}}(K) = K C_0 + \frac{K(K-1)}{2}\Delta C \quad \text{vs.} \qu
 
 ### 3. Dual-Window `resetTime`-Aware Quota Failover State Machine (`quota.py`)
 
-Unattended multi-hour runs fail in two subtle ways: rolling `5h` RPC snapshots (`GetCascadeModelConfigData`) can still read healthy while a fixed `weekly` provider cap (`swarm(action="models")` in `transcript_full.jsonl` or HTTP `429` in `PostToolUse`) is exhausted, and `PostToolUse` hooks can fire 100–300 ms before the host flushes the `TOOL_RESULT` line to disk. `quota.py` reconciles both windows asymmetrically (separating cache TTL `ts` from transcript watermark `step_ts` to defeat the flush race), fails over `Fast Verifier / Grunt` work automatically when primary quota drops to `<= 2%`, and recovers on exact `resetTime` boundaries:
+Unattended multi-hour runs fail in two subtle ways: rolling `5h` RPC snapshots (`GetCascadeModelConfigData`) can still read healthy while a fixed `weekly` third-party cap (`swarm(action="models")` or `<SYSTEM_MESSAGE>` third-party `429` alerts with `Resets in <duration>` in `transcript_full.jsonl`, or HTTP `429` in `PostToolUse`) is exhausted, and `PostToolUse` hooks can fire 100-300 ms before the host flushes the `TOOL_RESULT` line to disk. `quota.py` polls authoritative transcript snapshots and `<SYSTEM_MESSAGE>` `429` alerts **before** `5h` LS RPC (reconciling both windows asymmetrically across `claude-*` and `gpt-*` third-party pools and separating cache TTL `ts` from transcript watermarks `step_ts`/`error_ts` to defeat the flush race), fails over `Fast Verifier / Grunt` and exhausted `gpt-*` work automatically when quota drops to `<= 2%`, and recovers on exact `resetTime` boundaries:
 
 ```mermaid
 stateDiagram-v2
     [*] --> Normal: "Primary Grunt > 2%, Builder >= 20%"
-    Normal --> PrimaryExhausted: "swarm(models) <= 2% OR HTTP 429 until reset_ts"
+    Normal --> PrimaryExhausted: "swarm(models) <= 2% OR SYSTEM_MESSAGE/PostToolUse 429 (until ISO / Resets in ...)"
     Normal --> BuilderConstrained: "5% <= Builder < 20%"
     Normal --> BuilderExhausted: "Builder < 5% (Primary Grunt > 2%)"
     PrimaryExhausted --> PrimaryExhausted: "5h RPC healthy while now < claude_reset_ts\n(preserve exhausted=true, refresh builder_rem)"
-    PrimaryExhausted --> Normal: "now >= claude_reset_ts OR newer step_ts > 2%"
+    PrimaryExhausted --> Normal: "now >= claude_reset_ts OR newer step_ts > 2% (without active error_ts)"
     BuilderConstrained --> Normal: "Builder >= 20%"
     BuilderConstrained --> BuilderExhausted: "Builder < 5%"
     BuilderExhausted --> Normal: "Builder >= 20%"
-    Normal --> ExclusivityMode: "[architect-builder-only] / [carbon-neon]"
-    PrimaryExhausted --> ExclusivityMode: "[architect-builder-only] / [carbon-neon]"
-    BuilderExhausted --> ExclusivityMode: "[architect-builder-only] / [carbon-neon]\n(zero Verifier/Failover overflow)"
+    Normal --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity"
+    PrimaryExhausted --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity"
+    BuilderExhausted --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity\n(zero Verifier/Failover overflow)"
 ```
 
 ### 4. Multi-Harness Hook Adapters & Layered `.agents/model-router.json` Config (`adapters.py` & `config.py`)
 
 `adapters.py` auto-detects the active hook schema in constant time: Claude Code snake_case payloads (`tool_name`/`tool_input` -> `hookSpecificOutput.updatedInput` on rewrite, `{}` on passthrough) vs. Google Antigravity camelCase payloads (`toolCall` -> `{"decision":"allow","overwrite":{"model":"..."}}`).
 
-Configuration merges deterministically in ascending priority without touching plugin code:
+Configuration merges deterministically in ascending priority without touching plugin code, validates `"exclusivity"`, `"preset"`, and top-level keys (surfacing `config_warnings` in `--explain`), and inherits main-repo `.agents/*` configs automatically across linked git worktrees (`.git` pointer files):
 1. Built-in software and quantitative engineering defaults (`RouterConfig.default()`), which auto-select `preset="claude-code"` on Claude Code payloads and `preset="antigravity"` on Antigravity payloads.
 2. Global overrides: `$MODEL_ROUTER_CONFIG_PATH` / `$AGY_ROUTER_CONFIG_PATH` (if set), else `$PLUGIN_DATA/{alloy,model-router}.json` and `~/.gemini/config/{alloy,model-router}.json`.
-3. Workspace overrides: ancestor `.agents/alloy.json` and `.agents/model-router.json` walking upward from `cwd` (or `workspacePaths[0]`) to `.git`.
+3. Workspace overrides: main-repo `.agents/{alloy,model-router}.json` (when running inside a linked git worktree) followed by ancestor `.agents/{alloy,model-router}.json` walking upward from `cwd` (or `workspacePaths[0]`) to `.git`.
 
 Ready-to-copy templates live in [`examples/`](examples/):
 - [`examples/claude-code-settings.example.json`](examples/claude-code-settings.example.json): Drop-in Claude Code `.claude/settings.json` hook registration.
@@ -310,7 +310,7 @@ model-router/
 ├── examples/             # Drop-in Claude Code, workspace override, and multi-provider JSON templates
 ├── assets/               # SVG header, emblem, favicon & 1280x640 OpenGraph preview
 ├── benchmarks/           # Warm decide() & cold subprocess latency harness (bench_router.py)
-├── tests/                # 53 stdlib unittest / pytest tests covering routing, quota, guards & hygiene
+├── tests/                # 64 stdlib unittest / pytest tests covering routing, quota, guards & hygiene
 └── docs/                 # ARCHITECTURE.md (module topology, hook adapters & state machines)
 ```
 

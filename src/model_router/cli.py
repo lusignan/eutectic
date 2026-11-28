@@ -11,7 +11,7 @@ from .alloy import ALLOW, RouteExplanation, explain_swarm_route, handle_swarm, i
 from .config import MODEL_PRESETS, RouterConfig, load_config
 from .guards import EDIT_TOOLS, handle_edit, handle_subagent, handle_workflow
 from .quota import handle_post_tool_use, refresh_quota_snapshot
-from .text import BYPASS_TURN_FLAGS, extract_turn_flags
+from .text import BYPASS_TURN_FLAGS, INLINE_EDIT_TURN_FLAGS, extract_turn_flags
 
 if TYPE_CHECKING:
     import argparse
@@ -50,6 +50,8 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
     if tool_name == "run_workflow":
         return handle_workflow(raw_args, model_name, conf, transcript_path)
     if tool_name in EDIT_TOOLS:
+        if turn_flags & INLINE_EDIT_TURN_FLAGS:
+            return ALLOW
         conv_id = str(payload.get("conversationId") or "default")
         return handle_edit(raw_args, model_name, conv_id, last_input, transcript_path, conf)
     return ALLOW
@@ -110,8 +112,10 @@ def format_explanation(
         f"Quota state     : claude_exhausted={exp.claude_exhausted}, gemini_quota={exp.gemini_quota:.2f}",
         f"Exclusivity     : carbon_neon_exclusive={exp.carbon_neon_exclusive}",
         f"Config sources  : {sources_str}",
-        f"Hook response   : {hook_json}",
     ]
+    if exp.config_warnings:
+        lines.append(f"Config warnings : {'; '.join(exp.config_warnings)}")
+    lines.append(f"Hook response   : {hook_json}")
     return "\n".join(lines)
 
 

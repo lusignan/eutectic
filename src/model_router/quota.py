@@ -34,6 +34,10 @@ _UNTIL_ISO_RE = re.compile(
     r"until\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
     re.IGNORECASE,
 )
+_RESETS_IN_RE = re.compile(
+    r"resets\s+in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?![a-z]))?\s*(?:(\d+(?:\.\d+)?)\s*s)?",
+    re.IGNORECASE,
+)
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -63,6 +67,28 @@ def parse_iso_utc(raw: str) -> float | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return float(parsed.timestamp())
+
+
+def parse_reset_timestamp(raw_text: str, base_ts: float) -> float | None:
+    """Parse an 'until <ISO-8601>' timestamp or 'Resets in <duration>' offset into UTC epoch seconds."""
+    if not raw_text:
+        return None
+    m_until = _UNTIL_ISO_RE.search(raw_text)
+    if m_until:
+        parsed = parse_iso_utc(m_until.group(1))
+        if parsed is not None:
+            return parsed
+    for m_in in _RESETS_IN_RE.finditer(raw_text):
+        if not any(g is not None for g in m_in.groups()):
+            continue
+        days = int(m_in.group(1)) if m_in.group(1) is not None else 0
+        hours = int(m_in.group(2)) if m_in.group(2) is not None else 0
+        mins = int(m_in.group(3)) if m_in.group(3) is not None else 0
+        secs = float(m_in.group(4)) if m_in.group(4) is not None else 0.0
+        delta = days * 86400.0 + hours * 3600.0 + mins * 60.0 + secs
+        if delta > 0.0:
+            return base_ts + delta
+    return None
 
 
 def parse_pct_fraction(raw: Any) -> float | None:
@@ -124,12 +150,12 @@ def candidate_full_transcripts(transcript_path: str, now: float) -> list[Path]:
                     st = cand.stat()
                 except OSError:
                     continue
-                if (now - st.st_mtime) <= 86400.0:
+                if (now - st.st_mtime) <= 604800.0:
                     recent.append((st.st_mtime, cand))
         except OSError:
             recent = []
         recent.sort(key=lambda item: item[0], reverse=True)
-        for _, cand in recent[:6]:
+        for _, cand in recent[:8]:
             key = str(cand)
             if key not in seen:
                 seen.add(key)
@@ -142,12 +168,15 @@ def poll_transcripts_for_quota(
     now: float,
     cfg: RouterConfig | None = None,
     min_step_ts: float = 0.0,
+    min_error_ts: float = 0.0,
 ) -> dict[str, Any] | None:
-    """Extract the newest swarm(action='models') quota snapshot from recent transcript tails."""
+    """Extract newest swarm(models) quota snapshot and SYSTEM_MESSAGE 429 alerts from transcript tails."""
     conf = cfg or RouterConfig.default()
     th = conf.thresholds
-    best: dict[str, Any] | None = None
-    best_ts = min_step_ts
+    best_models: dict[str, Any] | None = None
+    best_models_ts = min_step_ts
+    best_err: dict[str, Any] | None = None
+    best_err_ts = min_error_ts
 
     for cand in candidate_full_transcripts(transcript_path, now):
         try:
@@ -166,86 +195,168 @@ def poll_transcripts_for_quota(
             lines = lines[1:]
 
         for line in reversed(lines):
-            if "quotas" not in line or "quota_remaining" not in line:
-                continue
-            try:
-                step_obj = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(step_obj, dict):
-                continue
-            step_ts = parse_iso_utc(str(step_obj.get("created_at") or "")) or 0.0
-            if step_ts <= best_ts:
-                continue
-            content = str(step_obj.get("content") or "")
-            for subline in content.splitlines():
-                sub = subline.strip()
-                if not (sub.startswith("{") and '"quotas"' in sub):
-                    continue
+            if "quotas" in line and "quota_remaining" in line:
                 try:
-                    q_obj = json.loads(sub)
+                    step_obj = json.loads(line)
                 except ValueError:
                     continue
-                if not (
-                    isinstance(q_obj, dict)
-                    and isinstance(q_obj.get("models"), list)
-                    and isinstance(q_obj.get("display_names"), dict)
-                    and isinstance(q_obj.get("quotas"), dict)
-                ):
+                if not isinstance(step_obj, dict):
                     continue
-                quotas = q_obj["quotas"]
-                if not quotas:
+                step_ts = parse_iso_utc(str(step_obj.get("created_at") or "")) or 0.0
+                if step_ts <= best_models_ts:
                     continue
-
-                claude_vals: list[float] = []
-                claude_resets: list[float] = []
-                gemini_vals: list[float] = []
-                gemini_resets: list[float] = []
-                for m_id, qinfo in quotas.items():
-                    if not isinstance(qinfo, dict):
+                content = str(step_obj.get("content") or "")
+                for subline in content.splitlines():
+                    sub = subline.strip()
+                    if not (sub.startswith("{") and '"quotas"' in sub):
                         continue
-                    rem = parse_pct_fraction(qinfo.get("quota_remaining"))
-                    if rem is None:
+                    try:
+                        q_obj = json.loads(sub)
+                    except ValueError:
                         continue
-                    rst = parse_iso_utc(str(qinfo.get("quota_resets") or ""))
-                    low_id = str(m_id).lower()
-                    if "claude" in low_id:
-                        claude_vals.append(rem)
-                        if rst is not None:
-                            claude_resets.append(rst)
-                    elif "gemini" in low_id and "flash" not in low_id:
-                        gemini_vals.append(rem)
-                        if rst is not None:
-                            gemini_resets.append(rst)
+                    if not (
+                        isinstance(q_obj, dict)
+                        and isinstance(q_obj.get("models"), list)
+                        and isinstance(q_obj.get("display_names"), dict)
+                        and isinstance(q_obj.get("quotas"), dict)
+                    ):
+                        continue
+                    quotas = q_obj["quotas"]
+                    if not quotas:
+                        continue
 
-                if not claude_vals or not gemini_vals:
+                    claude_vals: list[float] = []
+                    claude_resets: list[float] = []
+                    gpt_vals: list[float] = []
+                    gpt_resets: list[float] = []
+                    gemini_vals: list[float] = []
+                    gemini_resets: list[float] = []
+                    for m_id, qinfo in quotas.items():
+                        if not isinstance(qinfo, dict):
+                            continue
+                        rem = parse_pct_fraction(qinfo.get("quota_remaining"))
+                        if rem is None:
+                            continue
+                        rst = parse_iso_utc(str(qinfo.get("quota_resets") or ""))
+                        low_id = str(m_id).lower()
+                        if "claude" in low_id:
+                            claude_vals.append(rem)
+                            if rst is not None:
+                                claude_resets.append(rst)
+                        elif "gpt" in low_id:
+                            gpt_vals.append(rem)
+                            if rst is not None:
+                                gpt_resets.append(rst)
+                        elif "gemini" in low_id and "flash" not in low_id:
+                            gemini_vals.append(rem)
+                            if rst is not None:
+                                gemini_resets.append(rst)
+
+                    if not (claude_vals or gpt_vals) or not gemini_vals:
+                        continue
+
+                    claude_rem = max(claude_vals) if claude_vals else max(gpt_vals)
+                    gpt_rem = max(gpt_vals) if gpt_vals else None
+                    gemini_rem = max(gemini_vals)
+                    claude_reset_ts = (
+                        max(claude_resets)
+                        if claude_resets
+                        else (max(gpt_resets) if (not claude_vals and gpt_resets) else None)
+                    )
+                    gpt_reset_ts = max(gpt_resets) if gpt_resets else None
+                    gemini_reset_ts = max(gemini_resets) if gemini_resets else None
+                    exhausted = (
+                        claude_rem <= th.claude_exhausted_threshold
+                        and gemini_rem > th.gemini_min_fallback_quota
+                        and (
+                            (claude_reset_ts is not None and now < claude_reset_ts)
+                            or (
+                                claude_reset_ts is None
+                                and (now - step_ts) <= th.legacy_exhausted_grace_seconds
+                            )
+                        )
+                    )
+                    best_models_ts = step_ts
+                    best_models = {
+                        "ts": step_ts,
+                        "step_ts": step_ts,
+                        "exhausted": exhausted,
+                        "claude_rem": claude_rem,
+                        "claude_reset_ts": claude_reset_ts,
+                        "gpt_rem": gpt_rem,
+                        "gpt_reset_ts": gpt_reset_ts,
+                        "gemini_rem": gemini_rem,
+                        "gemini_reset_ts": gemini_reset_ts,
+                        "source": "transcript",
+                    }
+                    break
+            elif "SYSTEM_MESSAGE" in line and "third-party quota reached" in line.lower():
+                try:
+                    step_obj = json.loads(line)
+                except ValueError:
                     continue
-
-                claude_rem = max(claude_vals)
-                gemini_rem = max(gemini_vals)
-                claude_reset_ts = max(claude_resets) if claude_resets else None
-                gemini_reset_ts = max(gemini_resets) if gemini_resets else None
-                exhausted = (
-                    claude_rem <= th.claude_exhausted_threshold
-                    and gemini_rem > th.gemini_min_fallback_quota
-                    and (
-                        (claude_reset_ts is not None and now < claude_reset_ts)
-                        or (claude_reset_ts is None and (now - step_ts) <= th.legacy_exhausted_grace_seconds)
+                if not isinstance(step_obj, dict):
+                    continue
+                if step_obj.get("type") != "SYSTEM_MESSAGE":
+                    continue
+                if step_obj.get("source") not in ("SYSTEM", "", None):
+                    continue
+                content = str(step_obj.get("content") or "")
+                content_low = content.lower()
+                if "third-party quota reached" not in content_low:
+                    continue
+                if not any(m in content_low for m in QUOTA_ERROR_MARKERS):
+                    continue
+                step_ts = parse_iso_utc(str(step_obj.get("created_at") or "")) or 0.0
+                if step_ts <= best_err_ts:
+                    continue
+                err_rst = parse_reset_timestamp(content, step_ts if step_ts > 0.0 else now)
+                err_active = (
+                    (err_rst is not None and now < err_rst)
+                    or (
+                        err_rst is None
+                        and step_ts > 0.0
+                        and 0.0 <= (now - step_ts) <= th.legacy_exhausted_grace_seconds
                     )
                 )
-                best_ts = step_ts
-                best = {
-                    "ts": step_ts,
+                best_err_ts = step_ts
+                best_err = {
                     "step_ts": step_ts,
-                    "exhausted": exhausted,
-                    "claude_rem": claude_rem,
-                    "claude_reset_ts": claude_reset_ts,
-                    "gemini_rem": gemini_rem,
-                    "gemini_reset_ts": gemini_reset_ts,
-                    "source": "transcript",
+                    "claude_reset_ts": err_rst,
+                    "active": err_active,
                 }
-                break
-    return best
+
+    if (
+        best_err is not None
+        and bool(best_err["active"])
+        and not (
+            best_err["claude_reset_ts"] is None
+            and best_models is not None
+            and float(best_models["step_ts"]) > float(best_err["step_ts"])
+        )
+    ):
+        gem_rem = (
+            float(best_models["gemini_rem"])
+            if best_models is not None
+            else gemini_remaining_fraction()
+        )
+        models_step_ts = float(best_models["step_ts"]) if best_models is not None else 0.0
+        err_step_ts = float(best_err["step_ts"])
+        return {
+            "ts": max(err_step_ts, models_step_ts),
+            "step_ts": models_step_ts if best_models is not None else err_step_ts,
+            "error_ts": err_step_ts,
+            "exhausted": gem_rem > th.gemini_min_fallback_quota,
+            "claude_rem": 0.0,
+            "claude_reset_ts": best_err["claude_reset_ts"],
+            "gpt_rem": 0.0,
+            "gpt_reset_ts": best_err["claude_reset_ts"],
+            "gemini_rem": gem_rem,
+            "gemini_reset_ts": best_models["gemini_reset_ts"] if best_models is not None else None,
+            "source": "transcript",
+        }
+
+    return best_models
 
 
 def poll_ls_for_quota(
@@ -277,6 +388,8 @@ def poll_ls_for_quota(
 
     claude_vals: list[float] = []
     claude_resets: list[float] = []
+    gpt_vals: list[float] = []
+    gpt_resets: list[float] = []
     gemini_vals: list[float] = []
     gemini_resets: list[float] = []
     for item in cfgs:
@@ -290,17 +403,27 @@ def poll_ls_for_quota(
             claude_vals.append(rem)
             if rst is not None:
                 claude_resets.append(rst)
+        elif "gpt" in lbl:
+            gpt_vals.append(rem)
+            if rst is not None:
+                gpt_resets.append(rst)
         elif "gemini" in lbl and "flash" not in lbl:
             gemini_vals.append(rem)
             if rst is not None:
                 gemini_resets.append(rst)
 
-    if not claude_vals or not gemini_vals:
+    if not (claude_vals or gpt_vals) or not gemini_vals:
         return None
 
-    claude_rem = max(claude_vals)
+    claude_rem = max(claude_vals) if claude_vals else max(gpt_vals)
+    gpt_rem = max(gpt_vals) if gpt_vals else None
     gemini_rem = max(gemini_vals)
-    claude_reset_ts = max(claude_resets) if claude_resets else None
+    claude_reset_ts = (
+        max(claude_resets)
+        if claude_resets
+        else (max(gpt_resets) if (not claude_vals and gpt_resets) else None)
+    )
+    gpt_reset_ts = max(gpt_resets) if gpt_resets else None
     gemini_reset_ts = max(gemini_resets) if gemini_resets else None
     exhausted = (
         claude_rem <= th.claude_exhausted_threshold
@@ -313,10 +436,19 @@ def poll_ls_for_quota(
         "exhausted": exhausted,
         "claude_rem": claude_rem,
         "claude_reset_ts": claude_reset_ts,
+        "gpt_rem": gpt_rem,
+        "gpt_reset_ts": gpt_reset_ts,
         "gemini_rem": gemini_rem,
         "gemini_reset_ts": gemini_reset_ts,
         "source": "ls",
     }
+
+
+def _as_float(val: Any) -> float | None:
+    """Return val as float if it is a non-bool int/float, else None."""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
 
 
 def cached_exhaustion_still_valid(
@@ -328,15 +460,13 @@ def cached_exhaustion_still_valid(
     conf = cfg or RouterConfig.default()
     if not bool(cached.get("exhausted", False)):
         return None
-    raw_rst = cached.get("claude_reset_ts")
-    if isinstance(raw_rst, (int, float)) and not isinstance(raw_rst, bool) and float(raw_rst) > 0:
-        return now < float(raw_rst)
-    ts = cached.get("ts")
-    if (
-        isinstance(ts, (int, float))
-        and not isinstance(ts, bool)
-        and 0.0 <= (now - float(ts)) <= conf.thresholds.legacy_exhausted_grace_seconds
-    ):
+    rst = _as_float(cached.get("claude_reset_ts"))
+    if rst is not None and rst > 0.0:
+        return now < rst
+    ref_ts = _as_float(cached.get("error_ts"))
+    if ref_ts is None or ref_ts <= 0.0:
+        ref_ts = _as_float(cached.get("ts"))
+    if ref_ts is not None and 0.0 <= (now - ref_ts) <= conf.thresholds.legacy_exhausted_grace_seconds:
         return True
     return None
 
@@ -387,6 +517,297 @@ def gemini_headroom_ok(
     return gemini_remaining_fraction(override=gemini_quota_override, cache_file=cache_file) >= target_floor
 
 
+def _cached_gpt_exhaustion_active(
+    cached: dict[str, Any],
+    now: float,
+    conf: RouterConfig,
+) -> bool:
+    """Return True when cached transcript/post_tool_error state holds an active weekly GPT exhaustion."""
+    gpt_src = cached.get("gpt_source") or cached.get("source")
+    if gpt_src not in ("transcript", "post_tool_error"):
+        return False
+    th = conf.thresholds
+    gpt_rem = _as_float(cached.get("gpt_rem"))
+    if gpt_rem is None or gpt_rem > th.claude_exhausted_threshold:
+        return False
+    gpt_rst = _as_float(cached.get("gpt_reset_ts"))
+    if gpt_rst is not None and gpt_rst > 0.0:
+        return now < gpt_rst
+    ref_ts = (
+        _as_float(cached.get("error_ts"))
+        or _as_float(cached.get("step_ts"))
+        or _as_float(cached.get("ts"))
+    )
+    if ref_ts is not None:
+        return 0.0 <= (now - ref_ts) <= th.legacy_exhausted_grace_seconds
+    return False
+
+
+def _preserve_cached_gpt_exhaustion(
+    target: dict[str, Any],
+    cached: dict[str, Any] | None,
+    now: float,
+    conf: RouterConfig,
+) -> None:
+    """Preserve active weekly/third-party GPT exhaustion unless target reports an even lower gpt_rem."""
+    if cached is None or not _cached_gpt_exhaustion_active(cached, now, conf):
+        return
+    cached_gpt_rem = _as_float(cached.get("gpt_rem"))
+    if cached_gpt_rem is None:
+        return
+    cached_gpt_rst = _as_float(cached.get("gpt_reset_ts"))
+    cached_gpt_src = cached.get("gpt_source") or cached.get("source")
+    target_gpt_rem = _as_float(target.get("gpt_rem"))
+    target_gpt_rst = _as_float(target.get("gpt_reset_ts"))
+    if target_gpt_rem is None or cached_gpt_rem < target_gpt_rem:
+        target["gpt_rem"] = cached_gpt_rem
+        target["gpt_reset_ts"] = cached_gpt_rst
+        if cached_gpt_src in ("transcript", "post_tool_error"):
+            target["gpt_source"] = cached_gpt_src
+    elif cached_gpt_rem == target_gpt_rem:
+        if cached_gpt_rst is not None and (target_gpt_rst is None or cached_gpt_rst > target_gpt_rst):
+            target["gpt_reset_ts"] = cached_gpt_rst
+        if cached_gpt_src in ("transcript", "post_tool_error"):
+            target["gpt_source"] = cached_gpt_src
+
+
+def _transcript_poll_watermarks(
+    cached: dict[str, Any] | None,
+    now: float,
+    conf: RouterConfig,
+) -> tuple[float, float]:
+    """Compute (min_step_ts, min_error_ts) watermarks from cached quota state."""
+    min_step_ts = 0.0
+    min_err_ts = 0.0
+    if cached is None:
+        return min_step_ts, min_err_ts
+    step_ts = _as_float(cached.get("step_ts"))
+    if step_ts is not None:
+        min_step_ts = step_ts
+    err_ts = _as_float(cached.get("error_ts"))
+    if err_ts is not None:
+        min_err_ts = err_ts
+        if (
+            cached.get("source") == "post_tool_error"
+            and cached_exhaustion_still_valid(cached, now, conf) is True
+        ):
+            min_step_ts = max(min_step_ts, err_ts)
+    return min_step_ts, min_err_ts
+
+
+def _preserve_cached_error_exhaustion(
+    target: dict[str, Any],
+    cached: dict[str, Any] | None,
+    now: float,
+    conf: RouterConfig,
+) -> None:
+    """Prevent newer 5h/model snapshots from clearing an active HTTP 429 or SYSTEM_MESSAGE 429 before reset."""
+    if bool(target.get("exhausted", False)) or cached is None:
+        return
+    if cached.get("source") not in ("transcript", "post_tool_error"):
+        return
+    if cached_exhaustion_still_valid(cached, now, conf) is not True:
+        return
+    err_ts = _as_float(cached.get("error_ts"))
+    if err_ts is None:
+        return
+    rst_ts = _as_float(cached.get("claude_reset_ts"))
+    if rst_ts is not None and rst_ts > 0.0:
+        if now >= rst_ts:
+            return
+    else:
+        target_step = _as_float(target.get("step_ts")) or 0.0
+        if target_step > err_ts:
+            return
+    gem_rem = _as_float(target.get("gemini_rem"))
+    if gem_rem is None:
+        gem_rem = gemini_remaining_fraction()
+    target["exhausted"] = gem_rem > conf.thresholds.gemini_min_fallback_quota
+    target["claude_rem"] = 0.0
+    target["claude_reset_ts"] = rst_ts
+    target["gpt_rem"] = 0.0
+    target["gpt_reset_ts"] = rst_ts
+    target["error_ts"] = err_ts
+    if cached.get("source") == "post_tool_error":
+        target["source"] = "post_tool_error"
+
+
+def _reconcile_and_persist_quota(
+    transcript_path: str,
+    now: float,
+    conf: RouterConfig,
+    target_cache: Path,
+    cached: dict[str, Any] | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Poll transcripts before LS 5h RPC, reconcile weekly/429 state with cache, and persist."""
+    th = conf.thresholds
+    min_step_ts, min_err_ts = _transcript_poll_watermarks(cached, now, conf)
+
+    # Poll authoritative transcript snapshots/429s BEFORE LS 5h RPC so LS cannot preempt weekly caps.
+    tr_snap = poll_transcripts_for_quota(
+        transcript_path,
+        now,
+        conf,
+        min_step_ts=min_step_ts,
+        min_error_ts=min_err_ts,
+    )
+
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    tok = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    ls_snap = poll_ls_for_quota(addr, tok, now, conf) if (addr and tok) else None
+
+    if tr_snap is not None:
+        merged = dict(tr_snap)
+        merged["ts"] = now
+        if merged.get("gpt_rem") is None:
+            _preserve_cached_gpt_exhaustion(merged, cached, now, conf)
+        if ls_snap is not None:
+            merged["gemini_rem"] = ls_snap["gemini_rem"]
+            merged["gemini_reset_ts"] = ls_snap["gemini_reset_ts"]
+            ls_gpt_rem = _as_float(ls_snap.get("gpt_rem"))
+            if ls_gpt_rem is not None:
+                cur_gpt_rem = _as_float(merged.get("gpt_rem"))
+                if cur_gpt_rem is None:
+                    merged["gpt_rem"] = ls_gpt_rem
+                    merged["gpt_reset_ts"] = ls_snap.get("gpt_reset_ts")
+                elif ls_gpt_rem < cur_gpt_rem:
+                    merged["gpt_rem"] = ls_gpt_rem
+                    if ls_snap.get("gpt_reset_ts") is not None:
+                        merged["gpt_reset_ts"] = ls_snap.get("gpt_reset_ts")
+            if bool(ls_snap["exhausted"]):
+                merged["exhausted"] = True
+                merged["claude_rem"] = min(float(merged["claude_rem"]), float(ls_snap["claude_rem"]))
+                ls_rst = _as_float(ls_snap.get("claude_reset_ts"))
+                tr_rst = _as_float(merged.get("claude_reset_ts"))
+                if not bool(tr_snap["exhausted"]):
+                    merged["claude_reset_ts"] = ls_rst
+                elif ls_rst is not None and tr_rst is not None:
+                    merged["claude_reset_ts"] = max(tr_rst, ls_rst)
+                elif ls_rst is not None and tr_rst is None:
+                    merged["claude_reset_ts"] = ls_rst
+            else:
+                m_rst = _as_float(merged.get("claude_reset_ts"))
+                m_step_ts = float(merged.get("error_ts") or merged.get("step_ts") or 0.0)
+                rst_ok = (m_rst is not None and now < m_rst) or (
+                    m_rst is None
+                    and m_step_ts > 0.0
+                    and 0.0 <= (now - m_step_ts) <= th.legacy_exhausted_grace_seconds
+                )
+                merged["exhausted"] = (
+                    float(merged["claude_rem"]) <= th.claude_exhausted_threshold
+                    and float(merged["gemini_rem"]) > th.gemini_min_fallback_quota
+                    and rst_ok
+                )
+
+        _preserve_cached_error_exhaustion(merged, cached, now, conf)
+        atomic_write_json(target_cache, merged)
+        return bool(merged["exhausted"]), merged
+
+    if ls_snap is not None:
+        # LS GetCascadeModelConfigData reports the 5h window and omits weekly Claude/GPT caps
+        # enforced by swarm(models). Never clear active weekly/429 exhaustion before reset_ts.
+        if (
+            not bool(ls_snap["exhausted"])
+            and cached is not None
+            and cached.get("source") in ("transcript", "post_tool_error")
+            and cached_exhaustion_still_valid(cached, now, conf) is True
+        ):
+            merged = dict(cached)
+            merged["gemini_rem"] = ls_snap["gemini_rem"]
+            merged["gemini_reset_ts"] = ls_snap["gemini_reset_ts"]
+            merged["ts"] = now
+            _preserve_cached_gpt_exhaustion(merged, cached, now, conf)
+            atomic_write_json(target_cache, merged)
+            return float(merged["gemini_rem"]) > th.gemini_min_fallback_quota, merged
+        ls_out = dict(ls_snap)
+        if cached is not None:
+            step_ts = _as_float(cached.get("step_ts"))
+            if step_ts is not None:
+                ls_out["step_ts"] = step_ts
+            err_ts = _as_float(cached.get("error_ts"))
+            if err_ts is not None:
+                ls_out["error_ts"] = err_ts
+        _preserve_cached_gpt_exhaustion(ls_out, cached, now, conf)
+        atomic_write_json(target_cache, ls_out)
+        return bool(ls_out["exhausted"]), ls_out
+
+    if cached is not None:
+        still_exhausted = cached_exhaustion_still_valid(cached, now, conf)
+        if still_exhausted is True:
+            refreshed = dict(cached)
+            refreshed["ts"] = now
+            atomic_write_json(target_cache, refreshed)
+            return True, refreshed
+        if still_exhausted is False:
+            expired = dict(cached)
+            expired["exhausted"] = False
+            expired["ts"] = now
+            atomic_write_json(target_cache, expired)
+            return False, expired
+        step_ts = _as_float(cached.get("step_ts"))
+        if step_ts is not None:
+            refreshed = dict(cached)
+            refreshed["ts"] = now
+            atomic_write_json(target_cache, refreshed)
+            return bool(cached.get("exhausted", False)), refreshed
+
+    return False, cached
+
+
+def gpt_pool_exhausted(
+    now: float | None = None,
+    cfg: RouterConfig | None = None,
+    cache_file: Path | None = None,
+    gemini_quota_override: float | None = None,
+) -> bool:
+    """Detect whether the third-party GPT bucket is exhausted while Gemini has headroom."""
+    conf = cfg or RouterConfig.default()
+    th = conf.thresholds
+
+    gem_rem: float | None = float(gemini_quota_override) if gemini_quota_override is not None else None
+    if gem_rem is not None and gem_rem <= th.gemini_min_fallback_quota:
+        return False
+
+    env_override = _env_first("MODEL_ROUTER_GPT_QUOTA", "AGY_ROUTER_GPT_QUOTA")
+    if env_override:
+        try:
+            return float(env_override) <= th.claude_exhausted_threshold
+        except ValueError:
+            pass
+
+    cur_now = time.time() if now is None else now
+    cached = read_quota_cache(cache_file)
+    if cached is None:
+        return False
+
+    gpt_rem = _as_float(cached.get("gpt_rem"))
+    if gpt_rem is None or gpt_rem > th.claude_exhausted_threshold:
+        return False
+
+    if gem_rem is None:
+        cached_gem = _as_float(cached.get("gemini_rem"))
+        gem_rem = (
+            cached_gem
+            if cached_gem is not None
+            else gemini_remaining_fraction(cache_file=cache_file)
+        )
+    if gem_rem <= th.gemini_min_fallback_quota:
+        return False
+
+    gpt_rst = _as_float(cached.get("gpt_reset_ts"))
+    if gpt_rst is not None and gpt_rst > 0.0:
+        return cur_now < gpt_rst
+
+    ref_ts = (
+        _as_float(cached.get("error_ts"))
+        or _as_float(cached.get("step_ts"))
+        or _as_float(cached.get("ts"))
+    )
+    if ref_ts is not None:
+        return 0.0 <= (cur_now - ref_ts) <= th.legacy_exhausted_grace_seconds
+    return False
+
+
 def claude_pool_exhausted(
     transcript_path: str = "",
     now: float | None = None,
@@ -414,90 +835,22 @@ def claude_pool_exhausted(
     target_cache = cache_file or quota_cache_path()
     cached = read_quota_cache(target_cache)
 
-    if cached is not None and isinstance(cached.get("ts"), (int, float)) and not isinstance(cached.get("ts"), bool):
-        raw_rst = cached.get("claude_reset_ts")
-        reset_passed = (
-            bool(cached.get("exhausted", False))
-            and isinstance(raw_rst, (int, float))
-            and not isinstance(raw_rst, bool)
-            and float(raw_rst) > 0
-            and now >= float(raw_rst)
-        )
-        age = now - float(cached["ts"])
-        if not reset_passed and 0.0 <= age <= th.quota_cache_ttl_seconds:
-            return bool(cached.get("exhausted", False))
-
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    tok = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if addr and tok:
-        ls_snap = poll_ls_for_quota(addr, tok, now, conf)
-        if ls_snap is not None:
-            # LS GetCascadeModelConfigData reports the 5h window and omits weekly Claude caps
-            # enforced by swarm(models). Never clear an active swarm/weekly exhaustion before claude_reset_ts.
-            if (
-                not bool(ls_snap["exhausted"])
-                and cached is not None
-                and cached.get("source") in ("transcript", "post_tool_error")
-                and cached_exhaustion_still_valid(cached, now, conf) is True
-            ):
-                merged = dict(cached)
-                merged["gemini_rem"] = ls_snap["gemini_rem"]
-                merged["gemini_reset_ts"] = ls_snap["gemini_reset_ts"]
-                merged["ts"] = now
-                atomic_write_json(target_cache, merged)
-                return True
-            ls_out = dict(ls_snap)
-            if (
-                cached is not None
-                and isinstance(cached.get("step_ts"), (int, float))
-                and not isinstance(cached.get("step_ts"), bool)
-            ):
-                ls_out["step_ts"] = float(cached["step_ts"])
-            atomic_write_json(target_cache, ls_out)
-            return bool(ls_snap["exhausted"])
-
-    min_ts = 0.0
     if cached is not None:
-        raw_step_ts = cached.get("step_ts")
-        if isinstance(raw_step_ts, (int, float)) and not isinstance(raw_step_ts, bool):
-            min_ts = float(raw_step_ts)
-        raw_err_ts = cached.get("error_ts")
-        if (
-            cached.get("source") == "post_tool_error"
-            and cached_exhaustion_still_valid(cached, now, conf) is True
-            and isinstance(raw_err_ts, (int, float))
-            and not isinstance(raw_err_ts, bool)
-        ):
-            min_ts = max(min_ts, float(raw_err_ts))
+        cached_ts = _as_float(cached.get("ts"))
+        if cached_ts is not None:
+            rst = _as_float(cached.get("claude_reset_ts"))
+            reset_passed = (
+                bool(cached.get("exhausted", False))
+                and rst is not None
+                and rst > 0.0
+                and now >= rst
+            )
+            age = now - cached_ts
+            if not reset_passed and 0.0 <= age <= th.quota_cache_ttl_seconds:
+                return bool(cached.get("exhausted", False))
 
-    tr_snap = poll_transcripts_for_quota(transcript_path, now, conf, min_step_ts=min_ts)
-    if tr_snap is not None:
-        out_snap = dict(tr_snap)
-        out_snap["ts"] = now
-        atomic_write_json(target_cache, out_snap)
-        return bool(tr_snap["exhausted"])
-
-    if cached is not None:
-        still_exhausted = cached_exhaustion_still_valid(cached, now, conf)
-        if still_exhausted is True:
-            refreshed = dict(cached)
-            refreshed["ts"] = now
-            atomic_write_json(target_cache, refreshed)
-            return True
-        if still_exhausted is False:
-            expired = dict(cached)
-            expired["exhausted"] = False
-            expired["ts"] = now
-            atomic_write_json(target_cache, expired)
-            return False
-        raw_step_ts = cached.get("step_ts")
-        if isinstance(raw_step_ts, (int, float)) and not isinstance(raw_step_ts, bool):
-            refreshed = dict(cached)
-            refreshed["ts"] = now
-            atomic_write_json(target_cache, refreshed)
-            return bool(cached.get("exhausted", False))
-
-    return False
+    exhausted, _ = _reconcile_and_persist_quota(transcript_path, now, conf, target_cache, cached)
+    return exhausted
 
 
 def handle_post_tool_use(
@@ -512,12 +865,7 @@ def handle_post_tool_use(
     transcript_path = str(payload.get("transcriptPath") or "")
     target_cache = quota_cache_path()
     cached = read_quota_cache(target_cache)
-    raw_prev_step = cached.get("step_ts") if cached is not None else None
-    prev_step_ts = (
-        float(raw_prev_step)
-        if isinstance(raw_prev_step, (int, float)) and not isinstance(raw_prev_step, bool)
-        else 0.0
-    )
+    prev_step_ts = (_as_float(cached.get("step_ts")) or 0.0) if cached is not None else 0.0
 
     tool_call = payload.get("toolCall")
     tool_name = str(tool_call.get("name") or "").strip().lower() if isinstance(tool_call, dict) else ""
@@ -540,14 +888,15 @@ def handle_post_tool_use(
         tok in req_model for tok in _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS
     )
     if err and any(m in err for m in QUOTA_ERROR_MARKERS) and is_claude_or_third_party:
-        m_until = _UNTIL_ISO_RE.search(err_raw)
-        parsed_rst = parse_iso_utc(m_until.group(1)) if m_until else None
+        parsed_rst = parse_reset_timestamp(err_raw, cur_now)
         err_snap: dict[str, Any] = {
             "ts": cur_now,
             "error_ts": cur_now,
             "exhausted": True,
             "claude_rem": 0.0,
             "claude_reset_ts": parsed_rst,
+            "gpt_rem": 0.0,
+            "gpt_reset_ts": parsed_rst,
             "gemini_rem": gemini_remaining_fraction(cache_file=target_cache),
             "source": "post_tool_error",
         }
@@ -556,12 +905,23 @@ def handle_post_tool_use(
         atomic_write_json(target_cache, err_snap)
         return {}
 
-    tr_snap = poll_transcripts_for_quota(transcript_path, cur_now, conf, min_step_ts=prev_step_ts)
+    eff_min_step_ts, eff_min_err_ts = _transcript_poll_watermarks(cached, cur_now, conf)
+    tr_snap = poll_transcripts_for_quota(
+        transcript_path,
+        cur_now,
+        conf,
+        min_step_ts=eff_min_step_ts,
+        min_error_ts=eff_min_err_ts,
+    )
     if tr_snap is not None:
         out_snap = dict(tr_snap)
+        if out_snap.get("gpt_rem") is None:
+            _preserve_cached_gpt_exhaustion(out_snap, cached, cur_now, conf)
+        _preserve_cached_error_exhaustion(out_snap, cached, cur_now, conf)
         if (
             is_swarm_models
             and prev_step_ts == 0.0
+            and not out_snap.get("error_ts")
             and (cur_now - float(tr_snap["step_ts"])) > th.quota_cache_ttl_seconds
         ):
             # Cold cache during un-flushed swarm(models): preserve step_ts without arming TTL on an older step.
@@ -585,27 +945,15 @@ def refresh_quota_snapshot(
     transcript_path: str = "",
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Refresh and persist a combined transcript + LS quota snapshot."""
+    """Refresh and persist a reconciled transcript + LS quota snapshot without clobbering active caps."""
     conf = cfg or RouterConfig.default()
     cur_now = time.time() if now is None else now
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    tok = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    tr_snap = poll_transcripts_for_quota(transcript_path, cur_now, conf)
-    ls_snap = poll_ls_for_quota(addr, tok, cur_now, conf) if (addr and tok) else None
-    snap: dict[str, Any] | None = dict(tr_snap) if tr_snap is not None else ls_snap
-    if tr_snap is not None and snap is not None:
-        snap["ts"] = cur_now
-    if tr_snap is not None and ls_snap is not None and snap is not None:
-        # Combine authoritative weekly/effective Claude cap from swarm(models) with live LS Gemini headroom.
-        snap["gemini_rem"] = ls_snap["gemini_rem"]
-        snap["gemini_reset_ts"] = ls_snap["gemini_reset_ts"]
-        snap["ts"] = cur_now
     target_cache = quota_cache_path()
-    if snap is not None:
-        atomic_write_json(target_cache, snap)
+    cached = read_quota_cache(target_cache)
+    _, snap = _reconcile_and_persist_quota(transcript_path, cur_now, conf, target_cache, cached)
     exhausted = claude_pool_exhausted(transcript_path=transcript_path, now=cur_now, cfg=conf)
     return {
         "exhausted": exhausted,
         "cache": str(target_cache),
-        "snapshot": snap,
+        "snapshot": read_quota_cache(target_cache) if snap is not None else None,
     }
