@@ -110,6 +110,8 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
     if not isinstance(tool_input, dict):
         return {}
 
+    conv_id = str(payload.get("session_id") or "")
+
     # Case A: Claude Code Task / Agent subagent dispatch
     if tool_name in ("Task", "Agent"):
         sub_type = str(tool_input.get("subagent_type") or "").strip().lower()
@@ -128,6 +130,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             last_input=last_input,
             transcript_path=transcript_path,
             cfg=cfg,
+            conv_id=conv_id,
         )
         return format_claude_code_pre_tool_output(exp, tool_input)
 
@@ -138,6 +141,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             last_input=last_input,
             transcript_path=transcript_path,
             cfg=cfg,
+            conv_id=conv_id,
         )
         return format_claude_code_pre_tool_output(exp, tool_input)
 

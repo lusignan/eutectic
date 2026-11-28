@@ -2,10 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import time
 from typing import Any
 
-from .config import RouterConfig
-from .quota import claude_pool_exhausted, gemini_headroom_ok, gemini_remaining_fraction, gpt_pool_exhausted
+from .config import RouterConfig, prose_audit_state_path
+from .quota import (
+    atomic_write_json,
+    claude_pool_exhausted,
+    gemini_headroom_ok,
+    gemini_remaining_fraction,
+    gpt_pool_exhausted,
+)
 from .text import (
     BYPASS_TURN_FLAGS,
     EXHAUSTED_FLAGS,
@@ -350,13 +358,14 @@ def is_swarm_control_tool(tool_name: str) -> bool:
     return low == "swarm" or low.endswith(("__swarm", "/swarm", ".swarm"))
 
 
-def explain_swarm_route(
+def _evaluate_swarm_route(
     args: dict[str, Any],
     last_input: str = "",
     transcript_path: str = "",
     cfg: RouterConfig | None = None,
     claude_quota_override: float | None = None,
     gemini_quota_override: float | None = None,
+    consecutive_prose_rounds: int = 0,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and return a structured RouteExplanation."""
     conf = cfg or RouterConfig.default()
@@ -445,9 +454,13 @@ def explain_swarm_route(
     is_explicit_carbon = req_lower in carbon_aliases
 
     # Stage 0: [carbon-neon] / [architect-builder-only] exclusivity regime
+    prose_cap = conf.thresholds.max_prose_audit_rounds
+    prose_cap_reached = prose_cap > 0 and consecutive_prose_rounds >= prose_cap
+    is_build_override = bool(worker_tags & _ARCHITECT_BUILD_TAGS)
+
     if carbon_neon_only:
         wants_carbon = (
-            bool(worker_tags & _ARCHITECT_BUILD_TAGS)
+            is_build_override
             or (is_explicit_carbon and is_carbon_authorized_role(w_name, brief, conf))
             or (
                 bool(worker_tags & _ARCHITECT_ROLE_TAGS)
@@ -459,6 +472,19 @@ def explain_swarm_route(
             conf.thresholds.gemini_min_fallback_quota,
             gemini_quota_override=gemini_quota_override,
         ):
+            if prose_cap_reached and not is_build_override:
+                target_neon = neon_strict_gemini_model(
+                    w_name, brief, conf, gemini_quota_override=gemini_quota_override
+                )
+                return _make(
+                    "carbon.prose_audit_cap_redirect",
+                    (
+                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                        f"without an intervening Builder spawn; redirected to {target_neon}."
+                    ),
+                    overwrite_model=target_neon,
+                    exclusive_state=True,
+                )
             if is_explicit_carbon:
                 return _make(
                     "exclusivity.carbon",
@@ -534,6 +560,27 @@ def explain_swarm_route(
             claude_exhausted=exhausted,
             gemini_quota_override=gemini_quota_override,
         )
+        if (
+            prose_cap_reached
+            and not is_build_override
+            and target.lower() == conf.models.architect.lower()
+        ):
+            target = neon_builder_model(
+                w_name,
+                brief,
+                conf,
+                claude_exhausted=exhausted,
+                gemini_quota_override=gemini_quota_override,
+            )
+            return _make(
+                "carbon.prose_audit_cap_redirect",
+                (
+                    f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                    f"without an intervening Builder spawn; redirected to {target}."
+                ),
+                overwrite_model=target,
+                exhausted_state=exhausted,
+            )
         return _make(
             "argon.superseded",
             f"Superseded legacy model ID rewritten to Alloy target {target}.",
@@ -564,10 +611,27 @@ def explain_swarm_route(
                 effective_model=req_model,
                 exhausted_state=exhausted,
             )
-        if (worker_tags & _ARCHITECT_BUILD_TAGS) or (
+        if is_build_override or (
             is_carbon_authorized_role(w_name, brief, conf)
             and gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override)
         ):
+            if prose_cap_reached and not is_build_override:
+                target = neon_builder_model(
+                    w_name,
+                    brief,
+                    conf,
+                    claude_exhausted=exhausted,
+                    gemini_quota_override=gemini_quota_override,
+                )
+                return _make(
+                    "carbon.prose_audit_cap_redirect",
+                    (
+                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                        f"without an intervening Builder spawn; redirected to {target}."
+                    ),
+                    overwrite_model=target,
+                    exhausted_state=exhausted,
+                )
             return _make(
                 "carbon.explicit_authorized",
                 "Explicit Architect request authorized for spec/research/dyad/audit role.",
@@ -594,6 +658,23 @@ def explain_swarm_route(
         and is_carbon_authorized_role(w_name, brief, conf)
         and gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override)
     ):
+        if prose_cap_reached and not is_build_override:
+            target = neon_builder_model(
+                w_name,
+                brief,
+                conf,
+                claude_exhausted=exhausted,
+                gemini_quota_override=gemini_quota_override,
+            )
+            return _make(
+                "carbon.prose_audit_cap_redirect",
+                (
+                    f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                    f"without an intervening Builder spawn; redirected to {target}."
+                ),
+                overwrite_model=target,
+                exhausted_state=exhausted,
+            )
         return _make(
             "carbon.tag_authorized",
             "Explicit [carbon]/[carbon-dyad]/[architect]/[architect-dyad] header routed to Architect for authorized reasoning role.",
@@ -773,11 +854,116 @@ def explain_swarm_route(
     )
 
 
+_PROSE_AUDIT_ALLOWED_RULES: frozenset[str] = frozenset({
+    "exclusivity.carbon",
+    "carbon.explicit_authorized",
+    "carbon.tag_authorized",
+})
+
+
+def _load_prose_rounds_state(conf: RouterConfig, cur_now: float) -> tuple[dict[str, dict[str, Any]], bool]:
+    state_file = prose_audit_state_path()
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+        if not isinstance(raw, dict):
+            raw = {}
+    except (OSError, ValueError):
+        raw = {}
+    pruned: dict[str, dict[str, Any]] = {}
+    ttl = conf.thresholds.state_ttl_seconds
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            ts = v.get("ts")
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and (cur_now - float(ts)) <= ttl:
+                pruned[str(k)] = v
+    return pruned, len(pruned) != len(raw)
+
+
+def explain_swarm_route(
+    args: dict[str, Any],
+    last_input: str = "",
+    transcript_path: str = "",
+    cfg: RouterConfig | None = None,
+    claude_quota_override: float | None = None,
+    gemini_quota_override: float | None = None,
+    conv_id: str = "",
+) -> RouteExplanation:
+    """Evaluate all 8 Model Alloy precedence stages with optional per-conversation prose-audit capping.
+
+    Stateless when both `conv_id` and `transcript_path` are empty (e.g. CLI `--explain`).
+    """
+    conf = cfg or RouterConfig.default()
+    conv_key = conv_id.strip() or transcript_path.strip()
+    action = str(args.get("action") or "").strip().lower()
+    w_lower = str(args.get("name") or "").strip().lower()
+    turn_flags = extract_turn_flags(last_input)
+
+    if (
+        not conv_key
+        or (turn_flags & BYPASS_TURN_FLAGS)
+        or action not in ("add", "model")
+        or (action == "model" and w_lower in ("", "coordinator"))
+    ):
+        return _evaluate_swarm_route(
+            args=args,
+            last_input=last_input,
+            transcript_path=transcript_path,
+            cfg=conf,
+            claude_quota_override=claude_quota_override,
+            gemini_quota_override=gemini_quota_override,
+            consecutive_prose_rounds=0,
+        )
+
+    cur_now = time.time()
+    state, dirty = _load_prose_rounds_state(conf, cur_now)
+    entry = state.get(conv_key)
+    current_rounds = int(entry.get("count", 0)) if isinstance(entry, dict) else 0
+
+    exp = _evaluate_swarm_route(
+        args=args,
+        last_input=last_input,
+        transcript_path=transcript_path,
+        cfg=conf,
+        claude_quota_override=claude_quota_override,
+        gemini_quota_override=gemini_quota_override,
+        consecutive_prose_rounds=current_rounds,
+    )
+
+    worker_tags = set(exp.worker_tags)
+    eff_low = exp.effective_model.lower()
+    builder_models = {
+        conf.models.builder_xhigh.lower(),
+        conf.models.builder_high.lower(),
+    }
+    is_prose_audit_allowed = (
+        exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
+        and not (worker_tags & _ARCHITECT_BUILD_TAGS)
+        and eff_low == conf.models.architect.lower()
+    )
+    is_builder_spawn = (
+        exp.rule_id != "carbon.prose_audit_cap_redirect"
+        and eff_low in builder_models
+    )
+
+    if is_prose_audit_allowed:
+        state[conv_key] = {"count": current_rounds + 1, "ts": cur_now}
+        dirty = True
+    elif is_builder_spawn:
+        if current_rounds != 0 or conv_key in state:
+            state[conv_key] = {"count": 0, "ts": cur_now}
+            dirty = True
+
+    if dirty:
+        atomic_write_json(prose_audit_state_path(), state)
+    return exp
+
+
 def handle_swarm(
     args: dict[str, Any],
     last_input: str = "",
     transcript_path: str = "",
     cfg: RouterConfig | None = None,
+    conv_id: str = "",
 ) -> dict[str, Any]:
     """Handle a PreToolUse swarm tool call and return the Antigravity hook JSON dictionary."""
     return explain_swarm_route(
@@ -785,4 +971,5 @@ def handle_swarm(
         last_input=last_input,
         transcript_path=transcript_path,
         cfg=cfg,
+        conv_id=conv_id,
     ).to_hook_response()

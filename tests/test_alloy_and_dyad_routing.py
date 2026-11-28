@@ -539,6 +539,73 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         self.assertEqual(cfg_rel.exclusivity, "architect-builder-only")
         self.assertIn("main_kernel.py", cfg_rel.core_code_build_keywords)
 
+    def test_prose_audit_round_cap_redirects_third_consecutive_and_builder_resets(self) -> None:
+        audit_brief = "@carbon-audit [architect]\nAdversarial audit of causal spec; do NOT call edit_file."
+        build_brief = "@neon-builder [builder]\nImplement vectorized Kalman filter in src/filter.py."
+
+        # Normal mode: rounds 1 and 2 allowed on Carbon; round 3 redirected to Neon XHigh.
+        conv = "conv-prose-normal"
+        r1 = decide(swarm_payload("carbon-audit-1", audit_brief, model=self.models.carbon, conv_id=conv))
+        r2 = decide(swarm_payload("carbon-audit-2", audit_brief, model=self.models.carbon, conv_id=conv))
+        self.assertEqual(r1, {"decision": "allow"})
+        self.assertEqual(r2, {"decision": "allow"})
+
+        exp3 = explain_swarm_route(
+            {"action": "add", "name": "carbon-audit-3", "model": self.models.carbon, "brief": audit_brief},
+            conv_id=conv,
+        )
+        self.assertEqual(exp3.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp3.overwrite_model, self.models.neon_xhigh)
+        self.assertIn("max_prose_audit_rounds=2", exp3.reason)
+
+        # Intervening Builder spawn resets the counter so next Architect audit is allowed again.
+        rb = decide(swarm_payload("neon-builder", build_brief, model=self.models.neon_xhigh, conv_id=conv))
+        self.assertEqual(rb, {"decision": "allow"})
+        r_after = decide(swarm_payload("carbon-audit-4", audit_brief, model=self.models.carbon, conv_id=conv))
+        self.assertEqual(r_after, {"decision": "allow"})
+
+        # [carbon-neon] exclusivity mode also enforces cap at round 3 and redirects to strict Neon.
+        conv_excl = "conv-prose-excl"
+        last_excl = "[carbon-neon] Run dyad audit."
+        self.assertEqual(
+            decide(swarm_payload("carbon-a1", audit_brief, model=self.models.carbon, last_input=last_excl, conv_id=conv_excl)),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            decide(swarm_payload("carbon-a2", audit_brief, model=self.models.carbon, last_input=last_excl, conv_id=conv_excl)),
+            {"decision": "allow"},
+        )
+        exp_excl3 = explain_swarm_route(
+            {"action": "add", "name": "carbon-a3", "model": self.models.carbon, "brief": audit_brief},
+            last_input=last_excl,
+            conv_id=conv_excl,
+        )
+        self.assertEqual(exp_excl3.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp_excl3.overwrite_model, self.models.neon_xhigh)
+
+        # JSON thresholds.max_prose_audit_rounds override works (cap=1 redirects on 2nd consecutive audit).
+        cfg_file = self.tmp_dir / "prose_cap_1.json"
+        cfg_file.write_text(json.dumps({"thresholds": {"max_prose_audit_rounds": 1}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(cfg_file)}):
+            cfg1 = load_config()
+        self.assertEqual(cfg1.thresholds.max_prose_audit_rounds, 1)
+        conv_cap1 = "conv-prose-cap1"
+        self.assertEqual(
+            decide(swarm_payload("carbon-c1", audit_brief, model=self.models.carbon, conv_id=conv_cap1), cfg=cfg1),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            decide(swarm_payload("carbon-c2", audit_brief, model=self.models.carbon, conv_id=conv_cap1), cfg=cfg1),
+            {"decision": "allow", "overwrite": {"model": self.models.neon_xhigh}},
+        )
+
+        # Stateless explain_swarm_route (no conv_id / transcript_path) does not trigger cap across repeated calls.
+        for idx in range(4):
+            exp_stateless = explain_swarm_route(
+                {"action": "add", "name": f"carbon-stateless-{idx}", "model": self.models.carbon, "brief": audit_brief}
+            )
+            self.assertEqual(exp_stateless.rule_id, "carbon.explicit_authorized")
+
 
 if __name__ == "__main__":
     unittest.main()

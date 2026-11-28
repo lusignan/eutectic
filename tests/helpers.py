@@ -96,6 +96,7 @@ def swarm_payload(
     transcript_path: str = "",
     action: str = "add",
     cwd: str = "",
+    conv_id: str = "",
 ) -> dict[str, Any]:
     """Build a synthetic Antigravity PreToolUse hook payload for a swarm call."""
     args: dict[str, Any] = {"action": action, "name": name, "brief": brief}
@@ -110,6 +111,8 @@ def swarm_payload(
     }
     if cwd:
         payload["cwd"] = cwd
+    if conv_id:
+        payload["conversationId"] = conv_id
     return payload
 
 
@@ -121,6 +124,7 @@ class RouterTestBase(unittest.TestCase):
         self.tmp_dir = Path(self._tmp.name)
         self.cache_path = self.tmp_dir / "quota_cache.json"
         self.edit_state_path = self.tmp_dir / "edit_state.json"
+        self.prose_rounds_path = self.tmp_dir / "prose_audit_rounds.json"
         self.brain_dir = self.tmp_dir / "brain"
         self.brain_dir.mkdir(parents=True, exist_ok=True)
         self.transcript_path = self.brain_dir / "conv1" / ".system_generated" / "logs" / "transcript.jsonl"
@@ -132,6 +136,7 @@ class RouterTestBase(unittest.TestCase):
             {
                 "MODEL_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
                 "MODEL_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
+                "MODEL_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
                 "MODEL_ROUTER_BRAIN_DIR": str(self.brain_dir),
                 "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
                 "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
@@ -140,6 +145,7 @@ class RouterTestBase(unittest.TestCase):
                 "MODEL_ROUTER_CONFIG_PATH": "",
                 "AGY_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
                 "AGY_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
+                "AGY_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
                 "AGY_ROUTER_BRAIN_DIR": str(self.brain_dir),
                 "AGY_ROUTER_CLAUDE_QUOTA": "0.55",
                 "AGY_ROUTER_GEMINI_QUOTA": "0.93",

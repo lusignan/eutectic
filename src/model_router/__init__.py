@@ -29,6 +29,7 @@ from .config import (
     RouterConfig,
     Thresholds,
     load_config,
+    prose_audit_state_path,
     quota_cache_path,
     turn_edits_state_path,
 )
@@ -122,6 +123,7 @@ __all__ = [
     "parse_reset_timestamp",
     "poll_ls_for_quota",
     "poll_transcripts_for_quota",
+    "prose_audit_state_path",
     "quota_cache_path",
     "read_quota_cache",
     "refresh_quota_snapshot",

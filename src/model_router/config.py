@@ -272,6 +272,7 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_inline_batches_heavy",
     "max_inline_doc_edits",
     "max_inline_doc_batches",
+    "max_prose_audit_rounds",
     "heavy_transcript_bytes",
     "transcript_quota_scan_bytes",
     "opus_spec_len_max",
@@ -387,6 +388,7 @@ class Thresholds:
     gemini_neon_xhigh_floor: float = 0.20
     max_inline_doc_edits: int = 10
     max_inline_doc_batches: int = 2
+    max_prose_audit_rounds: int = 2
 
 
 @dataclass(frozen=True)
@@ -567,6 +569,9 @@ def _merge_override(
                 ),
                 max_inline_doc_batches=int_updates.get(
                     "max_inline_doc_batches", thresholds.max_inline_doc_batches
+                ),
+                max_prose_audit_rounds=int_updates.get(
+                    "max_prose_audit_rounds", thresholds.max_prose_audit_rounds
                 ),
             )
 
@@ -850,4 +855,13 @@ def turn_edits_state_path() -> Path:
         ("MODEL_ROUTER_EDIT_STATE_PATH", "AGY_ROUTER_EDIT_STATE_PATH"),
         "turn_edits.json",
         "model_router_turn_edits",
+    )
+
+
+def prose_audit_state_path() -> Path:
+    """Return the cross-platform path for per-conversation Architect prose-audit round tracking."""
+    return _resolve_state_path(
+        ("MODEL_ROUTER_PROSE_STATE_PATH", "AGY_ROUTER_PROSE_STATE_PATH"),
+        "prose_audit_rounds.json",
+        "model_router_prose_rounds",
     )

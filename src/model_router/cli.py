@@ -43,8 +43,9 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
         return ALLOW
 
     transcript_path = str(payload.get("transcriptPath") or "")
+    conv_id = str(payload.get("conversationId") or "")
     if is_swarm_control_tool(tool_name):
-        return handle_swarm(raw_args, last_input, transcript_path, conf)
+        return handle_swarm(raw_args, last_input, transcript_path, conf, conv_id=conv_id)
     if tool_name == "invoke_subagent":
         return handle_subagent(raw_args, model_name, conf, transcript_path)
     if tool_name == "run_workflow":
@@ -52,8 +53,8 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
     if tool_name in EDIT_TOOLS:
         if turn_flags & INLINE_EDIT_TURN_FLAGS:
             return ALLOW
-        conv_id = str(payload.get("conversationId") or "default")
-        return handle_edit(raw_args, model_name, conv_id, last_input, transcript_path, conf)
+        edit_conv_id = str(payload.get("conversationId") or "default")
+        return handle_edit(raw_args, model_name, edit_conv_id, last_input, transcript_path, conf)
     return ALLOW
 
 
