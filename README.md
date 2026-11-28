@@ -272,7 +272,7 @@ flowchart LR
     Q -- "Yes (4-Stage Build Loop)" --> S1
     S1 --> S2["2. Builder + Canary\nIsolated Core Code Build"]
     S2 --> S3["3. Fast Verifier Sweep\nParallelized Tests & Guards (w/ Failover)"]
-    S2 --> S4["4. Gatekeeper Audit\nConcurrent Diff & Tail-Slice Check"]
+    S2 --> S4["4. Gatekeeper / Cross-Audit\nConcurrent Diff & Tail-Slice Check"]
     S3 --> S3B["3b. Grunt Deliver\nDocs Sync & Atomic Commit"]
     S4 --> S3B
     S3B --> D["Shipped Artifact / Commit"]

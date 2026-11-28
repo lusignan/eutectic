@@ -15,7 +15,7 @@ This document specifies the internal architecture of `model-router`: its cross-h
 | `text.py` | Control Plane | Offset-preserving Markdown code-span masking (`mask_code_spans`, `strip_code_spans`), header-bounded worker tag extraction (`extract_worker_tags` supporting vendor-neutral and legacy aliases), split turn-flag sets (`BYPASS_TURN_FLAGS` vs. `INLINE_EDIT_TURN_FLAGS`), config + tag/phrase exclusivity detection, and negation/audit-noun scrubbing (`scrub_negated_coding_markers`). |
 | `quota.py` | Control Plane | Dual-window `resetTime`-aware quota state machine: reverse-seek `transcript_full.jsonl` scanning (7-day horizon, up to 8 recent transcripts) for `swarm(models)` snapshots and `<SYSTEM_MESSAGE>` third-party 429 alerts (`until <ISO>` and `Resets in <duration>`), transcript-first reconciliation with lazy `urllib.request` Language Server `GetCascadeModelConfigData` 5h polling, `claude-*` and `gpt-*` third-party pool tracking (`gpt_pool_exhausted`), and `PostToolUse` flush-race invalidation. |
 | `guards.py` | Control Plane | `PreToolUse` guards: unmanaged `invoke_subagent` blocker (exempting configured specialists), `run_workflow` `agent(...)` blocker, and lean/heavy inline Architect code edit caps plus an independent documentation/governance edit budget (`DOC_EXTENSIONS`: `.md`, `.mdx`, `.rst`, `.txt`). |
-| `alloy.py` | Policy Engine | **The Model Alloy component**: 8-stage cognitive-asymmetry & Research & Audit Dyad classifier (including config-driven Stage 0 exclusivity and Stage 7 `gpt-*` exhaustion failover) returning structured `RouteExplanation` records with stable `rule_id`s and `config_warnings`. |
+| `alloy.py` | Policy Engine | **The Model Alloy component**: 8-stage cognitive-asymmetry & Research & Audit Dyad classifier (including config-driven Stage 0 exclusivity, 3-tier `75/25` Builder split, bidirectional `Builder != Auditor` anti-self-grading with `[cross-audit]`/`[triad-audit]`, `max_prose_audit_rounds` overflow, and Stage 7 `gpt-*` exhaustion failover) returning structured `RouteExplanation` records with stable `rule_id`s and `config_warnings`. |
 | `cli.py` / `__main__.py` | Control Plane | Harness-aware `decide()` (detects harness before config load so unconfigured Claude Code payloads select `default_preset="claude-code"`), `--explain [--preset] [--harness] [--pretty]` diagnostic CLI (printing `Config warnings` when non-empty and defaulting to `"claude-code"` when `--harness claude-code` is passed without `--preset`), and `--refresh-quota`. Fails open cleanly on malformed stdin (`{}` for Claude Code / `PostToolUse`, `{"decision":"allow"}` for Antigravity `PreToolUse`). |
 
 The executable hook shim `hooks/model_stack_router.py` prepends `src/` to `sys.path`, re-exports the public API, and invokes `cli.main()`.
@@ -195,8 +195,8 @@ When `PostToolUse` carries a quota/429 error (on Antigravity or Claude Code `too
 
 ### Cross-Platform State File Paths (`config.py`)
 
-1. Explicit env override (`MODEL_ROUTER_QUOTA_CACHE_PATH` / `AGY_ROUTER_QUOTA_CACHE_PATH`, and `*_EDIT_STATE_PATH`).
-2. Plugin persistent storage (`$PLUGIN_DATA/quota_cache.json` and `$PLUGIN_DATA/turn_edits.json`).
+1. Explicit env override (`MODEL_ROUTER_QUOTA_CACHE_PATH` / `AGY_ROUTER_QUOTA_CACHE_PATH`, `MODEL_ROUTER_EDIT_STATE_PATH` / `AGY_ROUTER_EDIT_STATE_PATH`, and `MODEL_ROUTER_PROSE_STATE_PATH` / `AGY_ROUTER_PROSE_STATE_PATH`).
+2. Plugin persistent storage (`$PLUGIN_DATA/quota_cache.json`, `$PLUGIN_DATA/turn_edits.json`, and `$PLUGIN_DATA/prose_audit_rounds.json`).
 3. Per-user home cache (`~/.gemini/antigravity/cache/model_router/`, mode `0o700` on POSIX when writable).
 4. Cross-platform fallback (`tempfile.gettempdir()` keyed by `os.getuid()` on POSIX or `getpass.getuser()` on Windows).
 

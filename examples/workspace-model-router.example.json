@@ -18,6 +18,7 @@
     "max_inline_batches_heavy": 1,
     "max_inline_doc_edits": 10,
     "max_inline_doc_batches": 2,
+    "max_prose_audit_rounds": 2,
     "claude_exhausted_threshold": 0.02,
     "gemini_min_fallback_quota": 0.05,
     "gemini_healthy_specialist_quota": 0.15,
