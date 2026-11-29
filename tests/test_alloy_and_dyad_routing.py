@@ -692,7 +692,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             )
             self.assertEqual(exp_stateless.rule_id, "carbon.explicit_authorized")
 
-    def test_three_tier_75_25_builder_quota_boundaries(self) -> None:
+    def test_three_tier_builder_quota_boundaries(self) -> None:
         default_cfg = RouterConfig.default()
         self.assertAlmostEqual(default_cfg.thresholds.gemini_neon_xhigh_floor, 0.35)
 

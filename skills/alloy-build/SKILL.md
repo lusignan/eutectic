@@ -30,8 +30,8 @@ Lock every design decision **before** editing code (`[architect]` / `[architect-
 - Exact file list, public signatures, schema contracts, and acceptance tests.
 - On heavy threads (`>= 1 MB` transcript), the Architect may only perform a surgical inline edit if the entire fix fits in **1 parallel batch of `<= 4` files** (unless `[allow-inline]` / `[bypass-router]` / `[allow-gemini]` is set on the turn); anything larger goes directly to Stage 2.
 
-### Stage 2: Primary Code Build (`builder_xhigh` / `builder_high` 3-tier `75/25` split, default `gemini-4-neon-xhigh` / `gemini-4-neon-high`)
-Dispatch core module, numerical kernel, simulation, and pipeline implementation across the 3-tier `75/25` Builder policy (`gemini_neon_xhigh_floor = 0.35`, `gemini_healthy_specialist_quota = 0.15`):
+### Stage 2: Primary Code Build (`builder_xhigh` / `builder_high` 3-tier policy, default `gemini-4-neon-xhigh` / `gemini-4-neon-high`)
+Dispatch core module, numerical kernel, simulation, and pipeline implementation across the 3-tier Builder policy (`gemini_neon_xhigh_floor = 0.35`, `gemini_healthy_specialist_quota = 0.15`):
 - **Tier A (`builder_xhigh` down to `15%`):** `[builder-xhigh]` / `[builder-research]` / `[builder-dyad]` / `[neon-kernel]` / `[neon-research]` / `[neon-dyad]` / `neon_xhigh_keywords` (heavy numerical kernels, full-repo X-ray, dyad sweeps).
 - **Tier B (`builder_xhigh` at `>= 35%`, stepping down to `builder_high` at `15%-34%`):** `[builder]` / `[neon]` and untagged substantive code builds (`core_code_build_keywords`, `carbon_code_loop_markers`).
 - **Tier C (`builder_high` always):** explicit `[builder-high]` / `[neon-high]`, small untagged tweaks without substantive build keywords, and exclusivity plumbing.
@@ -82,7 +82,7 @@ Always apply three batching habits inside every stage:
 
 Model Router tracks dual-window quota state across `transcript_full.jsonl` (`swarm(action="models")` weekly snapshots and `<SYSTEM_MESSAGE>` third-party `429` alerts with `Resets in <duration>`, polled before 5h RPC across `claude-*` and `gpt-*` pools) and Language Server `GetCascadeModelConfigData` (5h window) with `resetTime`-aware caching:
 
-| Quota Regime | Condition | Grunt Routing | Builder Routing (`75/25` 3-Tier Policy) |
+| Quota Regime | Condition | Grunt Routing | Builder Routing (3-Tier Policy) |
 |---|---|---|---|
 | **Normal** | Primary Grunt `> 2%`, Builder `>= 35%` | `grunt_high` / `grunt_low` | `builder_xhigh` (Tier A/B); `builder_high` (Tier C: explicit `[builder-high]`/`[neon-high]`, small untagged tweaks) |
 | **Primary / Third-Party Exhausted** | Primary Grunt or GPT `<= 2%` (before `reset_ts`) or `[primary-exhausted]` (`[claude-exhausted]`), Builder `> 5%` | `failover_grunt_high` / `failover_grunt_low` | `builder_xhigh` (Tier A `>= 15%`, Tier B `>= 35%`); `builder_high` (Tier C or step-down) |

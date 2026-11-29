@@ -180,8 +180,8 @@ HTTP proxy routers (`LiteLLM`, `RouteLLM`) and `model-router` operate at differe
 | Role Slot (`models.*`) | Systems Role | `claude-code` *(Claude Code default)* | `antigravity` *(Antigravity default)* | `multi-provider` |
 |---|---|---|---|---|
 | `architect` (`carbon`) | **Architect & Gatekeeper**: specs, causal/math derivations, dyad lead, final diff audit | `opus` | `gemini-4-carbon-high` | `o3` |
-| `builder_xhigh` (`neon_xhigh`) | **Builder / 1M Empirical Partner** *(Tier A/B, ~75% target)*: core implementation, numerical kernels, full-repo X-ray & ablations (Tier A down to `15%`, Tier B at `>= 35%`) | `sonnet` | `gemini-4-neon-xhigh` | `gemini-2.5-pro` |
-| `builder_high` (`neon_high`) | **Builder / 1M Empirical Partner** *(Tier C / step-down, ~25% target)*: exclusivity plumbing, explicit `[builder-high]`/`[neon-high]`, small untagged tweaks, and `15%-34%` Tier B step-down | `sonnet` | `gemini-4-neon-high` | `gemini-2.5-pro` |
+| `builder_xhigh` (`neon_xhigh`) | **Builder / 1M Empirical Partner** *(Tier A/B)*: core implementation, numerical kernels, full-repo X-ray & ablations (Tier A down to `15%`, Tier B at `>= 35%`) | `sonnet` | `gemini-4-neon-xhigh` | `gemini-2.5-pro` |
+| `builder_high` (`neon_high`) | **Builder / 1M Empirical Partner** *(Tier C / step-down)*: binary-oracle exclusivity plumbing, explicit `[builder-high]`/`[neon-high]`, small untagged tweaks, and `15%-34%` Tier B step-down | `sonnet` | `gemini-4-neon-high` | `gemini-2.5-pro` |
 | `grunt_high` (`sonnet_high`) | **Fast Verifier / Grunt**: docs/ledger sync, HTML/CSV exports, `compileall`/test/guard sweeps | `sonnet` | `claude-sonnet-5-5-high` | `claude-sonnet-4-5` |
 | `grunt_low` (`sonnet_low`) | **Fast Verifier / Grunt** *(light tier)*: linting, formatting, monitoring, atomic commits | `haiku` | `claude-sonnet-5-5-low` | `claude-haiku-4-5` |
 | `failover_grunt_high` (`hydrogen_high`) | **Failover Verifier / Grunt**: automatic failover when primary verifier/grunt quota `<= 2%` | `haiku` | `gemini-4-hydrogen-high` | `gemini-2.5-flash` |

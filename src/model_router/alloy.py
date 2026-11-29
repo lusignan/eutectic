@@ -300,7 +300,7 @@ def is_substantive_builder_task(name: str, brief: str, cfg: RouterConfig | None 
 
 
 def _select_neon_tier(name: str, brief: str, conf: RouterConfig, gem_rem: float) -> str:
-    """Select Builder XHigh vs Builder High under the 3-tier 75/25 quota policy."""
+    """Select Builder XHigh vs Builder High by task reasoning elasticity and remaining quota."""
     th = conf.thresholds
     tags = extract_worker_tags(name, brief)
     if (tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"})) and not (tags & _NEON_UPGRADE_TAGS):
