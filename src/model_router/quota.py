@@ -265,9 +265,22 @@ def poll_transcripts_for_quota(
                     )
                     gpt_reset_ts = max(gpt_resets) if gpt_resets else None
                     gemini_reset_ts = max(gemini_resets) if gemini_resets else None
+                    gemini_window_seconds: float | None = None
+                    if gemini_reset_ts is not None:
+                        span = gemini_reset_ts - (step_ts if step_ts > 0.0 else now)
+                        gemini_window_seconds = (
+                            th.quota_weekly_window_seconds
+                            if span > th.quota_rolling_window_seconds * 1.2
+                            else th.quota_rolling_window_seconds
+                        )
+                    eff_gemini_rem = (
+                        1.0
+                        if (gemini_reset_ts is not None and gemini_reset_ts > 0.0 and now >= gemini_reset_ts)
+                        else gemini_rem
+                    )
                     exhausted = (
                         claude_rem <= th.claude_exhausted_threshold
-                        and gemini_rem > th.gemini_min_fallback_quota
+                        and eff_gemini_rem > th.gemini_min_fallback_quota
                         and (
                             (claude_reset_ts is not None and now < claude_reset_ts)
                             or (
@@ -287,6 +300,7 @@ def poll_transcripts_for_quota(
                         "gpt_reset_ts": gpt_reset_ts,
                         "gemini_rem": gemini_rem,
                         "gemini_reset_ts": gemini_reset_ts,
+                        "gemini_window_seconds": gemini_window_seconds,
                         "source": "transcript",
                     }
                     break
@@ -336,10 +350,12 @@ def poll_transcripts_for_quota(
         )
     ):
         gem_rem = (
-            float(best_models["gemini_rem"])
+            _cached_effective_gemini_rem(best_models, now)
             if best_models is not None
-            else gemini_remaining_fraction()
+            else None
         )
+        if gem_rem is None:
+            gem_rem = gemini_remaining_fraction(now=now)
         models_step_ts = float(best_models["step_ts"]) if best_models is not None else 0.0
         err_step_ts = float(best_err["step_ts"])
         return {
@@ -353,6 +369,9 @@ def poll_transcripts_for_quota(
             "gpt_reset_ts": best_err["claude_reset_ts"],
             "gemini_rem": gem_rem,
             "gemini_reset_ts": best_models["gemini_reset_ts"] if best_models is not None else None,
+            "gemini_window_seconds": (
+                best_models.get("gemini_window_seconds") if best_models is not None else None
+            ),
             "source": "transcript",
         }
 
@@ -425,9 +444,14 @@ def poll_ls_for_quota(
     )
     gpt_reset_ts = max(gpt_resets) if gpt_resets else None
     gemini_reset_ts = max(gemini_resets) if gemini_resets else None
+    eff_ls_gem = (
+        1.0
+        if (gemini_reset_ts is not None and gemini_reset_ts > 0.0 and now >= gemini_reset_ts)
+        else gemini_rem
+    )
     exhausted = (
         claude_rem <= th.claude_exhausted_threshold
-        and gemini_rem > th.gemini_min_fallback_quota
+        and eff_ls_gem > th.gemini_min_fallback_quota
         and (claude_reset_ts is None or now < claude_reset_ts)
     )
     return {
@@ -440,6 +464,7 @@ def poll_ls_for_quota(
         "gpt_reset_ts": gpt_reset_ts,
         "gemini_rem": gemini_rem,
         "gemini_reset_ts": gemini_reset_ts,
+        "gemini_window_seconds": th.quota_rolling_window_seconds,
         "source": "ls",
     }
 
@@ -484,9 +509,18 @@ def read_quota_cache(cache_file: Path | None = None) -> dict[str, Any] | None:
     return None
 
 
+def _cached_effective_gemini_rem(cached: dict[str, Any], now: float) -> float | None:
+    """Return effective cached Gemini quota fraction, replenishing to 1.0 once gemini_reset_ts <= now."""
+    rst = _as_float(cached.get("gemini_reset_ts"))
+    if rst is not None and rst > 0.0 and now >= rst:
+        return 1.0
+    return _as_float(cached.get("gemini_rem"))
+
+
 def gemini_remaining_fraction(
     override: float | None = None,
     cache_file: Path | None = None,
+    now: float | None = None,
 ) -> float:
     """Return explicit, env-overridden, or cached Gemini remaining quota fraction (defaults to 1.0)."""
     if override is not None:
@@ -499,10 +533,90 @@ def gemini_remaining_fraction(
             pass
     cached = read_quota_cache(cache_file)
     if cached is not None:
-        raw_rem = cached.get("gemini_rem")
-        if isinstance(raw_rem, (int, float)) and not isinstance(raw_rem, bool):
-            return float(raw_rem)
+        eff_rem = _cached_effective_gemini_rem(cached, time.time() if now is None else now)
+        if eff_rem is not None:
+            return eff_rem
     return 1.0
+
+
+def effective_builder_xhigh_floors(
+    cfg: RouterConfig | None = None,
+    gemini_quota_override: float | None = None,
+    gemini_reset_ts_override: float | None = None,
+    gemini_window_seconds_override: float | None = None,
+    cache_file: Path | None = None,
+    now: float | None = None,
+) -> tuple[float, float]:
+    """Compute horizon-modulated (specialist_floor, substantive_floor) for Builder XHigh routing."""
+    conf = cfg or RouterConfig.default()
+    th = conf.thresholds
+    f_min = th.gemini_min_fallback_quota
+    f_spec = th.gemini_healthy_specialist_quota
+    f_sub = th.gemini_neon_xhigh_floor
+    base_sub = max(f_min, f_sub)
+    base_spec = max(f_min, min(f_spec, base_sub))
+
+    if gemini_quota_override is not None and gemini_reset_ts_override is None and cache_file is None:
+        return (base_spec, base_sub)
+
+    env_gem = _env_first("MODEL_ROUTER_GEMINI_QUOTA", "AGY_ROUTER_GEMINI_QUOTA")
+    env_rst = _env_first("MODEL_ROUTER_GEMINI_RESET_TS", "AGY_ROUTER_GEMINI_RESET_TS")
+    if (
+        gemini_quota_override is None
+        and env_gem
+        and gemini_reset_ts_override is None
+        and not env_rst
+        and cache_file is None
+    ):
+        return (base_spec, base_sub)
+
+    cached: dict[str, Any] | None = None
+    rst: float | None = None
+    if gemini_reset_ts_override is not None:
+        rst = float(gemini_reset_ts_override)
+        if cache_file is not None:
+            cached = read_quota_cache(cache_file)
+    elif env_rst:
+        try:
+            rst = float(env_rst)
+        except ValueError:
+            rst = None
+        if cache_file is not None:
+            cached = read_quota_cache(cache_file)
+    else:
+        cached = read_quota_cache(cache_file)
+        if cached is not None:
+            rst = _as_float(cached.get("gemini_reset_ts"))
+
+    cur_now = time.time() if now is None else now
+    if rst is None or rst <= 0.0 or cur_now >= rst:
+        return (base_spec, base_sub)
+
+    tau_rem = rst - cur_now
+    if gemini_window_seconds_override is not None and gemini_window_seconds_override > 0.0:
+        window_s = float(gemini_window_seconds_override)
+    else:
+        cached_win = _as_float(cached.get("gemini_window_seconds")) if cached is not None else None
+        if cached_win is not None and cached_win > 0.0:
+            window_s = cached_win
+        elif tau_rem > th.quota_rolling_window_seconds * 1.2:
+            window_s = th.quota_weekly_window_seconds
+        else:
+            window_s = th.quota_rolling_window_seconds
+
+    if window_s <= 0.0:
+        return (base_spec, base_sub)
+
+    u = max(0.0, min(1.0, tau_rem / window_s))
+    if base_sub <= f_min:
+        dyn_sub = base_sub
+    else:
+        slope = (base_sub - f_min) / 0.60
+        f_cap = min(1.0, max(0.85, base_sub))
+        f_max = min(f_cap, base_sub + (base_sub - f_min) * (2.0 / 3.0))
+        dyn_sub = max(f_min, min(f_max, f_min + slope * u))
+    dyn_spec = max(f_min, min(base_spec, dyn_sub))
+    return (dyn_spec, dyn_sub)
 
 
 def gemini_headroom_ok(
@@ -510,11 +624,15 @@ def gemini_headroom_ok(
     floor: float | None = None,
     gemini_quota_override: float | None = None,
     cache_file: Path | None = None,
+    now: float | None = None,
 ) -> bool:
     """Return True unless Gemini quota is known to be below `floor`."""
     conf = cfg or RouterConfig.default()
     target_floor = conf.thresholds.gemini_healthy_specialist_quota if floor is None else floor
-    return gemini_remaining_fraction(override=gemini_quota_override, cache_file=cache_file) >= target_floor
+    return (
+        gemini_remaining_fraction(override=gemini_quota_override, cache_file=cache_file, now=now)
+        >= target_floor
+    )
 
 
 def _cached_gpt_exhaustion_active(
@@ -619,9 +737,9 @@ def _preserve_cached_error_exhaustion(
         target_step = _as_float(target.get("step_ts")) or 0.0
         if target_step > err_ts:
             return
-    gem_rem = _as_float(target.get("gemini_rem"))
+    gem_rem = _cached_effective_gemini_rem(target, now)
     if gem_rem is None:
-        gem_rem = gemini_remaining_fraction()
+        gem_rem = gemini_remaining_fraction(now=now)
     target["exhausted"] = gem_rem > conf.thresholds.gemini_min_fallback_quota
     target["claude_rem"] = 0.0
     target["claude_reset_ts"] = rst_ts
@@ -664,6 +782,7 @@ def _reconcile_and_persist_quota(
         if ls_snap is not None:
             merged["gemini_rem"] = ls_snap["gemini_rem"]
             merged["gemini_reset_ts"] = ls_snap["gemini_reset_ts"]
+            merged["gemini_window_seconds"] = ls_snap.get("gemini_window_seconds")
             ls_gpt_rem = _as_float(ls_snap.get("gpt_rem"))
             if ls_gpt_rem is not None:
                 cur_gpt_rem = _as_float(merged.get("gpt_rem"))
@@ -693,9 +812,11 @@ def _reconcile_and_persist_quota(
                     and m_step_ts > 0.0
                     and 0.0 <= (now - m_step_ts) <= th.legacy_exhausted_grace_seconds
                 )
+                eff_merged_gem = _cached_effective_gemini_rem(merged, now)
                 merged["exhausted"] = (
                     float(merged["claude_rem"]) <= th.claude_exhausted_threshold
-                    and float(merged["gemini_rem"]) > th.gemini_min_fallback_quota
+                    and (eff_merged_gem if eff_merged_gem is not None else 1.0)
+                    > th.gemini_min_fallback_quota
                     and rst_ok
                 )
 
@@ -715,10 +836,12 @@ def _reconcile_and_persist_quota(
             merged = dict(cached)
             merged["gemini_rem"] = ls_snap["gemini_rem"]
             merged["gemini_reset_ts"] = ls_snap["gemini_reset_ts"]
+            merged["gemini_window_seconds"] = ls_snap.get("gemini_window_seconds")
             merged["ts"] = now
             _preserve_cached_gpt_exhaustion(merged, cached, now, conf)
             atomic_write_json(target_cache, merged)
-            return float(merged["gemini_rem"]) > th.gemini_min_fallback_quota, merged
+            eff_merged_gem = _cached_effective_gemini_rem(merged, now)
+            return (eff_merged_gem if eff_merged_gem is not None else 1.0) > th.gemini_min_fallback_quota, merged
         ls_out = dict(ls_snap)
         if cached is not None:
             step_ts = _as_float(cached.get("step_ts"))
@@ -785,11 +908,11 @@ def gpt_pool_exhausted(
         return False
 
     if gem_rem is None:
-        cached_gem = _as_float(cached.get("gemini_rem"))
+        cached_gem = _cached_effective_gemini_rem(cached, cur_now)
         gem_rem = (
             cached_gem
             if cached_gem is not None
-            else gemini_remaining_fraction(cache_file=cache_file)
+            else gemini_remaining_fraction(cache_file=cache_file, now=cur_now)
         )
     if gem_rem <= th.gemini_min_fallback_quota:
         return False

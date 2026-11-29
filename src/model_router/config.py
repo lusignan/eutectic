@@ -284,6 +284,7 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_inline_doc_edits",
     "max_inline_doc_batches",
     "max_prose_audit_rounds",
+    "max_worker_test_failures",
     "heavy_transcript_bytes",
     "transcript_quota_scan_bytes",
     "opus_spec_len_max",
@@ -297,6 +298,8 @@ _FLOAT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "gemini_min_fallback_quota",
     "gemini_healthy_specialist_quota",
     "gemini_neon_xhigh_floor",
+    "quota_rolling_window_seconds",
+    "quota_weekly_window_seconds",
 })
 
 
@@ -400,6 +403,9 @@ class Thresholds:
     max_inline_doc_edits: int = 10
     max_inline_doc_batches: int = 2
     max_prose_audit_rounds: int = 2
+    max_worker_test_failures: int = 3
+    quota_rolling_window_seconds: float = 18000.0
+    quota_weekly_window_seconds: float = 604800.0
 
 
 @dataclass(frozen=True)
@@ -583,6 +589,15 @@ def _merge_override(
                 ),
                 max_prose_audit_rounds=int_updates.get(
                     "max_prose_audit_rounds", thresholds.max_prose_audit_rounds
+                ),
+                max_worker_test_failures=int_updates.get(
+                    "max_worker_test_failures", thresholds.max_worker_test_failures
+                ),
+                quota_rolling_window_seconds=float_updates.get(
+                    "quota_rolling_window_seconds", thresholds.quota_rolling_window_seconds
+                ),
+                quota_weekly_window_seconds=float_updates.get(
+                    "quota_weekly_window_seconds", thresholds.quota_weekly_window_seconds
                 ),
             )
 
@@ -875,4 +890,13 @@ def prose_audit_state_path() -> Path:
         ("MODEL_ROUTER_PROSE_STATE_PATH", "AGY_ROUTER_PROSE_STATE_PATH"),
         "prose_audit_rounds.json",
         "model_router_prose_rounds",
+    )
+
+
+def worker_roster_state_path() -> Path:
+    """Return the cross-platform path for per-conversation swarm worker roster state."""
+    return _resolve_state_path(
+        ("MODEL_ROUTER_ROSTER_STATE_PATH", "AGY_ROUTER_ROSTER_STATE_PATH"),
+        "worker_roster.json",
+        "model_router_worker_roster",
     )

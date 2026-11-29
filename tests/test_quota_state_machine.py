@@ -18,11 +18,14 @@ from model_router import (
     RouterConfig,
     claude_pool_exhausted,
     decide,
+    effective_builder_xhigh_floors,
     explain_swarm_route,
+    gemini_remaining_fraction,
     gpt_pool_exhausted,
     parse_iso_utc,
     parse_pct_fraction,
     parse_reset_timestamp,
+    poll_ls_for_quota,
     poll_transcripts_for_quota,
     refresh_quota_snapshot,
 )
@@ -798,6 +801,236 @@ class TestQuotaStateMachine(RouterTestBase):
             self.assertEqual(exp_healthy_gem.rule_id, "claude.exhausted_failover")
             self.assertTrue(exp_healthy_gem.claude_exhausted)
             self.assertEqual(exp_healthy_gem.overwrite_model, RouterConfig.default().models.neon_xhigh)
+
+    def test_remaining_horizon_floor_modulation_expiry_replenishment_and_isolation(self) -> None:
+        cfg = RouterConfig.default()
+        t0 = 1795340000.0
+        rolling = cfg.thresholds.quota_rolling_window_seconds
+        weekly = cfg.thresholds.quota_weekly_window_seconds
+        self.assertAlmostEqual(rolling, 18000.0)
+        self.assertAlmostEqual(weekly, 604800.0)
+
+        # Pre-reset expiry harvest (u = 0.05 -> 15m left in 5h window): both floors drop to 0.075.
+        spec_harvest, sub_harvest = effective_builder_xhigh_floors(
+            cfg,
+            gemini_quota_override=0.12,
+            gemini_reset_ts_override=t0 + 900.0,
+            now=t0,
+        )
+        self.assertAlmostEqual(spec_harvest, 0.075, places=6)
+        self.assertAlmostEqual(sub_harvest, 0.075, places=6)
+
+        # Mid-window neutral reference (u = 0.60 -> 3h left in 5h window): exact static (0.15, 0.35).
+        spec_mid, sub_mid = effective_builder_xhigh_floors(
+            cfg,
+            gemini_quota_override=0.35,
+            gemini_reset_ts_override=t0 + 10800.0,
+            now=t0,
+        )
+        self.assertAlmostEqual(spec_mid, 0.15, places=6)
+        self.assertAlmostEqual(sub_mid, 0.35, places=6)
+
+        # Early-window high burn (u = 0.90 -> 4.5h left in 5h window): Tier B rises to 0.50, Tier A stays 0.15.
+        spec_early, sub_early = effective_builder_xhigh_floors(
+            cfg,
+            gemini_quota_override=0.45,
+            gemini_reset_ts_override=t0 + 16200.0,
+            now=t0,
+        )
+        self.assertAlmostEqual(spec_early, 0.15, places=6)
+        self.assertAlmostEqual(sub_early, 0.50, places=6)
+
+        # Weekly reset span (> 1.2 * rolling window) automatically normalizes against 7-day window.
+        spec_wk, sub_wk = effective_builder_xhigh_floors(
+            cfg,
+            gemini_quota_override=0.35,
+            gemini_reset_ts_override=t0 + 0.5 * weekly,
+            now=t0,
+        )
+        self.assertAlmostEqual(spec_wk, 0.15, places=6)
+        self.assertAlmostEqual(sub_wk, 0.30, places=6)
+
+        # Expired gemini_reset_ts <= now replenishes gemini_remaining_fraction to 1.0 and uses static floors.
+        self.cache_path.write_text(
+            json.dumps(
+                {
+                    "ts": t0 - 300.0,
+                    "gemini_rem": 0.08,
+                    "gemini_reset_ts": t0 - 10.0,
+                    "gemini_window_seconds": rolling,
+                    "source": "transcript",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_GEMINI_QUOTA": "", "AGY_ROUTER_GEMINI_QUOTA": ""}):
+            self.assertAlmostEqual(gemini_remaining_fraction(cache_file=self.cache_path, now=t0), 1.0)
+            self.assertAlmostEqual(
+                gemini_remaining_fraction(cache_file=self.cache_path, now=t0 - 100.0), 0.08
+            )
+            self.assertEqual(
+                effective_builder_xhigh_floors(cfg, cache_file=self.cache_path, now=t0),
+                (0.15, 0.35),
+            )
+
+        # Isolation: simulated gemini_quota_override without gemini_reset_ts_override ignores cached reset_ts.
+        self.cache_path.write_text(
+            json.dumps(
+                {
+                    "ts": t0,
+                    "gemini_rem": 0.12,
+                    "gemini_reset_ts": t0 + 900.0,
+                    "gemini_window_seconds": rolling,
+                    "source": "transcript",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            effective_builder_xhigh_floors(cfg, gemini_quota_override=0.25, now=t0),
+            (0.15, 0.35),
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MODEL_ROUTER_GEMINI_QUOTA": "0.25",
+                "MODEL_ROUTER_GEMINI_RESET_TS": "",
+                "AGY_ROUTER_GEMINI_RESET_TS": "",
+            },
+        ):
+            self.assertEqual(effective_builder_xhigh_floors(cfg, now=t0), (0.15, 0.35))
+
+        # Transcript polling records rolling vs weekly gemini_window_seconds, and LS reconciliation preserves it.
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(t0 - 10.0, "55%", "40%", gemini_reset_ts=t0 + 4 * 86400.0) + "\n",
+            encoding="utf-8",
+        )
+        tr_snap = poll_transcripts_for_quota(str(self.transcript_path), now=t0, cfg=cfg)
+        self.assertIsNotNone(tr_snap)
+        assert tr_snap is not None
+        self.assertAlmostEqual(tr_snap["gemini_window_seconds"], weekly)
+
+        ls_payload = {
+            "clientModelConfigs": [
+                {
+                    "label": "Claude Sonnet 5.5 High",
+                    "quotaInfo": {"remainingFraction": 0.80, "resetTime": iso_utc(t0 + 3600.0)},
+                },
+                {
+                    "label": "Gemini 4 Neon XHigh",
+                    "quotaInfo": {"remainingFraction": 0.60, "resetTime": iso_utc(t0 + 9000.0)},
+                },
+            ]
+        }
+
+        class _FakeResp:
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return json.dumps(ls_payload).encode("utf-8")
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            ls_snap = poll_ls_for_quota("127.0.0.1:9999", "tok", now=t0, cfg=cfg)
+        self.assertIsNotNone(ls_snap)
+        assert ls_snap is not None
+        self.assertAlmostEqual(ls_snap["gemini_window_seconds"], rolling)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "AGY_ROUTER_CLAUDE_QUOTA": "",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            },
+        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_snap):
+            refreshed = refresh_quota_snapshot(cfg=cfg, transcript_path=str(self.transcript_path), now=t0)
+        self.assertAlmostEqual(refreshed["snapshot"]["gemini_window_seconds"], rolling)
+
+        # Custom Thresholds invariant: f_min <= spec_floor <= sub_floor with zero static/active discontinuity.
+        from dataclasses import replace as dc_replace
+
+        cfg_low_sub = dc_replace(
+            cfg,
+            thresholds=dc_replace(
+                cfg.thresholds,
+                gemini_min_fallback_quota=0.40,
+                gemini_healthy_specialist_quota=0.15,
+                gemini_neon_xhigh_floor=0.35,
+            ),
+        )
+        for rst_ov in (None, t0 + 900.0, t0 + 10800.0, t0 + 16200.0):
+            sp, sb = effective_builder_xhigh_floors(
+                cfg_low_sub,
+                gemini_quota_override=0.50,
+                gemini_reset_ts_override=rst_ov,
+                now=t0,
+            )
+            self.assertAlmostEqual(sp, 0.40, places=6)
+            self.assertAlmostEqual(sb, 0.40, places=6)
+            self.assertLessEqual(sp, sb)
+
+        cfg_inv_spec = dc_replace(
+            cfg,
+            thresholds=dc_replace(
+                cfg.thresholds,
+                gemini_min_fallback_quota=0.05,
+                gemini_healthy_specialist_quota=0.40,
+                gemini_neon_xhigh_floor=0.35,
+            ),
+        )
+        self.assertEqual(
+            effective_builder_xhigh_floors(cfg_inv_spec, gemini_quota_override=0.50, now=t0),
+            (0.35, 0.35),
+        )
+        sp_mid_inv, sb_mid_inv = effective_builder_xhigh_floors(
+            cfg_inv_spec,
+            gemini_quota_override=0.50,
+            gemini_reset_ts_override=t0 + 10800.0,
+            now=t0,
+        )
+        self.assertAlmostEqual(sp_mid_inv, 0.35, places=6)
+        self.assertAlmostEqual(sb_mid_inv, 0.35, places=6)
+
+        # Expired gemini_reset_ts <= now replenishes Gemini to 1.0 inside gpt_pool_exhausted and transcript poll.
+        self.cache_path.write_text(
+            json.dumps(
+                {
+                    "ts": t0 - 120.0,
+                    "step_ts": t0 - 120.0,
+                    "exhausted": False,
+                    "claude_rem": 0.55,
+                    "gpt_rem": 0.0,
+                    "gpt_reset_ts": t0 + 7200.0,
+                    "gemini_rem": 0.02,
+                    "gemini_reset_ts": t0 - 10.0,
+                    "source": "transcript",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertTrue(gpt_pool_exhausted(now=t0, cfg=cfg, cache_file=self.cache_path))
+        self.assertFalse(gpt_pool_exhausted(now=t0 - 60.0, cfg=cfg, cache_file=self.cache_path))
+
+        self.transcript_full_path.write_text(
+            make_swarm_models_line(
+                t0 - 120.0,
+                claude_pct="0%",
+                gemini_pct="2%",
+                claude_reset_ts=t0 + 7200.0,
+                gemini_reset_ts=t0 - 10.0,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        snap_exp_gem = poll_transcripts_for_quota(str(self.transcript_path), now=t0, cfg=cfg)
+        self.assertIsNotNone(snap_exp_gem)
+        assert snap_exp_gem is not None
+        self.assertTrue(snap_exp_gem["exhausted"])
 
 
 if __name__ == "__main__":

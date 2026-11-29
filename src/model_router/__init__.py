@@ -15,6 +15,7 @@ from .alloy import (
     handle_swarm,
     is_carbon_authorized_role,
     is_carbon_coding_loop,
+    is_clean_room_audit_dispatch,
     is_grunt_task,
     is_light_grunt,
     is_neon_xhigh_task,
@@ -33,10 +34,12 @@ from .config import (
     prose_audit_state_path,
     quota_cache_path,
     turn_edits_state_path,
+    worker_roster_state_path,
 )
 from .guards import (
     DOC_EXTENSIONS,
     EDIT_TOOLS,
+    check_worker_edit_trajectory,
     handle_edit,
     handle_subagent,
     handle_workflow,
@@ -45,6 +48,7 @@ from .guards import (
 from .quota import (
     cached_exhaustion_still_valid,
     claude_pool_exhausted,
+    effective_builder_xhigh_floors,
     gemini_headroom_ok,
     gemini_remaining_fraction,
     gpt_pool_exhausted,
@@ -59,6 +63,7 @@ from .quota import (
 )
 from .text import (
     BYPASS_TURN_FLAGS,
+    CLEAN_ROOM_OVERRIDE_FLAGS,
     EXCLUSIVITY_FLAGS,
     EXHAUSTED_FLAGS,
     INLINE_EDIT_TURN_FLAGS,
@@ -70,12 +75,13 @@ from .text import (
     strip_code_spans,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "ALLOW",
     "BYPASS_TURN_FLAGS",
     "CLAUDE_CODE_EDIT_TOOLS",
+    "CLEAN_ROOM_OVERRIDE_FLAGS",
     "DOC_EXTENSIONS",
     "EDIT_TOOLS",
     "EXCLUSIVITY_FLAGS",
@@ -89,10 +95,12 @@ __all__ = [
     "Thresholds",
     "__version__",
     "cached_exhaustion_still_valid",
+    "check_worker_edit_trajectory",
     "classify_alloy_worker",
     "claude_pool_exhausted",
     "decide",
     "detect_harness",
+    "effective_builder_xhigh_floors",
     "explain_swarm_route",
     "extract_turn_flags",
     "extract_worker_tags",
@@ -110,6 +118,7 @@ __all__ = [
     "is_carbon_authorized_role",
     "is_carbon_coding_loop",
     "is_carbon_neon_exclusive",
+    "is_clean_room_audit_dispatch",
     "is_gemini_parent",
     "is_grunt_task",
     "is_light_grunt",
@@ -132,4 +141,5 @@ __all__ = [
     "scrub_negated_coding_markers",
     "strip_code_spans",
     "turn_edits_state_path",
+    "worker_roster_state_path",
 ]

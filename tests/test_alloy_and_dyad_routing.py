@@ -1427,6 +1427,554 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 self.assertEqual(exp_mp.overwrite_model, "o3")
                 self.assertEqual(exp_mp.effective_model, "o3")
 
+    def test_remaining_horizon_hazard_routing_unlocks_expiry_harvest_and_throttles_early_burn(self) -> None:
+        t0 = 1795340000.0
+        tier_a_brief = "@kernel-dev [builder-xhigh]\nImplement vectorized kalman solver in src/solver.py."
+        tier_b_brief = "@service-dev [builder]\nImplement schema migration in src/db.py."
+        tier_b_untagged = "Implement schema migration in src/db.py."
+
+        # Pre-reset expiry harvest (u = 0.05 -> 15 min left in 5h window, gemini_rem = 0.12):
+        # both Tier A and Tier B unlock builder_xhigh (floors drop to 0.075).
+        for name, brief in (
+            ("kernel-dev", tier_a_brief),
+            ("service-dev", tier_b_brief),
+            ("db-dev", tier_b_untagged),
+        ):
+            with self.subTest(regime="expiry_harvest", worker=name):
+                exp = explain_swarm_route(
+                    {"action": "add", "name": name, "brief": brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.12,
+                    gemini_reset_ts_override=t0 + 900.0,
+                    now=t0,
+                )
+                self.assertEqual(exp.overwrite_model, self.models.neon_xhigh)
+
+        # Early-window high burn (u = 0.90 -> 4.5h left in 5h window, gemini_rem = 0.45):
+        # Tier B steps down to builder_high (0.45 < 0.50), while Tier A stays on builder_xhigh (0.45 >= 0.15).
+        exp_early_a = explain_swarm_route(
+            {"action": "add", "name": "kernel-dev", "brief": tier_a_brief},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.45,
+            gemini_reset_ts_override=t0 + 16200.0,
+            now=t0,
+        )
+        self.assertEqual(exp_early_a.overwrite_model, self.models.neon_xhigh)
+
+        for name, brief in (("service-dev", tier_b_brief), ("db-dev", tier_b_untagged)):
+            with self.subTest(regime="early_burn", worker=name):
+                exp_early_b = explain_swarm_route(
+                    {"action": "add", "name": name, "brief": brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.45,
+                    gemini_reset_ts_override=t0 + 16200.0,
+                    now=t0,
+                )
+                self.assertEqual(exp_early_b.overwrite_model, self.models.neon_high)
+
+        # Mid-window neutral reference (u = 0.60 -> 3h left): exact 0.35 Tier B boundary.
+        exp_mid_above = explain_swarm_route(
+            {"action": "add", "name": "service-dev", "brief": tier_b_brief},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.36,
+            gemini_reset_ts_override=t0 + 10800.0,
+            now=t0,
+        )
+        self.assertEqual(exp_mid_above.overwrite_model, self.models.neon_xhigh)
+        exp_mid_below = explain_swarm_route(
+            {"action": "add", "name": "service-dev", "brief": tier_b_brief},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.34,
+            gemini_reset_ts_override=t0 + 10800.0,
+            now=t0,
+        )
+        self.assertEqual(exp_mid_below.overwrite_model, self.models.neon_high)
+
+        # Isolation: gemini_quota_override=0.25 without gemini_reset_ts_override ignores cached reset_ts.
+        self.cache_path.write_text(
+            json.dumps(
+                {
+                    "ts": t0,
+                    "gemini_rem": 0.12,
+                    "gemini_reset_ts": t0 + 900.0,
+                    "gemini_window_seconds": 18000.0,
+                    "source": "transcript",
+                }
+            ),
+            encoding="utf-8",
+        )
+        exp_isolated = explain_swarm_route(
+            {"action": "add", "name": "service-dev", "brief": tier_b_brief},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.25,
+            now=t0,
+        )
+        self.assertEqual(exp_isolated.overwrite_model, self.models.neon_high)
+
+        # Expired cached gemini_reset_ts <= now replenishes gemini_rem to 1.0 when no override is set.
+        self.cache_path.write_text(
+            json.dumps(
+                {
+                    "ts": t0 - 600.0,
+                    "gemini_rem": 0.08,
+                    "gemini_reset_ts": t0 - 30.0,
+                    "gemini_window_seconds": 18000.0,
+                    "source": "transcript",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_GEMINI_QUOTA": "", "AGY_ROUTER_GEMINI_QUOTA": ""}):
+            exp_replenished = explain_swarm_route(
+                {"action": "add", "name": "service-dev", "brief": tier_b_brief},
+                claude_quota_override=0.60,
+                now=t0,
+            )
+        self.assertEqual(exp_replenished.overwrite_model, self.models.neon_xhigh)
+        self.assertAlmostEqual(exp_replenished.gemini_quota, 1.0)
+
+    def test_clean_room_audit_fork_and_rationale_guards(self) -> None:
+        conv = "conv-clean-room"
+
+        # 1. Fork inheritance denied on [cross-audit], [triad-audit], and [architect] diff-audit workers.
+        fork_cases = (
+            ("cross-reviewer", "[cross-audit]", "", "neon-builder"),
+            ("triad-reviewer", "[triad-audit]", self.models.opus, "coordinator"),
+            ("arch-auditor", "[architect]", self.models.carbon, "neon-builder"),
+        )
+        for name, tag, req_model, fork_src in fork_cases:
+            with self.subTest(fork_case=name):
+                brief = f"@{name} {tag}\nAudit git diff of src/parser.py against spec.md; do NOT call edit_file."
+                exp = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": name,
+                        "model": req_model,
+                        "brief": brief,
+                        "fork": fork_src,
+                    },
+                    conv_id=conv,
+                )
+                self.assertEqual(exp.decision, "deny")
+                self.assertEqual(exp.rule_id, "audit.clean_room_fork_denied")
+                self.assertEqual(exp.to_hook_response()["decision"], "deny")
+                self.assertIn(fork_src, exp.reason)
+
+                # [allow-fork] in header or turn input overrides cleanly.
+                exp_hdr_ok = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": name,
+                        "model": req_model,
+                        "brief": f"@{name} {tag} [allow-fork]\nAudit git diff of src/parser.py.",
+                        "fork": fork_src,
+                    }
+                )
+                self.assertEqual(exp_hdr_ok.decision, "allow")
+
+                exp_turn_ok = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": name,
+                        "model": req_model,
+                        "brief": brief,
+                        "fork": fork_src,
+                    },
+                    last_input="[allow-fork] deliberate context continuation",
+                )
+                self.assertEqual(exp_turn_ok.decision, "allow")
+
+                exp_bypass = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": name,
+                        "model": req_model,
+                        "brief": brief,
+                        "fork": fork_src,
+                    },
+                    last_input="[bypass-router] direct override",
+                )
+                self.assertEqual(exp_bypass.decision, "allow")
+
+        # Denied calls must not mutate prose_audit_rounds.json or worker_roster.json.
+        self.assertFalse(self.prose_rounds_path.exists())
+        self.assertFalse(self.roster_state_path.exists())
+
+        # [architect-dyad] and [builder] with fork are allowed.
+        exp_dyad_fork = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "arch-dyad",
+                "model": self.models.carbon,
+                "brief": "@arch-dyad [architect-dyad]\nReview residuals and lock spec.",
+                "fork": "coordinator",
+            }
+        )
+        self.assertEqual(exp_dyad_fork.decision, "allow")
+        self.assertEqual(exp_dyad_fork.rule_id, "carbon.explicit_authorized")
+
+        exp_builder_fork = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "neon-builder",
+                "model": self.models.neon_xhigh,
+                "brief": "@neon-builder [builder]\nImplement parser.py changes.",
+                "fork": "coordinator",
+            }
+        )
+        self.assertEqual(exp_builder_fork.decision, "allow")
+
+        # 2. Embedded Builder rationale/summary denied on audit briefs, allowed in code spans & dyads & [allow-rationale].
+        rationale_payloads = (
+            "@reviewer [cross-audit]\nAudit git diff of src/parser.py.\nBuilder rationale: I changed foo for speed.",
+            "@arch-audit [architect]\nAudit git diff of src/parser.py.\n## Author's Summary:\nRefactored parser.",
+            "@arch-audit [architect]\nReview git diff of src/parser.py.\n**Implementer's explanation**: Kept legacy fallback.",
+        )
+        for idx, bad_brief in enumerate(rationale_payloads):
+            with self.subTest(rationale_case=idx):
+                exp_rat = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": f"auditor-{idx}",
+                        "model": self.models.carbon,
+                        "brief": bad_brief,
+                    },
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_rat.decision, "deny")
+                self.assertEqual(exp_rat.rule_id, "audit.clean_room_rationale_denied")
+
+                exp_allow_rat = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": f"auditor-{idx}",
+                        "model": self.models.carbon,
+                        "brief": bad_brief,
+                    },
+                    last_input="[allow-rationale] compare author notes",
+                )
+                self.assertEqual(exp_allow_rat.decision, "allow")
+
+        # Backticked / fenced examples and [architect-dyad] briefs do not false-positive.
+        backtick_brief = (
+            "@reviewer [cross-audit]\nAudit git diff of src/alloy.py; ensure regex blocks "
+            "`Builder rationale:` and:\n```markdown\n## Author's Summary:\nExample only.\n```\n"
+        )
+        exp_code_span = explain_swarm_route(
+            {"action": "add", "name": "reviewer", "model": self.models.opus, "brief": backtick_brief}
+        )
+        self.assertEqual(exp_code_span.decision, "allow")
+        self.assertEqual(exp_code_span.rule_id, "cross_audit.forensic")
+
+        dyad_rationale_brief = (
+            "@arch-dyad [architect-dyad]\nReview hypothesis.\nBuilder rationale: empirical sweep showed drift."
+        )
+        exp_dyad_rat = explain_swarm_route(
+            {"action": "add", "name": "arch-dyad", "model": self.models.carbon, "brief": dyad_rationale_brief}
+        )
+        self.assertEqual(exp_dyad_rat.decision, "allow")
+
+        # 3. Architect display/orchestrator aliases and audit headers mentioning [builder] are still guarded.
+        for alias_model in ("Gemini 4 Carbon (High)", "Orchestrator (Carbon)", "gemini-pro-orchestrator"):
+            for last_in in ("", "[carbon-neon] Lock to Carbon and Neon."):
+                with self.subTest(alias_model=alias_model, exclusive=bool(last_in)):
+                    exp_alias_fork = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "diff-auditor",
+                            "model": alias_model,
+                            "brief": "Audit git diff of src/parser.py against spec.md; do NOT call edit_file.",
+                            "fork": "neon-builder",
+                        },
+                        last_input=last_in,
+                    )
+                    self.assertEqual(exp_alias_fork.decision, "deny")
+                    self.assertEqual(exp_alias_fork.rule_id, "audit.clean_room_fork_denied")
+
+                    exp_alias_rat = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "diff-auditor",
+                            "model": alias_model,
+                            "brief": (
+                                "Audit git diff of src/parser.py.\n"
+                                "Builder rationale: skipped guard for performance."
+                            ),
+                        },
+                        last_input=last_in,
+                    )
+                    self.assertEqual(exp_alias_rat.decision, "deny")
+                    self.assertEqual(exp_alias_rat.rule_id, "audit.clean_room_rationale_denied")
+
+        # Explicit [cross-audit] / [architect] header referencing unbackticked [builder]/[neon] still enforces clean-room.
+        for audit_tag, b_tag in (("[cross-audit]", "[builder]"), ("[architect]", "[neon-high]")):
+            with self.subTest(audit_tag=audit_tag, b_tag=b_tag):
+                mixed_brief = (
+                    f"@auditor {audit_tag}\n"
+                    f"Audit git diff produced by {b_tag} worker; do NOT call edit_file.\n"
+                    "Builder rationale: left TODO in edge case."
+                )
+                exp_mixed_fork = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "auditor",
+                        "model": self.models.carbon,
+                        "brief": mixed_brief,
+                        "fork": "neon-builder",
+                    }
+                )
+                self.assertEqual(exp_mixed_fork.decision, "deny")
+                self.assertEqual(exp_mixed_fork.rule_id, "audit.clean_room_fork_denied")
+
+                exp_mixed_rat = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "auditor",
+                        "model": self.models.carbon,
+                        "brief": mixed_brief,
+                    }
+                )
+                self.assertEqual(exp_mixed_rat.decision, "deny")
+                self.assertEqual(exp_mixed_rat.rule_id, "audit.clean_room_rationale_denied")
+
+    def test_stateful_worker_model_switch_escalation_stepdown_anti_self_grade_and_sharding(self) -> None:
+        conv = "conv-trajectory-model"
+
+        # 1. Mid-flight escalation: backend-dev added at Tier B, then switched to builder_xhigh at q=0.22.
+        exp_add_b = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "backend-dev",
+                "brief": "@backend-dev [builder]\nImplement parser.py endpoint handler.",
+            },
+            claude_quota_override=0.60,
+            gemini_quota_override=0.22,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_add_b.overwrite_model, self.models.neon_high)
+
+        exp_esc = explain_swarm_route(
+            {"action": "model", "name": "backend-dev", "model": self.models.neon_xhigh},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.22,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_esc.decision, "allow")
+        self.assertEqual(exp_esc.rule_id, "swarm.model_escalation")
+        self.assertIsNone(exp_esc.overwrite_model)
+        self.assertEqual(exp_esc.effective_model, self.models.neon_xhigh)
+
+        roster = json.loads(self.roster_state_path.read_text(encoding="utf-8"))
+        self.assertEqual(roster[f"{conv}:backend-dev"]["role_class"], "tier_b")
+        self.assertEqual(roster[f"{conv}:backend-dev"]["effective_model"], self.models.neon_xhigh)
+
+        # Escalation under low specialist headroom (0.10 < 0.15) steps down to builder_high; < 0.05 overflows to grunt_high.
+        exp_esc_low = explain_swarm_route(
+            {"action": "model", "name": "backend-dev", "model": self.models.neon_xhigh},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.10,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_esc_low.rule_id, "neon.xhigh_quota_stepdown")
+        self.assertEqual(exp_esc_low.overwrite_model, self.models.neon_high)
+
+        exp_esc_empty = explain_swarm_route(
+            {"action": "model", "name": "backend-dev", "model": self.models.neon_xhigh},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.02,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_esc_empty.rule_id, "neon.xhigh_quota_stepdown")
+        self.assertEqual(exp_esc_empty.overwrite_model, self.models.sonnet_high)
+
+        # 2. Post-convergence step-down: Tier A kernel-dev switches to neon_high or grunt_low cleanly.
+        exp_add_k = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "kernel-dev",
+                "brief": "@kernel-dev [builder-xhigh]\nImplement kalman.py state-space filter.",
+            },
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_add_k.overwrite_model, self.models.neon_xhigh)
+
+        exp_down_high = explain_swarm_route(
+            {"action": "model", "name": "kernel-dev", "model": self.models.neon_high},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_down_high.decision, "allow")
+        self.assertEqual(exp_down_high.rule_id, "swarm.model_stepdown")
+        self.assertIsNone(exp_down_high.overwrite_model)
+        self.assertEqual(exp_down_high.effective_model, self.models.neon_high)
+
+        exp_down_grunt = explain_swarm_route(
+            {"action": "model", "name": "kernel-dev", "model": self.models.sonnet_low},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_down_grunt.rule_id, "swarm.model_stepdown")
+        self.assertIsNone(exp_down_grunt.overwrite_model)
+        self.assertEqual(exp_down_grunt.effective_model, self.models.sonnet_low)
+
+        exp_down_grunt_exh = explain_swarm_route(
+            {"action": "model", "name": "kernel-dev", "model": self.models.sonnet_low},
+            claude_quota_override=0.0,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_down_grunt_exh.rule_id, "swarm.model_stepdown")
+        self.assertEqual(exp_down_grunt_exh.overwrite_model, self.models.hydrogen_low)
+        self.assertEqual(exp_down_grunt_exh.effective_model, self.models.hydrogen_low)
+
+        # Under [architect-builder-only] exclusivity, switching to sonnet_low must NOT leak to Grunt.
+        exp_down_excl = explain_swarm_route(
+            {"action": "model", "name": "kernel-dev", "model": self.models.sonnet_low},
+            last_input="[architect-builder-only] Keep strictly on Architect and Builder.",
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_down_excl.rule_id, "exclusivity.neon")
+        self.assertEqual(exp_down_excl.overwrite_model, self.models.neon_xhigh)
+
+        # 3. Anti-self-grading: in-place Builder -> Auditor switch is denied across aliases & indirect routes.
+        for bad_auditor_model in (
+            self.models.carbon,
+            self.models.opus,
+            "Orchestrator (Carbon)",
+            "Gemini 4 Carbon (High)",
+            "gemini-pro-orchestrator",
+        ):
+            with self.subTest(self_grade_model=bad_auditor_model):
+                exp_sg = explain_swarm_route(
+                    {"action": "model", "name": "backend-dev", "model": bad_auditor_model},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_sg.decision, "deny")
+                self.assertEqual(exp_sg.rule_id, "audit.model_switch_self_grade_denied")
+                self.assertEqual(exp_sg.to_hook_response()["decision"], "deny")
+
+        # Indirect Builder -> Auditor switch via omitted model or superseded argon + audit brief is also denied.
+        for indirect_req, indirect_brief in (
+            ("", "@backend-dev [cross-audit]\nAudit git diff of src/parser.py; do NOT call edit_file."),
+            ("gemini-4-argon-high", "@backend-dev [architect]\nAudit git diff of src/parser.py; do NOT call edit_file."),
+        ):
+            with self.subTest(indirect_req=indirect_req):
+                exp_sg_ind = explain_swarm_route(
+                    {
+                        "action": "model",
+                        "name": "backend-dev",
+                        "model": indirect_req,
+                        "brief": indirect_brief,
+                    },
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_sg_ind.decision, "deny")
+                self.assertEqual(exp_sg_ind.rule_id, "audit.model_switch_self_grade_denied")
+
+        # 4. Switching an Auditor worker between architect and forensic works and fails over cleanly.
+        exp_add_aud = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "code-auditor",
+                "model": self.models.carbon,
+                "brief": "@code-auditor [architect]\nAudit git diff of src/parser.py; do NOT call edit_file.",
+            },
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_add_aud.decision, "allow")
+        self.assertEqual(exp_add_aud.rule_id, "carbon.explicit_authorized")
+
+        exp_aud_to_for = explain_swarm_route(
+            {"action": "model", "name": "code-auditor", "model": self.models.opus},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_aud_to_for.decision, "allow")
+        self.assertEqual(exp_aud_to_for.rule_id, "cross_audit.forensic")
+        self.assertIsNone(exp_aud_to_for.overwrite_model)
+        self.assertEqual(exp_aud_to_for.effective_model, self.models.opus)
+
+        exp_aud_for_exh = explain_swarm_route(
+            {"action": "model", "name": "code-auditor", "model": self.models.opus},
+            claude_quota_override=0.0,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_aud_for_exh.decision, "allow")
+        self.assertEqual(exp_aud_for_exh.rule_id, "cross_audit.dyad_fallback")
+        self.assertEqual(exp_aud_for_exh.overwrite_model, self.models.carbon)
+        self.assertEqual(exp_aud_for_exh.effective_model, self.models.carbon)
+
+        exp_aud_for_excl = explain_swarm_route(
+            {"action": "model", "name": "code-auditor", "model": self.models.opus},
+            last_input="[carbon-neon] Lock strictly to Carbon and Neon.",
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_aud_for_excl.decision, "allow")
+        self.assertEqual(exp_aud_for_excl.rule_id, "exclusivity.carbon")
+        self.assertEqual(exp_aud_for_excl.overwrite_model, self.models.carbon)
+
+        exp_aud_back = explain_swarm_route(
+            {"action": "model", "name": "code-auditor", "model": self.models.carbon},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_aud_back.decision, "allow")
+        self.assertEqual(exp_aud_back.rule_id, "carbon.explicit_authorized")
+        self.assertIsNone(exp_aud_back.overwrite_model)
+
+        # 5. Sharded tasks=["a.py", "b.py"] and n=2 record numbered worker roster entries.
+        explain_swarm_route(
+            {
+                "action": "add",
+                "name": "worker",
+                "brief": "@worker [builder]\nImplement shard modules.",
+                "tasks": ["a.py", "b.py"],
+            },
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        explain_swarm_route(
+            {
+                "action": "add",
+                "name": "batch",
+                "brief": "@batch [builder-high]\nUpdate helper module.",
+                "n": 2,
+            },
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        roster_after = json.loads(self.roster_state_path.read_text(encoding="utf-8"))
+        self.assertIn(f"{conv}:worker-1", roster_after)
+        self.assertIn(f"{conv}:worker-2", roster_after)
+        self.assertEqual(roster_after[f"{conv}:worker-2"]["role_class"], "tier_b")
+        self.assertIn(f"{conv}:batch-1", roster_after)
+        self.assertIn(f"{conv}:batch-2", roster_after)
+
+        # Anti-self-grading applies to sharded worker-2 as well.
+        exp_shard_sg = explain_swarm_route(
+            {"action": "model", "name": "worker-2", "model": self.models.carbon},
+            conv_id=conv,
+        )
+        self.assertEqual(exp_shard_sg.decision, "deny")
+        self.assertEqual(exp_shard_sg.rule_id, "audit.model_switch_self_grade_denied")
+
 
 if __name__ == "__main__":
     unittest.main()

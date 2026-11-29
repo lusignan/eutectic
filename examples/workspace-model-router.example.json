@@ -19,10 +19,13 @@
     "max_inline_doc_edits": 10,
     "max_inline_doc_batches": 2,
     "max_prose_audit_rounds": 2,
+    "max_worker_test_failures": 3,
     "claude_exhausted_threshold": 0.02,
     "gemini_min_fallback_quota": 0.05,
     "gemini_healthy_specialist_quota": 0.15,
-    "gemini_neon_xhigh_floor": 0.35
+    "gemini_neon_xhigh_floor": 0.35,
+    "quota_rolling_window_seconds": 18000.0,
+    "quota_weekly_window_seconds": 604800.0
   },
   "core_code_build_keywords": [
     "pricing_engine.py",

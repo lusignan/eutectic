@@ -308,6 +308,8 @@ class TestCrossHarnessAndPresets(RouterTestBase):
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "MODEL_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
             "MODEL_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
+            "MODEL_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
+            "MODEL_ROUTER_ROSTER_STATE_PATH": str(self.roster_state_path),
             "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
             "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
             "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
@@ -492,6 +494,107 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         parsed_mp = json.loads(buf_mp.getvalue())
         self.assertEqual(parsed_mp["preset"], "multi-provider")
         self.assertEqual(parsed_mp["overwrite_model"], "claude-haiku-4-5")
+
+    def test_claude_code_clean_room_audit_resume_and_rationale_deny_propagation(self) -> None:
+        cfg = RouterConfig.default("claude-code")
+
+        # Task/Agent with resume on audit dispatch returns permissionDecision="deny".
+        resume_deny = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-clean-room",
+                "tool_name": "Task",
+                "tool_input": {
+                    "description": "diff-auditor",
+                    "model": "opus",
+                    "resume": "agent-builder-77",
+                    "prompt": "@diff-auditor [cross-audit]\nAudit git diff of src/auth.py; do NOT call edit_file.",
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertIn("hookSpecificOutput", resume_deny)
+        hso = resume_deny["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "PreToolUse")
+        self.assertEqual(hso["permissionDecision"], "deny")
+        self.assertIn("audit.clean_room_fork_denied", hso["permissionDecisionReason"])
+        self.assertIn("agent-builder-77", hso["permissionDecisionReason"])
+
+        # [allow-fork] permits resume on audit; [builder] with resume is allowed.
+        resume_override = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-clean-room",
+                "last_user_input": "[allow-fork] deliberate follow-up",
+                "tool_name": "Agent",
+                "tool_input": {
+                    "description": "diff-auditor",
+                    "model": "opus",
+                    "resume": "agent-builder-77",
+                    "prompt": "@diff-auditor [cross-audit]\nAudit git diff of src/auth.py.",
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertEqual(resume_override, {})
+
+        builder_resume = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-clean-room",
+                "tool_name": "Task",
+                "tool_input": {
+                    "description": "code-builder",
+                    "model": "sonnet",
+                    "resume": "agent-builder-77",
+                    "prompt": "@code-builder [builder]\nImplement src/auth.py fixes.",
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertEqual(builder_resume, {})
+
+        # Embedded Builder rationale in Claude Code audit prompt propagates permissionDecision="deny".
+        rationale_deny = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-clean-room",
+                "tool_name": "Task",
+                "tool_input": {
+                    "description": "arch-audit",
+                    "model": "opus",
+                    "prompt": (
+                        "@arch-audit [architect]\nAudit git diff of src/auth.py.\n"
+                        "Builder rationale: I skipped bounds checks because callers validate."
+                    ),
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertEqual(rationale_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn(
+            "audit.clean_room_rationale_denied",
+            rationale_deny["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+
+        # [allow-rationale] permits embedded rationale cleanly.
+        rationale_ok = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-clean-room",
+                "tool_name": "Task",
+                "tool_input": {
+                    "description": "arch-audit",
+                    "model": "opus",
+                    "prompt": (
+                        "@arch-audit [architect] [allow-rationale]\nAudit git diff of src/auth.py.\n"
+                        "Builder rationale: I skipped bounds checks because callers validate."
+                    ),
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertEqual(rationale_ok, {})
 
 
 if __name__ == "__main__":

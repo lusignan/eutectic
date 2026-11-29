@@ -25,20 +25,26 @@ EXCLUSIVITY_FLAGS: frozenset[str] = frozenset({
     "[architect-builder-only]",
 })
 
+CLEAN_ROOM_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-fork]",
+    "[allow-rationale]",
+})
+
 _WORKER_TAG_RE = re.compile(
     r"\[(?:grunt-low|grunt"
     r"|neon-kernel|neon-research|neon-dyad|neon-high|neon"
     r"|builder-xhigh|builder-research|builder-dyad|builder-high|builder"
     r"|carbon-build|carbon-dyad|carbon-neon|carbon"
     r"|architect-build|architect-dyad|architect-builder-only|architect"
-    r"|cross-audit|triad-audit|dyad|opus|forensic|sonnet|claude-exhausted|primary-exhausted)\]",
+    r"|cross-audit|triad-audit|dyad|opus|forensic|sonnet"
+    r"|claude-exhausted|primary-exhausted|allow-fork|allow-rationale)\]",
     re.IGNORECASE,
 )
 
 _TURN_FLAG_RE = re.compile(
     r"\[(?:allow-gemini|inline-gemini|allow-inline|bypass-router"
     r"|claude-exhausted|primary-exhausted"
-    r"|carbon-neon|architect-builder-only|dyad)\]",
+    r"|carbon-neon|architect-builder-only|dyad|allow-fork|allow-rationale)\]",
     re.IGNORECASE,
 )
 

@@ -26,6 +26,7 @@ from model_router import (  # noqa: E402
     claude_pool_exhausted,
     decide,
     detect_harness,
+    effective_builder_xhigh_floors,
     explain_swarm_route,
     extract_turn_flags,
     extract_worker_tags,
@@ -56,6 +57,7 @@ from model_router import (  # noqa: E402
     scrub_negated_coding_markers,
     strip_code_spans,
     turn_edits_state_path,
+    worker_roster_state_path,
 )
 
 _DEFAULT_MODELS = ModelPool()
@@ -93,6 +95,7 @@ __all__ = [
     "claude_pool_exhausted",
     "decide",
     "detect_harness",
+    "effective_builder_xhigh_floors",
     "explain_swarm_route",
     "extract_turn_flags",
     "extract_worker_tags",
@@ -123,6 +126,7 @@ __all__ = [
     "scrub_negated_coding_markers",
     "strip_code_spans",
     "turn_edits_state_path",
+    "worker_roster_state_path",
 ]
 
 if __name__ == "__main__":

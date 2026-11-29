@@ -6,7 +6,7 @@ from typing import Any
 
 from .alloy import RouteExplanation, explain_swarm_route, is_swarm_control_tool
 from .config import RouterConfig
-from .guards import handle_edit
+from .guards import check_worker_edit_trajectory, handle_edit
 from .quota import QUOTA_ERROR_MARKERS, handle_post_tool_use
 from .text import BYPASS_TURN_FLAGS, INLINE_EDIT_TURN_FLAGS, extract_turn_flags
 
@@ -35,6 +35,14 @@ def format_claude_code_pre_tool_output(
     tool_input: dict[str, Any],
 ) -> dict[str, Any]:
     """Translate a RouteExplanation into a Claude Code PreToolUse hookSpecificOutput response."""
+    if explanation.decision != "allow":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny" if explanation.decision == "deny" else explanation.decision,
+                "permissionDecisionReason": f"Model Router [{explanation.rule_id}]: {explanation.reason}",
+            }
+        }
     req_model = str(tool_input.get("model") or "")
     if explanation.overwrite_model and explanation.overwrite_model != req_model:
         updated = dict(tool_input)
@@ -125,8 +133,20 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
         )
         brief = str(tool_input.get("prompt") or tool_input.get("brief") or "")
         req_model = str(tool_input.get("model") or "")
+        swarm_args: dict[str, Any] = {
+            "action": "add",
+            "name": name,
+            "brief": brief,
+            "model": req_model,
+        }
+        fork_val = str(tool_input.get("fork") or "").strip()
+        if fork_val:
+            swarm_args["fork"] = fork_val
+        resume_val = str(tool_input.get("resume") or "").strip()
+        if resume_val:
+            swarm_args["resume"] = resume_val
         exp = explain_swarm_route(
-            {"action": "add", "name": name, "brief": brief, "model": req_model},
+            swarm_args,
             last_input=last_input,
             transcript_path=transcript_path,
             cfg=cfg,
@@ -145,19 +165,35 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
         )
         return format_claude_code_pre_tool_output(exp, tool_input)
 
-    # Case C: Inline file edits when an Architect-tier parent is active
+    # Case C: Inline file edits (Architect parent edit cap + lower-tier worker failure-streak guard)
     if tool_name in CLAUDE_CODE_EDIT_TOOLS:
         if turn_flags & INLINE_EDIT_TURN_FLAGS:
             return {}
         parent_model = str(payload.get("model") or os.environ.get("CLAUDE_MODEL") or "").strip().lower()
-        if not _is_claude_code_architect_parent(parent_model, cfg):
-            return {}
         target = str(
             tool_input.get("file_path")
             or tool_input.get("notebook_path")
             or tool_input.get("Path")
             or ""
         )
+        if not _is_claude_code_architect_parent(parent_model, cfg):
+            traj_deny = check_worker_edit_trajectory(
+                {"Path": target},
+                parent_model,
+                transcript_path,
+                cfg,
+            )
+            if traj_deny is not None:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": str(
+                            traj_deny.get("reason") or "Worker verification failure streak reached."
+                        ),
+                    }
+                }
+            return {}
         res = handle_edit(
             {"Path": target},
             model_name="gemini-4-carbon-high",

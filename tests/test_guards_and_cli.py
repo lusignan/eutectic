@@ -18,11 +18,14 @@ from tests.helpers import HOOK_PATH, REPO_ROOT, RouterTestBase, iso_utc, swarm_p
 from model_router import (
     DOC_EXTENSIONS,
     RouterConfig,
+    __version__,
     decide,
     load_config,
     main,
+    prose_audit_state_path,
     quota_cache_path,
     turn_edits_state_path,
+    worker_roster_state_path,
 )
 
 
@@ -478,19 +481,456 @@ class TestGuardsAndCli(RouterTestBase):
                     self.assertEqual(res, {"decision": "allow"})
 
     def test_cross_platform_state_paths_respect_plugin_data_and_env_overrides(self) -> None:
+        self.assertEqual(__version__, "0.2.1")
         plugin_dir = self.tmp_dir / "plugin_data"
         with mock.patch.dict(
             os.environ,
             {
                 "MODEL_ROUTER_QUOTA_CACHE_PATH": "",
                 "MODEL_ROUTER_EDIT_STATE_PATH": "",
+                "MODEL_ROUTER_PROSE_STATE_PATH": "",
+                "MODEL_ROUTER_ROSTER_STATE_PATH": "",
                 "AGY_ROUTER_QUOTA_CACHE_PATH": "",
                 "AGY_ROUTER_EDIT_STATE_PATH": "",
+                "AGY_ROUTER_PROSE_STATE_PATH": "",
+                "AGY_ROUTER_ROSTER_STATE_PATH": "",
                 "PLUGIN_DATA": str(plugin_dir),
             },
         ):
             self.assertEqual(quota_cache_path(), plugin_dir / "quota_cache.json")
             self.assertEqual(turn_edits_state_path(), plugin_dir / "turn_edits.json")
+            self.assertEqual(prose_audit_state_path(), plugin_dir / "prose_audit_rounds.json")
+            self.assertEqual(worker_roster_state_path(), plugin_dir / "worker_roster.json")
+
+    def test_worker_edit_trajectory_failure_streak_guard_and_resets(self) -> None:
+        # 1. Antigravity lower-tier workers (gemini-4-neon-high & claude-sonnet-5-5-high)
+        # denied after 3 consecutive failed pytest/mypy runs; resets on post_message, pass, or @mention.
+        def _agy_fail_pair(step_base: int, cmd: str, output: str) -> list[str]:
+            return [
+                json.dumps(
+                    {
+                        "step_index": step_base,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "id": f"call-{step_base}",
+                                "name": "run_command",
+                                "args": {"CommandLine": cmd},
+                            }
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": step_base + 1,
+                        "type": "TOOL_RESULT",
+                        "tool_call_id": f"call-{step_base}",
+                        "content": output,
+                    }
+                ),
+            ]
+
+        header = json.dumps(
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "<swarm_worker> @worker [builder-high]"}
+        )
+        two_fails = [
+            header,
+            *_agy_fail_pair(1, "pytest -q tests/test_parser.py", "Command exited with code 1\n=== 2 failed ==="),
+            *_agy_fail_pair(3, "mypy --strict src", "Exit code: 1\nsrc/parser.py:12: error"),
+        ]
+        self.transcript_path.write_text(header + "\n", encoding="utf-8")
+        self.transcript_full_path.write_text("\n".join(two_fails) + "\n", encoding="utf-8")
+
+        # 2 consecutive failures -> still allowed.
+        for worker_model in ("gemini-4-neon-high", "claude-sonnet-5-5-high"):
+            res_ok = decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": worker_model,
+                    "conversationId": "w-traj",
+                    "transcriptPath": str(self.transcript_path),
+                    "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
+                }
+            )
+            self.assertEqual(res_ok, {"decision": "allow"})
+
+        # 3rd consecutive failure -> denied on lower-tier workers, allowed on builder_xhigh / architect.
+        three_fails = [
+            *two_fails,
+            *_agy_fail_pair(5, "python3 -m unittest discover -s tests", "FAILED (failures=1)"),
+        ]
+        self.transcript_full_path.write_text("\n".join(three_fails) + "\n", encoding="utf-8")
+
+        for worker_model in ("gemini-4-neon-high", "claude-sonnet-5-5-high"):
+            with self.subTest(blocked_model=worker_model):
+                res_deny = decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": worker_model,
+                        "conversationId": "w-traj",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
+                    }
+                )
+                self.assertEqual(res_deny["decision"], "deny")
+                self.assertEqual(res_deny["rule_id"], "trajectory.escalate_to_xhigh")
+                self.assertIn("3 consecutive", res_deny["reason"])
+                self.assertIn(self.models.neon_xhigh, res_deny["reason"])
+
+        # Top-tier worker models (builder_xhigh, architect, forensic) are NEVER blocked by trajectory guard.
+        for exempt_model in (self.models.neon_xhigh, self.models.carbon, self.models.opus):
+            with self.subTest(exempt_model=exempt_model):
+                res_exempt = decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": exempt_model,
+                        "conversationId": "w-traj-exempt",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
+                    }
+                )
+                self.assertEqual(res_exempt, {"decision": "allow"})
+
+        # Config threshold max_worker_test_failures=0 disables trajectory edit gating.
+        cfg_file = self.tmp_dir / "disable_traj.json"
+        cfg_file.write_text(json.dumps({"thresholds": {"max_worker_test_failures": 0}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(cfg_file)}):
+            cfg_off = load_config()
+        self.assertEqual(cfg_off.thresholds.max_worker_test_failures, 0)
+        res_off = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": "gemini-4-neon-high",
+                "conversationId": "w-traj-off",
+                "transcriptPath": str(self.transcript_path),
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
+            },
+            cfg=cfg_off,
+        )
+        self.assertEqual(res_off, {"decision": "allow"})
+
+        # Resets immediately on: (a) post_message, (b) passing test run, (c) new @mention wakeup.
+        reset_events = (
+            (
+                "post_message",
+                [
+                    json.dumps(
+                        {
+                            "step_index": 7,
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [
+                                {"name": "post_message", "args": {"text": "@coordinator blocked on parser"}}
+                            ],
+                        }
+                    )
+                ],
+            ),
+            (
+                "passing_test",
+                _agy_fail_pair(7, "pytest -q tests/test_parser.py", "Command exited with code 0\n5 passed"),
+            ),
+            (
+                "board_mention",
+                [
+                    json.dumps(
+                        {
+                            "step_index": 7,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": "@worker try checking the edge case in parser.py",
+                        }
+                    )
+                ],
+            ),
+        )
+        for label, extra_lines in reset_events:
+            with self.subTest(reset_via=label):
+                self.transcript_full_path.write_text(
+                    "\n".join([*three_fails, *extra_lines]) + "\n",
+                    encoding="utf-8",
+                )
+                res_reset = decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": "gemini-4-neon-high",
+                        "conversationId": "w-traj-reset",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
+                    }
+                )
+                self.assertEqual(res_reset, {"decision": "allow"})
+
+        # 2. Claude Code lower-tier worker (haiku) vs builder_xhigh (sonnet) in claude-code preset.
+        cc_transcript = self.tmp_dir / "cc_worker.jsonl"
+        cc_rows = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": "@grunt-fix [grunt]\nFix failing tests."},
+                }
+            ),
+        ]
+        for idx in range(1, 4):
+            cc_rows.append(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": f"toolu_{idx}",
+                                    "name": "Bash",
+                                    "input": {"command": "pytest -q"},
+                                }
+                            ],
+                        },
+                    }
+                )
+            )
+            cc_rows.append(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": f"toolu_{idx}",
+                                    "content": "=== 1 failed in 0.2s ===",
+                                    "is_error": True,
+                                }
+                            ],
+                        },
+                    }
+                )
+            )
+        cc_transcript.write_text("\n".join(cc_rows) + "\n", encoding="utf-8")
+
+        cc_cfg = RouterConfig.default("claude-code")
+        cc_haiku_deny = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "model": "haiku",
+                "session_id": "cc-w1",
+                "transcript_path": str(cc_transcript),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "/repo/src/parser.py"},
+            },
+            cfg=cc_cfg,
+        )
+        self.assertEqual(cc_haiku_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn(
+            "trajectory.escalate_to_xhigh",
+            cc_haiku_deny["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+
+        # Claude Code sonnet is builder_xhigh in claude-code preset -> never blocked.
+        cc_sonnet_ok = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "model": "sonnet",
+                "session_id": "cc-w1",
+                "transcript_path": str(cc_transcript),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "/repo/src/parser.py"},
+            },
+            cfg=cc_cfg,
+        )
+        self.assertEqual(cc_sonnet_ok, {})
+
+        # New Claude Code user @mention resets haiku streak to allow.
+        cc_rows.append(
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "@grunt-fix inspect the fixture path"}],
+                    },
+                }
+            )
+        )
+        cc_transcript.write_text("\n".join(cc_rows) + "\n", encoding="utf-8")
+        cc_haiku_after = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "model": "haiku",
+                "session_id": "cc-w1",
+                "transcript_path": str(cc_transcript),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "/repo/src/parser.py"},
+            },
+            cfg=cc_cfg,
+        )
+        self.assertEqual(cc_haiku_after, {})
+
+        # 3. Antigravity batched multi-tool PLANNER_RESPONSE positional GENERIC pairing:
+        # [read_file, run_command("pytest") (fail)] x3 must trigger deny without read_file wiping streak,
+        # and [mypy (pass), pytest (fail)] must preserve the second failure.
+        batch_rows = [header]
+        for turn in range(3):
+            batch_rows.append(
+                json.dumps(
+                    {
+                        "step_index": turn * 4 + 1,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {"name": "update_focus", "args": {"focus": "Running tests"}},
+                            {"name": "read_file", "args": {"Path": "/repo/src/parser.py"}},
+                            {"name": "run_command", "args": {"CommandLine": "ls -la"}},
+                            {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                        ],
+                    }
+                )
+            )
+            batch_rows.append(json.dumps({"step_index": turn * 4 + 2, "type": "GENERIC", "content": "OK"}))
+            batch_rows.append(
+                json.dumps({"step_index": turn * 4 + 3, "type": "GENERIC", "content": "def parse(): pass"})
+            )
+            batch_rows.append(
+                json.dumps({"step_index": turn * 4 + 4, "type": "GENERIC", "content": "Command exited with code 0"})
+            )
+            batch_rows.append(
+                json.dumps(
+                    {
+                        "step_index": turn * 4 + 5,
+                        "type": "GENERIC",
+                        "content": "Command exited with code 1\n=== 1 failed ===",
+                    }
+                )
+            )
+        self.transcript_full_path.write_text("\n".join(batch_rows) + "\n", encoding="utf-8")
+        res_batch_deny = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": "gemini-4-neon-high",
+                "conversationId": "w-traj-batch",
+                "transcriptPath": str(self.transcript_path),
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
+            }
+        )
+        self.assertEqual(res_batch_deny["decision"], "deny")
+        self.assertEqual(res_batch_deny["rule_id"], "trajectory.escalate_to_xhigh")
+
+        # Batched [mypy (pass), pytest (fail)] resets on mypy pass then counts pytest fail (=1);
+        # two additional failed pytest turns push consecutive_failures to 3 -> deny.
+        dual_verify_rows = [
+            header,
+            # Truncated turn with unconsumed call must not bleed into next PLANNER_RESPONSE.
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "mypy --strict src"}},
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    ],
+                }
+            ),
+            json.dumps({"step_index": 3, "type": "GENERIC", "content": "Success: no issues found"}),
+            json.dumps({"step_index": 4, "type": "GENERIC", "content": "Command exited with code 1"}),
+            json.dumps(
+                {
+                    "step_index": 5,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                        {"name": "run_command", "args": {"CommandLine": "ruff check src"}},
+                    ],
+                }
+            ),
+            json.dumps({"step_index": 6, "type": "GENERIC", "content": "Command exited with code 1"}),
+            json.dumps({"step_index": 7, "type": "GENERIC", "content": "Exit code: 1\nE402"}),
+        ]
+        self.transcript_full_path.write_text("\n".join(dual_verify_rows) + "\n", encoding="utf-8")
+        res_dual_deny = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": "gemini-4-neon-high",
+                "conversationId": "w-traj-dual",
+                "transcriptPath": str(self.transcript_path),
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
+            }
+        )
+        self.assertEqual(res_dual_deny["decision"], "deny")
+        self.assertEqual(res_dual_deny["rule_id"], "trajectory.escalate_to_xhigh")
+
+        # 4. Claude Code user turn carrying tool_result + <system-reminder> text with "@" must NOT reset streak.
+        cc_sys_rem_rows = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": "@grunt-fix [grunt]\nFix failing tests."},
+                }
+            ),
+        ]
+        for idx in range(1, 4):
+            cc_sys_rem_rows.append(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": f"toolu_sr_{idx}",
+                                    "name": "Bash",
+                                    "input": {"command": "pytest -q"},
+                                }
+                            ],
+                        },
+                    }
+                )
+            )
+            cc_sys_rem_rows.append(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": f"toolu_sr_{idx}",
+                                    "content": "=== 1 failed in 0.2s ===",
+                                    "is_error": True,
+                                },
+                                {
+                                    "type": "text",
+                                    "text": "<system-reminder>Notify @coordinator when done</system-reminder>",
+                                },
+                            ],
+                        },
+                    }
+                )
+            )
+        cc_transcript.write_text("\n".join(cc_sys_rem_rows) + "\n", encoding="utf-8")
+        cc_sr_deny = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "model": "haiku",
+                "session_id": "cc-w-sr",
+                "transcript_path": str(cc_transcript),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "/repo/src/parser.py"},
+            },
+            cfg=cc_cfg,
+        )
+        self.assertEqual(cc_sr_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn(
+            "trajectory.escalate_to_xhigh",
+            cc_sr_deny["hookSpecificOutput"]["permissionDecisionReason"],
+        )
 
     def test_cli_explain_json_and_pretty_output(self) -> None:
         buf_json = io.StringIO()
@@ -570,6 +1010,8 @@ class TestGuardsAndCli(RouterTestBase):
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "MODEL_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
             "MODEL_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
+            "MODEL_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
+            "MODEL_ROUTER_ROSTER_STATE_PATH": str(self.roster_state_path),
             "MODEL_ROUTER_BRAIN_DIR": str(self.brain_dir),
             "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
             "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
@@ -682,12 +1124,12 @@ class TestGuardsAndCli(RouterTestBase):
                 hits.append(f"{rel}: matched '{m.group(0)}'")
         self.assertEqual(hits, [], f"Repository hygiene check failed: {hits}")
 
-        # Enforce zero U+2014 em-dash characters across README.md, docs/, rules/, skills/, and src/.
+        # Enforce zero U+2014 em-dash characters across README.md, docs/, rules/, skills/, src/, tests/, and hooks/.
         em_dash_targets: list[Path] = []
         readme_path = REPO_ROOT / "README.md"
         if readme_path.is_file():
             em_dash_targets.append(readme_path)
-        for subdir in ("docs", "rules", "skills", "src"):
+        for subdir in ("docs", "rules", "skills", "src", "tests", "hooks"):
             sub_root = REPO_ROOT / subdir
             if not sub_root.is_dir():
                 continue

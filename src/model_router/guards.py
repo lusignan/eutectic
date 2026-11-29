@@ -4,7 +4,9 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +51,26 @@ _SWARM_TRANSCRIPT_MARKERS: tuple[str, ...] = (
     "[cross-audit]",
     "[triad-audit]",
     "[forensic]",
+    "[grunt]",
+    "[grunt-low]",
     "<swarm_worker>",
+)
+
+_VERIFY_CMD_RE = re.compile(
+    r"\b(?:pytest|unittest|mypy|ruff|py_compile|compileall"
+    r"|cargo\s+(?:test|check)|go\s+test|(?:npm|pnpm|yarn)\s+test"
+    r"|vitest|jest|tsc|make\s+test)\b",
+    re.IGNORECASE,
+)
+
+_VERIFY_FAIL_RE = re.compile(
+    r"(?:command exited with code\s+[1-9]\d*"
+    r"|exit code:\s*[1-9]\d*"
+    r"|exited with status\s+[1-9]\d*"
+    r"|traceback \(most recent call last\):"
+    r"|^FAILED\s*\("
+    r"|==+\s*\d+\s+failed\b)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -227,6 +248,307 @@ def latest_turn_and_batch_context(transcript_path: str) -> tuple[str, str]:
     return user_salt, latest_planner
 
 
+def _flatten_content_text(val: Any) -> str:
+    """Extract concatenated text from a string or Anthropic-style content block list."""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text") or item.get("content")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_cmd_from_args(raw_args: Any) -> str:
+    """Extract a shell command string from tool arguments across Antigravity and Claude Code schemas."""
+    if isinstance(raw_args, str):
+        raw_str = raw_args
+        try:
+            parsed = json.loads(raw_str)
+            if isinstance(parsed, dict):
+                raw_args = parsed
+            else:
+                return raw_str
+        except ValueError:
+            return raw_str
+    if isinstance(raw_args, dict):
+        for key in ("CommandLine", "command", "cmd", "command_line", "script"):
+            val = raw_args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return ""
+
+
+def _is_post_message_tool(name: str) -> bool:
+    low = name.strip().lower()
+    return low == "post_message" or low.endswith(("__post_message", "/post_message", ".post_message"))
+
+
+def _is_command_tool(name: str) -> bool:
+    low = name.strip().lower()
+    return low in ("run_command", "bash", "shell", "execute_command", "terminal") or low.endswith(
+        ("__run_command", "/run_command", ".run_command", "__bash", "/bash")
+    )
+
+
+def check_worker_edit_trajectory(
+    args: dict[str, Any],
+    model_name: str,
+    transcript_path: str,
+    cfg: RouterConfig | None = None,
+) -> dict[str, Any] | None:
+    """Deny blind edit retries on lower-tier workers after consecutive verification/build failures."""
+    conf = cfg or RouterConfig.default()
+    max_fails = conf.thresholds.max_worker_test_failures
+    if max_fails <= 0 or not transcript_path:
+        return None
+
+    if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
+        return None
+
+    target_path = str(args.get("Path") or args.get("TargetFile") or "")
+    normalized_target = target_path.replace("\\", "/")
+    if "/.gemini/" in normalized_target or "/brain/" in normalized_target:
+        return None
+
+    if not is_swarm_or_kernel_transcript(transcript_path):
+        return None
+
+    m_low = model_name.strip().lower()
+    if m_low in ("", "auto"):
+        return None
+
+    exempt_models = {
+        conf.models.builder_xhigh.lower(),
+        conf.models.architect.lower(),
+        conf.models.forensic.lower(),
+        "gemini-4-neon-xhigh",
+        "gemini 4 neon (xhigh)",
+        "gemini-4-carbon-high",
+        "gemini 4 carbon (high)",
+        "claude-opus-5-5-high",
+    }
+    if m_low in exempt_models:
+        return None
+
+    p = Path(transcript_path).expanduser()
+    full_p = p.with_name("transcript_full.jsonl")
+    target = full_p if full_p.is_file() else p
+    if not target.is_file():
+        return None
+
+    try:
+        size = target.stat().st_size
+        if size <= 0:
+            return None
+        with target.open("rb") as fh:
+            offset = max(0, size - 262_144)
+            fh.seek(offset)
+            chunk = fh.read(size - offset).decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+
+    consecutive_failures = 0
+    pending_claude_verify_ids: set[str] = set()
+    pending_agy_calls: deque[tuple[str, bool]] = deque()
+
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        row_type = str(obj.get("type") or "").strip()
+        row_type_upper = row_type.upper()
+        raw_msg = obj.get("message")
+        msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
+        role = str(msg.get("role") or "").strip().lower()
+
+        if role == "user" or row_type == "user":
+            content = msg.get("content")
+            if isinstance(content, str):
+                if "@" in content:
+                    consecutive_failures = 0
+                    pending_claude_verify_ids.clear()
+                    pending_agy_calls.clear()
+            elif isinstance(content, list):
+                has_tool_result = any(
+                    isinstance(blk, dict)
+                    and str(blk.get("type") or "").strip().lower() == "tool_result"
+                    for blk in content
+                )
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = str(blk.get("type") or "").strip().lower()
+                    if btype == "tool_result":
+                        tid = str(blk.get("tool_use_id") or "").strip()
+                        if tid and tid in pending_claude_verify_ids:
+                            pending_claude_verify_ids.discard(tid)
+                            out_txt = _flatten_content_text(blk.get("content"))
+                            if bool(blk.get("is_error")) or bool(_VERIFY_FAIL_RE.search(out_txt)):
+                                consecutive_failures += 1
+                            else:
+                                consecutive_failures = 0
+                    elif btype == "text" and not has_tool_result:
+                        txt = str(blk.get("text") or "")
+                        if "@" in txt:
+                            consecutive_failures = 0
+                            pending_claude_verify_ids.clear()
+                            pending_agy_calls.clear()
+            continue
+
+        if role == "assistant" or row_type == "assistant":
+            content = msg.get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    if str(blk.get("type") or "").strip().lower() == "tool_use":
+                        tname = str(blk.get("name") or "").strip().lower()
+                        if _is_post_message_tool(tname):
+                            consecutive_failures = 0
+                            pending_claude_verify_ids.clear()
+                        elif _is_command_tool(tname):
+                            cmd = _extract_cmd_from_args(blk.get("input") or blk.get("args"))
+                            if cmd and _VERIFY_CMD_RE.search(cmd):
+                                tid = str(blk.get("id") or "").strip()
+                                if tid:
+                                    pending_claude_verify_ids.add(tid)
+                                else:
+                                    pending_agy_calls.append(("", True))
+            continue
+
+        if row_type_upper in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            txt = _flatten_content_text(obj.get("content"))
+            if "@" in txt:
+                consecutive_failures = 0
+                pending_agy_calls.clear()
+                pending_claude_verify_ids.clear()
+            continue
+
+        if row_type_upper == "POST_MESSAGE":
+            consecutive_failures = 0
+            pending_agy_calls.clear()
+            continue
+
+        if row_type_upper in ("PLANNER_RESPONSE", "TOOL_CALL"):
+            if row_type_upper == "PLANNER_RESPONSE":
+                pending_agy_calls.clear()
+            raw_calls = obj.get("tool_calls") or obj.get("toolCalls")
+            calls: list[Any]
+            if isinstance(raw_calls, list):
+                calls = raw_calls
+            elif row_type_upper == "TOOL_CALL":
+                calls = [obj]
+            else:
+                calls = []
+            for tc in calls:
+                if not isinstance(tc, dict):
+                    continue
+                raw_fn = tc.get("function")
+                fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else tc
+                tname = str(fn.get("name") or tc.get("tool_name") or "").strip().lower()
+                if "args" in fn:
+                    raw_a = fn.get("args")
+                elif "arguments" in fn:
+                    raw_a = fn.get("arguments")
+                else:
+                    raw_a = fn.get("input")
+                tid = str(tc.get("id") or tc.get("tool_call_id") or tc.get("call_id") or "").strip()
+                if _is_post_message_tool(tname):
+                    consecutive_failures = 0
+                    pending_agy_calls.append((tid, False))
+                else:
+                    is_verify = False
+                    if _is_command_tool(tname):
+                        cmd = _extract_cmd_from_args(raw_a)
+                        is_verify = bool(cmd and _VERIFY_CMD_RE.search(cmd))
+                    pending_agy_calls.append((tid, is_verify))
+            continue
+
+        step_tname = str(obj.get("tool_name") or obj.get("name") or "").strip().lower()
+        if _is_post_message_tool(step_tname):
+            consecutive_failures = 0
+            pending_agy_calls.clear()
+            continue
+
+        step_cmd = _extract_cmd_from_args(obj) or _extract_cmd_from_args(obj.get("args"))
+        is_self_verify = bool(step_cmd and _VERIFY_CMD_RE.search(step_cmd))
+        step_tid = str(obj.get("tool_call_id") or obj.get("tool_use_id") or obj.get("call_id") or "").strip()
+        observed_output = row_type_upper in (
+            "GENERIC",
+            "TOOL_RESULT",
+            "TOOL_OUTPUT",
+            "COMMAND_OUTPUT",
+            "RUN_COMMAND",
+            "COMMAND_STATUS",
+        ) or any(
+            k in obj for k in ("content", "output", "stdout", "stderr", "exit_code", "exitCode")
+        )
+        if not observed_output and not step_tid and not is_self_verify:
+            continue
+
+        matched_verify: bool | None = None
+        if step_tid:
+            for idx, (pt_id, pt_verify) in enumerate(pending_agy_calls):
+                if pt_id == step_tid:
+                    del pending_agy_calls[idx]
+                    matched_verify = pt_verify
+                    break
+        if matched_verify is None:
+            if step_tid and any(pt_id for pt_id, _ in pending_agy_calls):
+                matched_verify = False
+            elif pending_agy_calls:
+                _, matched_verify = pending_agy_calls.popleft()
+            elif is_self_verify:
+                matched_verify = True
+        elif is_self_verify and not matched_verify:
+            matched_verify = True
+
+        if matched_verify:
+            out_parts = [
+                _flatten_content_text(obj.get(k))
+                for k in ("content", "output", "stdout", "stderr", "error")
+                if obj.get(k) is not None
+            ]
+            out_txt = "\n".join(part for part in out_parts if part)
+            raw_exit = obj.get("exit_code") if "exit_code" in obj else obj.get("exitCode")
+            bad_exit = isinstance(raw_exit, int) and not isinstance(raw_exit, bool) and raw_exit != 0
+            if bad_exit or bool(obj.get("is_error")) or bool(_VERIFY_FAIL_RE.search(out_txt)):
+                consecutive_failures += 1
+            elif observed_output:
+                consecutive_failures = 0
+
+    if consecutive_failures >= max_fails:
+        return {
+            "decision": "deny",
+            "rule_id": "trajectory.escalate_to_xhigh",
+            "reason": (
+                f"Model Router [trajectory.escalate_to_xhigh]: {consecutive_failures} consecutive "
+                f"verification/build failures on lower-tier worker ({model_name}) without convergence. "
+                "Stop blind edit retries and report the failure via post_message to @coordinator so "
+                f'this worker can be escalated to {conf.models.builder_xhigh} via swarm(action="model") '
+                "or reviewed via [cross-audit]."
+            ),
+        }
+    return None
+
+
 def handle_edit(
     args: dict[str, Any],
     model_name: str,
@@ -236,10 +558,7 @@ def handle_edit(
     cfg: RouterConfig | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Enforce lean/heavy code edit caps and separate governance/doc edit caps on Architect parents."""
-    if not is_gemini_parent(model_name):
-        return ALLOW
-
+    """Enforce lean/heavy code edit caps, separate doc edit caps, and worker failure-streak guards."""
     if extract_turn_flags(last_input) & (BYPASS_TURN_FLAGS | INLINE_EDIT_TURN_FLAGS):
         return ALLOW
 
@@ -249,6 +568,13 @@ def handle_edit(
     target_path = str(args.get("Path") or args.get("TargetFile") or "")
     normalized_target = target_path.replace("\\", "/")
     if "/.gemini/" in normalized_target or "/brain/" in normalized_target:
+        return ALLOW
+
+    traj_deny = check_worker_edit_trajectory(args, model_name, transcript_path, cfg)
+    if traj_deny is not None:
+        return traj_deny
+
+    if not is_gemini_parent(model_name):
         return ALLOW
 
     if is_swarm_or_kernel_transcript(transcript_path):

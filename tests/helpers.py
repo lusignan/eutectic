@@ -125,6 +125,7 @@ class RouterTestBase(unittest.TestCase):
         self.cache_path = self.tmp_dir / "quota_cache.json"
         self.edit_state_path = self.tmp_dir / "edit_state.json"
         self.prose_rounds_path = self.tmp_dir / "prose_audit_rounds.json"
+        self.roster_state_path = self.tmp_dir / "worker_roster.json"
         self.brain_dir = self.tmp_dir / "brain"
         self.brain_dir.mkdir(parents=True, exist_ok=True)
         self.transcript_path = self.brain_dir / "conv1" / ".system_generated" / "logs" / "transcript.jsonl"
@@ -137,18 +138,22 @@ class RouterTestBase(unittest.TestCase):
                 "MODEL_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
                 "MODEL_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
                 "MODEL_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
+                "MODEL_ROUTER_ROSTER_STATE_PATH": str(self.roster_state_path),
                 "MODEL_ROUTER_BRAIN_DIR": str(self.brain_dir),
                 "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
                 "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
+                "MODEL_ROUTER_GEMINI_RESET_TS": "",
                 "MODEL_ROUTER_GPT_QUOTA": "",
                 "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
                 "MODEL_ROUTER_CONFIG_PATH": "",
                 "AGY_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
                 "AGY_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
                 "AGY_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
+                "AGY_ROUTER_ROSTER_STATE_PATH": str(self.roster_state_path),
                 "AGY_ROUTER_BRAIN_DIR": str(self.brain_dir),
                 "AGY_ROUTER_CLAUDE_QUOTA": "0.55",
                 "AGY_ROUTER_GEMINI_QUOTA": "0.93",
+                "AGY_ROUTER_GEMINI_RESET_TS": "",
                 "AGY_ROUTER_GPT_QUOTA": "",
                 "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
                 "AGY_ROUTER_CONFIG_PATH": "",
