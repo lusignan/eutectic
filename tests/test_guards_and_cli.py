@@ -481,7 +481,7 @@ class TestGuardsAndCli(RouterTestBase):
                     self.assertEqual(res, {"decision": "allow"})
 
     def test_cross_platform_state_paths_respect_plugin_data_and_env_overrides(self) -> None:
-        self.assertEqual(__version__, "0.2.1")
+        self.assertEqual(__version__, "0.2.2")
         plugin_dir = self.tmp_dir / "plugin_data"
         with mock.patch.dict(
             os.environ,

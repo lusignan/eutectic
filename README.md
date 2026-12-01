@@ -114,6 +114,13 @@ model-router --explain --pretty \
   --brief "Stage tracked changes and git commit."
 ```
 
+Or run a strictly read-only historical replay across past Antigravity or Claude Code JSONL transcripts to audit routing rules, role-slot offload, and prevented hazards (zero writes or reads against live router state files):
+
+```bash
+model-router --replay ~/.claude/projects --max-files 100
+model-router --replay ~/.gemini/antigravity/brain --preset antigravity --json
+```
+
 ### 3. Register in Claude Code (`.claude/settings.json` + Optional `.agents/model-router.json`)
 
 Register the hook command in `.claude/settings.json` (complete template in [`examples/claude-code-settings.example.json`](examples/claude-code-settings.example.json); `.*swarm.*` covers optional MCP swarm servers while `swarm_wait` is ignored):
@@ -305,14 +312,14 @@ Measured on **Python 3.14.3 (`Darwin arm64`)**. Microsecond/sub-millisecond figu
 
 ```text
 model-router/
-├── src/model_router/     # Pure-stdlib control plane (adapters, alloy, cli, config, guards, quota, text)
+├── src/model_router/     # Pure-stdlib control plane (adapters, alloy, cli, config, guards, quota, replay, text)
 ├── hooks/                # Executable PreToolUse/PostToolUse shim (model_stack_router.py)
 ├── skills/               # Optional workflow runbooks (research-dyad, alloy-build)
 ├── rules/                # Plugin operating rules (AGENTS.md)
 ├── examples/             # Drop-in Claude Code, workspace override, and multi-provider JSON templates
 ├── assets/               # SVG header, emblem, favicon & 1280x640 OpenGraph preview
 ├── benchmarks/           # Warm decide() & cold subprocess latency harness (bench_router.py)
-├── tests/                # 80 stdlib unittest / pytest tests covering routing, quota, guards & hygiene
+├── tests/                # 86 stdlib unittest / pytest tests covering routing, quota, guards, replay & hygiene
 └── docs/                 # ARCHITECTURE.md (module topology, hook adapters & state machines)
 ```
 

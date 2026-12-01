@@ -1,9 +1,10 @@
-"""Cross-harness hook dispatcher and CLI (--explain, --refresh-quota) for Model Router."""
+"""Cross-harness hook dispatcher and CLI (--explain, --replay, --refresh-quota) for Model Router."""
 from __future__ import annotations
 
 import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .adapters import detect_harness, format_claude_code_pre_tool_output, handle_claude_code_payload
@@ -11,6 +12,7 @@ from .alloy import ALLOW, RouteExplanation, explain_swarm_route, handle_swarm, i
 from .config import MODEL_PRESETS, RouterConfig, load_config
 from .guards import EDIT_TOOLS, handle_edit, handle_subagent, handle_workflow
 from .quota import handle_post_tool_use, refresh_quota_snapshot
+from .replay import format_replay_report, replay_transcripts
 from .text import BYPASS_TURN_FLAGS, INLINE_EDIT_TURN_FLAGS, extract_turn_flags
 
 if TYPE_CHECKING:
@@ -125,9 +127,26 @@ def _build_explain_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="model-router",
-        description="Inspect or run the cross-harness Model Router (Alloy policy).",
+        description="Inspect, replay, or run the cross-harness Model Router (Alloy policy).",
     )
     parser.add_argument("--explain", action="store_true", help="Explain routing for a worker brief.")
+    parser.add_argument(
+        "--replay",
+        default="",
+        metavar="PATH",
+        help="Read-only historical replay of a JSONL transcript file or directory.",
+    )
+    parser.add_argument(
+        "--max-files",
+        type=int,
+        default=500,
+        help="Maximum newest .jsonl transcripts to scan with --replay (default: 500).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output for --replay.",
+    )
     parser.add_argument(
         "--preset",
         choices=tuple(sorted(MODEL_PRESETS.keys())),
@@ -152,7 +171,7 @@ def _build_explain_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Entrypoint for hook execution (stdin JSON), --refresh-quota, and --explain."""
+    """Entrypoint for hook execution (stdin JSON), --refresh-quota, --replay, and --explain."""
     args_list = list(sys.argv[1:] if argv is None else argv)
 
     if "--refresh-quota" in args_list:
@@ -161,9 +180,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(result))
         return 0
 
-    if "--explain" in args_list or "-h" in args_list or "--help" in args_list:
+    has_replay = any(a == "--replay" or a.startswith("--replay=") for a in args_list)
+    if has_replay or "--explain" in args_list or "-h" in args_list or "--help" in args_list:
         parser = _build_explain_parser()
         parsed = parser.parse_args(args_list)
+        if parsed.replay:
+            target = Path(parsed.replay).expanduser()
+            if not target.exists():
+                print(f"model-router: replay path does not exist: {parsed.replay}", file=sys.stderr)
+                return 2
+            summary = replay_transcripts(
+                target,
+                cwd=parsed.cwd,
+                preset=parsed.preset,
+                max_files=parsed.max_files,
+            )
+            if parsed.json:
+                print(json.dumps(summary.to_dict(), indent=2))
+            else:
+                print(format_replay_report(summary))
+            return 0
         default_preset = "claude-code" if parsed.harness == "claude-code" else "antigravity"
         cfg = load_config(
             cwd=parsed.cwd,

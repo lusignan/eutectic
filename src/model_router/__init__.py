@@ -10,6 +10,7 @@ from .adapters import (
 from .alloy import (
     ALLOW,
     RouteExplanation,
+    apply_route_state_update,
     classify_alloy_worker,
     explain_swarm_route,
     handle_swarm,
@@ -61,6 +62,12 @@ from .quota import (
     read_quota_cache,
     refresh_quota_snapshot,
 )
+from .replay import (
+    ReplaySummary,
+    discover_transcripts,
+    format_replay_report,
+    replay_transcripts,
+)
 from .text import (
     BYPASS_TURN_FLAGS,
     CLEAN_ROOM_OVERRIDE_FLAGS,
@@ -75,7 +82,7 @@ from .text import (
     strip_code_spans,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "ALLOW",
@@ -90,22 +97,26 @@ __all__ = [
     "MODEL_PRESETS",
     "AlloyConfig",
     "ModelPool",
+    "ReplaySummary",
     "RouteExplanation",
     "RouterConfig",
     "Thresholds",
     "__version__",
+    "apply_route_state_update",
     "cached_exhaustion_still_valid",
     "check_worker_edit_trajectory",
     "classify_alloy_worker",
     "claude_pool_exhausted",
     "decide",
     "detect_harness",
+    "discover_transcripts",
     "effective_builder_xhigh_floors",
     "explain_swarm_route",
     "extract_turn_flags",
     "extract_worker_tags",
     "format_claude_code_pre_tool_output",
     "format_explanation",
+    "format_replay_report",
     "gemini_headroom_ok",
     "gemini_remaining_fraction",
     "gpt_pool_exhausted",
@@ -138,6 +149,7 @@ __all__ = [
     "quota_cache_path",
     "read_quota_cache",
     "refresh_quota_snapshot",
+    "replay_transcripts",
     "scrub_negated_coding_markers",
     "strip_code_spans",
     "turn_edits_state_path",

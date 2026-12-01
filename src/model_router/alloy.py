@@ -656,6 +656,8 @@ def _evaluate_swarm_route(
     gemini_reset_ts_override: float | None = None,
     now: float | None = None,
     roster_entry: dict[str, Any] | None = None,
+    *,
+    gpt_quota_override: float | None = None,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and enforce post-classification model-switch guards."""
     conf = cfg or RouterConfig.default()
@@ -670,6 +672,7 @@ def _evaluate_swarm_route(
         gemini_reset_ts_override=gemini_reset_ts_override,
         now=now,
         roster_entry=roster_entry,
+        gpt_quota_override=gpt_quota_override,
     )
     action = str(args.get("action") or "").strip().lower()
     stored_role = str((roster_entry or {}).get("role_class") or "")
@@ -720,6 +723,8 @@ def _evaluate_swarm_route_core(
     gemini_reset_ts_override: float | None = None,
     now: float | None = None,
     roster_entry: dict[str, Any] | None = None,
+    *,
+    gpt_quota_override: float | None = None,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and return a structured RouteExplanation."""
     conf = conf or RouterConfig.default()
@@ -1641,9 +1646,14 @@ def _evaluate_swarm_route_core(
 
     if req_lower.startswith("gpt-"):
         if (
-            claude_quota_override is None
+            (gpt_quota_override is not None or claude_quota_override is None)
             and gem_rem > conf.thresholds.gemini_min_fallback_quota
-            and gpt_pool_exhausted(now=now, cfg=conf, gemini_quota_override=gemini_quota_override)
+            and gpt_pool_exhausted(
+                now=now,
+                cfg=conf,
+                gemini_quota_override=gemini_quota_override,
+                gpt_quota_override=gpt_quota_override,
+            )
         ):
             target = classify_alloy_worker(
                 w_name,
@@ -1795,6 +1805,96 @@ def _load_worker_roster_state(conf: RouterConfig, cur_now: float) -> tuple[dict[
     return pruned, len(pruned) != len(raw)
 
 
+def apply_route_state_update(
+    exp: RouteExplanation,
+    args: dict[str, Any],
+    conf: RouterConfig,
+    current_rounds: int,
+    conv_key: str,
+    cur_now: float,
+    prose_state: dict[str, dict[str, Any]],
+    roster_state: dict[str, dict[str, Any]],
+) -> tuple[bool, bool]:
+    """Apply in-memory prose-audit round and worker-roster updates for an evaluated route."""
+    prose_dirty = False
+    roster_dirty = False
+    if exp.decision != "allow":
+        return prose_dirty, roster_dirty
+
+    action = str(args.get("action") or "").strip().lower()
+    w_name = str(args.get("name") or "").strip()
+    w_lower = w_name.lower()
+    brief = str(args.get("brief") or "")
+
+    worker_tags = set(exp.worker_tags)
+    eff_low = exp.effective_model.lower()
+    builder_models = {
+        conf.models.builder_xhigh.lower(),
+        conf.models.builder_high.lower(),
+    }
+    is_prose_audit_allowed = (
+        action == "add"
+        and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
+        and not (worker_tags & _ARCHITECT_BUILD_TAGS)
+        and eff_low == conf.models.architect.lower()
+    )
+    is_builder_spawn = (
+        exp.rule_id not in ("carbon.prose_audit_cap_redirect", "grunt.explicit_tag", "grunt.heuristic")
+        and eff_low in builder_models
+    )
+
+    if is_prose_audit_allowed:
+        prose_state[conv_key] = {"count": current_rounds + 1, "ts": cur_now}
+        prose_dirty = True
+    elif is_builder_spawn and (current_rounds != 0 or conv_key in prose_state):
+        prose_state[conv_key] = {"count": 0, "ts": cur_now}
+        prose_dirty = True
+
+    if action == "add" and w_lower:
+        if (
+            eff_low in {conf.models.architect.lower(), conf.models.forensic.lower()}
+            and not (worker_tags & _ARCHITECT_BUILD_TAGS)
+            and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
+        ):
+            role_class = "auditor"
+        elif is_neon_xhigh_task(w_name, brief, conf):
+            role_class = "tier_a"
+        elif is_substantive_builder_task(w_name, brief, conf):
+            role_class = "tier_b"
+        elif exp.rule_id in ("grunt.explicit_tag", "grunt.heuristic"):
+            role_class = "grunt"
+        else:
+            role_class = "tier_c"
+
+        roster_record: dict[str, Any] = {
+            "role_class": role_class,
+            "brief": brief[:4096],
+            "tags": list(exp.worker_tags),
+            "effective_model": exp.effective_model,
+            "ts": cur_now,
+        }
+        roster_state[f"{conv_key}:{w_lower}"] = dict(roster_record)
+        raw_tasks = args.get("tasks")
+        raw_n = args.get("n")
+        if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
+            for idx in range(1, len(raw_tasks) + 1):
+                roster_state[f"{conv_key}:{w_lower}-{idx}"] = dict(roster_record)
+        elif isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 1:
+            for idx in range(1, min(raw_n, 64) + 1):
+                roster_state[f"{conv_key}:{w_lower}-{idx}"] = dict(roster_record)
+        roster_dirty = True
+    elif action == "model" and w_lower:
+        r_key = f"{conv_key}:{w_lower}"
+        if r_key in roster_state:
+            updated_entry = dict(roster_state[r_key])
+            updated_entry["effective_model"] = exp.effective_model
+            updated_entry["ts"] = cur_now
+            roster_state[r_key] = updated_entry
+            roster_dirty = True
+
+    return prose_dirty, roster_dirty
+
+
 def explain_swarm_route(
     args: dict[str, Any],
     last_input: str = "",
@@ -1815,7 +1915,6 @@ def explain_swarm_route(
     action = str(args.get("action") or "").strip().lower()
     w_name = str(args.get("name") or "").strip()
     w_lower = w_name.lower()
-    brief = str(args.get("brief") or "")
     turn_flags = extract_turn_flags(last_input)
 
     if (
@@ -1856,72 +1955,18 @@ def explain_swarm_route(
         roster_entry=roster_entry,
     )
 
-    if exp.decision == "allow":
-        worker_tags = set(exp.worker_tags)
-        eff_low = exp.effective_model.lower()
-        builder_models = {
-            conf.models.builder_xhigh.lower(),
-            conf.models.builder_high.lower(),
-        }
-        is_prose_audit_allowed = (
-            action == "add"
-            and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
-            and not (worker_tags & _ARCHITECT_BUILD_TAGS)
-            and eff_low == conf.models.architect.lower()
-        )
-        is_builder_spawn = (
-            exp.rule_id not in ("carbon.prose_audit_cap_redirect", "grunt.explicit_tag", "grunt.heuristic")
-            and eff_low in builder_models
-        )
-
-        if is_prose_audit_allowed:
-            state[conv_key] = {"count": current_rounds + 1, "ts": cur_now}
-            dirty = True
-        elif is_builder_spawn and (current_rounds != 0 or conv_key in state):
-            state[conv_key] = {"count": 0, "ts": cur_now}
-            dirty = True
-
-        if action == "add" and w_lower:
-            if (
-                eff_low in {conf.models.architect.lower(), conf.models.forensic.lower()}
-                and not (worker_tags & _ARCHITECT_BUILD_TAGS)
-                and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
-            ):
-                role_class = "auditor"
-            elif is_neon_xhigh_task(w_name, brief, conf):
-                role_class = "tier_a"
-            elif is_substantive_builder_task(w_name, brief, conf):
-                role_class = "tier_b"
-            elif exp.rule_id in ("grunt.explicit_tag", "grunt.heuristic"):
-                role_class = "grunt"
-            else:
-                role_class = "tier_c"
-
-            roster_record: dict[str, Any] = {
-                "role_class": role_class,
-                "brief": brief[:4096],
-                "tags": list(exp.worker_tags),
-                "effective_model": exp.effective_model,
-                "ts": cur_now,
-            }
-            roster_state[f"{conv_key}:{w_lower}"] = dict(roster_record)
-            raw_tasks = args.get("tasks")
-            raw_n = args.get("n")
-            if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
-                for idx in range(1, len(raw_tasks) + 1):
-                    roster_state[f"{conv_key}:{w_lower}-{idx}"] = dict(roster_record)
-            elif isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 1:
-                for idx in range(1, min(raw_n, 64) + 1):
-                    roster_state[f"{conv_key}:{w_lower}-{idx}"] = dict(roster_record)
-            roster_dirty = True
-        elif action == "model" and w_lower:
-            r_key = f"{conv_key}:{w_lower}"
-            if r_key in roster_state:
-                updated_entry = dict(roster_state[r_key])
-                updated_entry["effective_model"] = exp.effective_model
-                updated_entry["ts"] = cur_now
-                roster_state[r_key] = updated_entry
-                roster_dirty = True
+    prose_updated, roster_updated = apply_route_state_update(
+        exp,
+        args,
+        conf,
+        current_rounds,
+        conv_key,
+        cur_now,
+        state,
+        roster_state,
+    )
+    dirty = dirty or prose_updated
+    roster_dirty = roster_dirty or roster_updated
 
     if dirty:
         atomic_write_json(prose_audit_state_path(), state)

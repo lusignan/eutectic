@@ -882,6 +882,8 @@ def gpt_pool_exhausted(
     cfg: RouterConfig | None = None,
     cache_file: Path | None = None,
     gemini_quota_override: float | None = None,
+    *,
+    gpt_quota_override: float | None = None,
 ) -> bool:
     """Detect whether the third-party GPT bucket is exhausted while Gemini has headroom."""
     conf = cfg or RouterConfig.default()
@@ -890,6 +892,9 @@ def gpt_pool_exhausted(
     gem_rem: float | None = float(gemini_quota_override) if gemini_quota_override is not None else None
     if gem_rem is not None and gem_rem <= th.gemini_min_fallback_quota:
         return False
+
+    if gpt_quota_override is not None:
+        return float(gpt_quota_override) <= th.claude_exhausted_threshold
 
     env_override = _env_first("MODEL_ROUTER_GPT_QUOTA", "AGY_ROUTER_GPT_QUOTA")
     if env_override:
