@@ -285,6 +285,13 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_inline_doc_batches",
     "max_prose_audit_rounds",
     "max_worker_test_failures",
+    "max_worker_turns",
+    "scout_offload_transcript_bytes",
+    "max_parent_reads_heavy",
+    "max_parent_read_batches_heavy",
+    "max_executor_ops_heavy",
+    "max_executor_ops_batches_heavy",
+    "allow_polling_monitors",
     "heavy_transcript_bytes",
     "transcript_quota_scan_bytes",
     "opus_spec_len_max",
@@ -397,13 +404,20 @@ class Thresholds:
     quota_cache_ttl_seconds: float = 30.0
     legacy_exhausted_grace_seconds: float = 1800.0
     claude_exhausted_threshold: float = 0.02
-    gemini_min_fallback_quota: float = 0.05
-    gemini_healthy_specialist_quota: float = 0.15
-    gemini_neon_xhigh_floor: float = 0.35
+    gemini_min_fallback_quota: float = 0.02
+    gemini_healthy_specialist_quota: float = 0.02
+    gemini_neon_xhigh_floor: float = 0.02
     max_inline_doc_edits: int = 10
     max_inline_doc_batches: int = 2
     max_prose_audit_rounds: int = 2
-    max_worker_test_failures: int = 3
+    max_worker_test_failures: int = 1
+    max_worker_turns: int = 50
+    scout_offload_transcript_bytes: int = 250_000
+    max_parent_reads_heavy: int = 12
+    max_parent_read_batches_heavy: int = 2
+    max_executor_ops_heavy: int = 8
+    max_executor_ops_batches_heavy: int = 3
+    allow_polling_monitors: int = 0
     quota_rolling_window_seconds: float = 18000.0
     quota_weekly_window_seconds: float = 604800.0
 
@@ -592,6 +606,27 @@ def _merge_override(
                 ),
                 max_worker_test_failures=int_updates.get(
                     "max_worker_test_failures", thresholds.max_worker_test_failures
+                ),
+                max_worker_turns=int_updates.get(
+                    "max_worker_turns", thresholds.max_worker_turns
+                ),
+                scout_offload_transcript_bytes=int_updates.get(
+                    "scout_offload_transcript_bytes", thresholds.scout_offload_transcript_bytes
+                ),
+                max_parent_reads_heavy=int_updates.get(
+                    "max_parent_reads_heavy", thresholds.max_parent_reads_heavy
+                ),
+                max_parent_read_batches_heavy=int_updates.get(
+                    "max_parent_read_batches_heavy", thresholds.max_parent_read_batches_heavy
+                ),
+                max_executor_ops_heavy=int_updates.get(
+                    "max_executor_ops_heavy", thresholds.max_executor_ops_heavy
+                ),
+                max_executor_ops_batches_heavy=int_updates.get(
+                    "max_executor_ops_batches_heavy", thresholds.max_executor_ops_batches_heavy
+                ),
+                allow_polling_monitors=int_updates.get(
+                    "allow_polling_monitors", thresholds.allow_polling_monitors
                 ),
                 quota_rolling_window_seconds=float_updates.get(
                     "quota_rolling_window_seconds", thresholds.quota_rolling_window_seconds

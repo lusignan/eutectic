@@ -6,6 +6,7 @@ import json
 import os
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace as dc_replace
 from unittest import mock
 
 from tests.helpers import RouterTestBase, swarm_payload
@@ -28,6 +29,18 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         super().setUp()
         self.models = RouterConfig.default().models
         self.assertIs(AlloyConfig, RouterConfig)
+
+    def _custom_floor_cfg(self, preset: str = "antigravity") -> RouterConfig:
+        base = RouterConfig.default(preset)
+        return dc_replace(
+            base,
+            thresholds=dc_replace(
+                base.thresholds,
+                gemini_min_fallback_quota=0.05,
+                gemini_healthy_specialist_quota=0.15,
+                gemini_neon_xhigh_floor=0.35,
+            ),
+        )
 
     def test_untagged_plumbing_workers_with_modeling_terms_stay_on_grunt(self) -> None:
         summary_brief = (
@@ -239,8 +252,26 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 self.assertEqual(deny_sub["decision"], "deny")
 
     def test_gemini_low_quota_overflows_to_sonnet_or_steps_down_to_neon_high(self) -> None:
+        # Default 0.02 floors: < 0.02 overflows to sonnet, >= 0.02 stays on neon_xhigh.
+        exp_def_overflow = explain_swarm_route(
+            {"action": "add", "name": "builder", "brief": "Implement module in solver.py."},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.01,
+        )
+        self.assertEqual(exp_def_overflow.overwrite_model, self.models.sonnet_high)
+
+        exp_def_stay = explain_swarm_route(
+            {"action": "add", "name": "builder", "brief": "Implement module in helper.py."},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.05,
+        )
+        self.assertEqual(exp_def_stay.overwrite_model, self.models.neon_xhigh)
+
+        # Custom conservative floors (0.05 / 0.15 / 0.35) preserve overflow and 3-tier step-down.
+        custom_cfg = self._custom_floor_cfg()
         exp_overflow = explain_swarm_route(
             {"action": "add", "name": "builder", "brief": "Implement module in solver.py."},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.03,
         )
@@ -248,6 +279,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
         exp_stepdown = explain_swarm_route(
             {"action": "add", "name": "builder", "brief": "Implement module in helper.py."},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.12,
         )
@@ -255,6 +287,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
         exp_specialist = explain_swarm_route(
             {"action": "add", "name": "builder", "brief": "Implement cholesky quadrature solver."},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.17,
         )
@@ -694,7 +727,10 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
     def test_three_tier_builder_quota_boundaries(self) -> None:
         default_cfg = RouterConfig.default()
-        self.assertAlmostEqual(default_cfg.thresholds.gemini_neon_xhigh_floor, 0.35)
+        self.assertAlmostEqual(default_cfg.thresholds.gemini_min_fallback_quota, 0.02)
+        self.assertAlmostEqual(default_cfg.thresholds.gemini_healthy_specialist_quota, 0.02)
+        self.assertAlmostEqual(default_cfg.thresholds.gemini_neon_xhigh_floor, 0.02)
+        custom_cfg = self._custom_floor_cfg()
 
         # Tier C: untagged trivial tweak at high quota (0.95) routes to builder_high.
         trivial_brief = "Rename constant MAX_RETRIES to MAX_ATTEMPTS in utils.py."
@@ -707,16 +743,25 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         self.assertEqual(exp_trivial.rule_id, "default.alloy_classify")
         self.assertEqual(exp_trivial.overwrite_model, self.models.neon_high)
 
-        # Tier B: standard [builder] tag and untagged core_code_build_keywords at 0.36 -> xhigh, 0.25 -> high.
+        # Default 0.02 floors keep substantive Tier B builds on builder_xhigh down to 0.02.
+        exp_def_b = explain_swarm_route(
+            {"action": "add", "name": "service-dev", "brief": "Implement schema migration in src/db.py."},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.05,
+        )
+        self.assertEqual(exp_def_b.overwrite_model, self.models.neon_xhigh)
+
+        # Tier B with custom floors (0.05/0.15/0.35): 0.36 -> xhigh, 0.25 -> high.
         tier_b_cases = (
             ("tagged-builder", "@tagged-builder [builder]\nUpdate config helper defaults.", "neon.tag_xhigh", "neon.tag_high_quota_saver"),
             ("service-dev", "Implement schema migration in src/db.py.", "default.alloy_classify", "default.alloy_classify"),
         )
         for name, brief, rule_hi, rule_mid in tier_b_cases:
             with self.subTest(tier_b=name):
-                self.assertTrue(is_substantive_builder_task(name, brief, default_cfg))
+                self.assertTrue(is_substantive_builder_task(name, brief, custom_cfg))
                 exp_36 = explain_swarm_route(
                     {"action": "add", "name": name, "brief": brief},
+                    cfg=custom_cfg,
                     claude_quota_override=0.60,
                     gemini_quota_override=0.36,
                 )
@@ -725,13 +770,14 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
                 exp_25 = explain_swarm_route(
                     {"action": "add", "name": name, "brief": brief},
+                    cfg=custom_cfg,
                     claude_quota_override=0.60,
                     gemini_quota_override=0.25,
                 )
                 self.assertEqual(exp_25.rule_id, rule_mid)
                 self.assertEqual(exp_25.overwrite_model, self.models.neon_high)
 
-        # Tier A: [builder-xhigh], [neon-dyad], and neon_xhigh_keywords stay on xhigh at 0.25 and step down at 0.10.
+        # Tier A with custom floors: stay on xhigh at 0.25 and step down at 0.10.
         tier_a_cases = (
             ("deep-worker", "@deep-worker [builder-xhigh]\nImplement core pipeline updates."),
             ("dyad-partner", "@dyad-partner [neon-dyad]\nInspect cross-module invariants."),
@@ -741,6 +787,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             with self.subTest(tier_a=name):
                 exp_25 = explain_swarm_route(
                     {"action": "add", "name": name, "brief": brief},
+                    cfg=custom_cfg,
                     claude_quota_override=0.60,
                     gemini_quota_override=0.25,
                 )
@@ -748,12 +795,13 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
                 exp_10 = explain_swarm_route(
                     {"action": "add", "name": name, "brief": brief},
+                    cfg=custom_cfg,
                     claude_quota_override=0.60,
                     gemini_quota_override=0.10,
                 )
                 self.assertEqual(exp_10.overwrite_model, self.models.neon_high)
 
-        # Explicit neon_xhigh below 0.15 (>= 0.05) steps down cleanly inside Stage 5 rather than falling into Stage 8.
+        # Explicit neon_xhigh below 0.15 (>= 0.05) steps down cleanly inside Stage 5 under custom floors.
         exp_explicit_stepdown = explain_swarm_route(
             {
                 "action": "add",
@@ -761,6 +809,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 "model": self.models.neon_xhigh,
                 "brief": "Implement cholesky quadrature solver in src/solver.py.",
             },
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.10,
         )
@@ -812,11 +861,13 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         self.assertEqual(exp_grunt_xhigh.rule_id, "exclusivity.neon")
         self.assertEqual(exp_grunt_xhigh.overwrite_model, self.models.neon_high)
 
-        # Substantive [builder] task under exclusivity routes to neon_xhigh at 0.93 and neon_high at 0.25.
+        # Substantive [builder] task under exclusivity routes to neon_xhigh at 0.93 and neon_high at 0.25 (custom floors).
+        custom_cfg = self._custom_floor_cfg()
         build_brief = "@neon-builder [builder]\nImplement schema migration in src/migrations.py."
         exp_build_93 = explain_swarm_route(
             {"action": "add", "name": "neon-builder", "brief": build_brief},
             last_input=excl_turn,
+            cfg=custom_cfg,
             gemini_quota_override=0.93,
         )
         self.assertTrue(exp_build_93.carbon_neon_exclusive)
@@ -826,17 +877,19 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         exp_build_25 = explain_swarm_route(
             {"action": "add", "name": "neon-builder", "brief": build_brief},
             last_input=excl_turn,
+            cfg=custom_cfg,
             gemini_quota_override=0.25,
         )
         self.assertTrue(exp_build_25.carbon_neon_exclusive)
         self.assertEqual(exp_build_25.rule_id, "exclusivity.neon")
         self.assertEqual(exp_build_25.overwrite_model, self.models.neon_high)
 
-        # Tier A dyad under exclusivity stays on neon_xhigh at 0.25 and steps down at 0.10.
+        # Tier A dyad under exclusivity stays on neon_xhigh at 0.25 and steps down at 0.10 (custom floors).
         dyad_brief = "@neon-dyad [builder-dyad]\nRun full-repo call-graph audit."
         exp_dyad_25 = explain_swarm_route(
             {"action": "add", "name": "neon-dyad", "brief": dyad_brief},
             last_input=excl_turn,
+            cfg=custom_cfg,
             gemini_quota_override=0.25,
         )
         self.assertEqual(exp_dyad_25.overwrite_model, self.models.neon_xhigh)
@@ -844,6 +897,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         exp_dyad_10 = explain_swarm_route(
             {"action": "add", "name": "neon-dyad", "brief": dyad_brief},
             last_input=excl_turn,
+            cfg=custom_cfg,
             gemini_quota_override=0.10,
         )
         self.assertEqual(exp_dyad_10.overwrite_model, self.models.neon_high)
@@ -947,7 +1001,8 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                     self.assertEqual(exp_excl.rule_id, "exclusivity.neon")
                     self.assertEqual(exp_excl.overwrite_model, self.models.neon_high)
 
-        # Stage 5 symmetric step-down for _NEON_UPGRADE_TAGS at 0.05 <= q < 0.15 across sonnet_high and gpt-4o.
+        # Stage 5 symmetric step-down for _NEON_UPGRADE_TAGS at 0.05 <= q < 0.15 under custom floors.
+        custom_cfg = self._custom_floor_cfg()
         for tag in ("[builder-xhigh]", "[neon-dyad]"):
             for req_model in (self.models.sonnet_high, "gpt-4o"):
                 with self.subTest(tag=tag, req_model=req_model):
@@ -958,6 +1013,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                             "model": req_model,
                             "brief": f"@deep-worker {tag}\nRun full-repo call-graph ablation.",
                         },
+                        cfg=custom_cfg,
                         claude_quota_override=0.60,
                         gemini_quota_override=0.10,
                     )
@@ -1101,7 +1157,21 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                     self.assertEqual(exp_r3.rule_id, "carbon.prose_audit_cap_redirect")
                     self.assertEqual(exp_r3.overwrite_model, cfg.models.builder_xhigh)
 
-        # Low Gemini headroom (< 15%) prevents exhausted forensic failover from burning scarce Architect quota.
+        # Low Gemini headroom prevents exhausted forensic failover from burning scarce Architect quota
+        # (< 0.02 on default floors, < 0.15 on custom floors).
+        exp_low_gem_def = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "fable-audit",
+                "model": self.models.opus,
+                "brief": forensic_audit_brief,
+            },
+            claude_quota_override=0.0,
+            gemini_quota_override=0.01,
+        )
+        self.assertEqual(exp_low_gem_def.rule_id, "claude.exhausted_failover")
+        self.assertEqual(exp_low_gem_def.overwrite_model, self.models.neon_high)
+
         exp_low_gem = explain_swarm_route(
             {
                 "action": "add",
@@ -1109,6 +1179,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 "model": self.models.opus,
                 "brief": forensic_audit_brief,
             },
+            cfg=self._custom_floor_cfg(),
             claude_quota_override=0.0,
             gemini_quota_override=0.10,
         )
@@ -1429,6 +1500,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
     def test_remaining_horizon_hazard_routing_unlocks_expiry_harvest_and_throttles_early_burn(self) -> None:
         t0 = 1795340000.0
+        custom_cfg = self._custom_floor_cfg()
         tier_a_brief = "@kernel-dev [builder-xhigh]\nImplement vectorized kalman solver in src/solver.py."
         tier_b_brief = "@service-dev [builder]\nImplement schema migration in src/db.py."
         tier_b_untagged = "Implement schema migration in src/db.py."
@@ -1443,6 +1515,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             with self.subTest(regime="expiry_harvest", worker=name):
                 exp = explain_swarm_route(
                     {"action": "add", "name": name, "brief": brief},
+                    cfg=custom_cfg,
                     claude_quota_override=0.60,
                     gemini_quota_override=0.12,
                     gemini_reset_ts_override=t0 + 900.0,
@@ -1454,6 +1527,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         # Tier B steps down to builder_high (0.45 < 0.50), while Tier A stays on builder_xhigh (0.45 >= 0.15).
         exp_early_a = explain_swarm_route(
             {"action": "add", "name": "kernel-dev", "brief": tier_a_brief},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.45,
             gemini_reset_ts_override=t0 + 16200.0,
@@ -1465,6 +1539,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             with self.subTest(regime="early_burn", worker=name):
                 exp_early_b = explain_swarm_route(
                     {"action": "add", "name": name, "brief": brief},
+                    cfg=custom_cfg,
                     claude_quota_override=0.60,
                     gemini_quota_override=0.45,
                     gemini_reset_ts_override=t0 + 16200.0,
@@ -1475,6 +1550,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         # Mid-window neutral reference (u = 0.60 -> 3h left): exact 0.35 Tier B boundary.
         exp_mid_above = explain_swarm_route(
             {"action": "add", "name": "service-dev", "brief": tier_b_brief},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.36,
             gemini_reset_ts_override=t0 + 10800.0,
@@ -1483,6 +1559,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         self.assertEqual(exp_mid_above.overwrite_model, self.models.neon_xhigh)
         exp_mid_below = explain_swarm_route(
             {"action": "add", "name": "service-dev", "brief": tier_b_brief},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.34,
             gemini_reset_ts_override=t0 + 10800.0,
@@ -1505,6 +1582,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         )
         exp_isolated = explain_swarm_route(
             {"action": "add", "name": "service-dev", "brief": tier_b_brief},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.25,
             now=t0,
@@ -1739,6 +1817,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
     def test_stateful_worker_model_switch_escalation_stepdown_anti_self_grade_and_sharding(self) -> None:
         conv = "conv-trajectory-model"
+        custom_cfg = self._custom_floor_cfg()
 
         # 1. Mid-flight escalation: backend-dev added at Tier B, then switched to builder_xhigh at q=0.22.
         exp_add_b = explain_swarm_route(
@@ -1747,6 +1826,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 "name": "backend-dev",
                 "brief": "@backend-dev [builder]\nImplement parser.py endpoint handler.",
             },
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.22,
             conv_id=conv,
@@ -1755,6 +1835,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
         exp_esc = explain_swarm_route(
             {"action": "model", "name": "backend-dev", "model": self.models.neon_xhigh},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.22,
             conv_id=conv,
@@ -1771,6 +1852,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         # Escalation under low specialist headroom (0.10 < 0.15) steps down to builder_high; < 0.05 overflows to grunt_high.
         exp_esc_low = explain_swarm_route(
             {"action": "model", "name": "backend-dev", "model": self.models.neon_xhigh},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.10,
             conv_id=conv,
@@ -1780,6 +1862,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
         exp_esc_empty = explain_swarm_route(
             {"action": "model", "name": "backend-dev", "model": self.models.neon_xhigh},
+            cfg=custom_cfg,
             claude_quota_override=0.60,
             gemini_quota_override=0.02,
             conv_id=conv,

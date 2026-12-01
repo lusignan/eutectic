@@ -1,12 +1,21 @@
 """Multi-harness wire protocol adapter for Google Antigravity and Claude Code."""
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 from typing import Any
 
 from .alloy import RouteExplanation, explain_swarm_route, is_swarm_control_tool
 from .config import RouterConfig
-from .guards import check_worker_edit_trajectory, handle_edit
+from .guards import (
+    check_worker_context_horizon,
+    check_worker_edit_trajectory,
+    handle_edit,
+    handle_read_or_executor_op,
+    infer_claude_last_user_input,
+    is_swarm_or_kernel_transcript,
+)
 from .quota import QUOTA_ERROR_MARKERS, handle_post_tool_use
 from .text import BYPASS_TURN_FLAGS, INLINE_EDIT_TURN_FLAGS, extract_turn_flags
 
@@ -16,6 +25,61 @@ CLAUDE_CODE_EDIT_TOOLS: frozenset[str] = frozenset({
     "Write",
     "NotebookEdit",
 })
+
+CLAUDE_CODE_READ_TOOLS: frozenset[str] = frozenset({
+    "Read",
+    "Grep",
+    "Glob",
+})
+
+
+def infer_transcript_model(transcript_path: str) -> str:
+    """Infer the newest non-synthetic model string from the tail of a JSONL transcript."""
+    if not transcript_path:
+        return ""
+    p = Path(transcript_path).expanduser()
+    full_p = p.with_name("transcript_full.jsonl")
+    target = full_p if full_p.is_file() else p
+    if not target.is_file():
+        return ""
+    try:
+        size = target.stat().st_size
+        if size <= 0:
+            return ""
+        with target.open("rb") as fh:
+            for window in (32_768, 524_288):
+                offset = max(0, size - window)
+                fh.seek(offset)
+                chunk = fh.read(size - offset).decode("utf-8", errors="ignore")
+                lines = chunk.splitlines()
+                if offset > 0 and lines:
+                    lines = lines[1:]
+                for line in reversed(lines):
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    raw_msg = obj.get("message")
+                    msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
+                    for candidate in (
+                        msg.get("model"),
+                        obj.get("model"),
+                        obj.get("modelName"),
+                        obj.get("model_name"),
+                    ):
+                        if isinstance(candidate, str):
+                            norm = candidate.strip().lower()
+                            if norm and norm != "<synthetic>":
+                                return norm
+                if offset == 0:
+                    break
+    except OSError:
+        return ""
+    return ""
 
 
 def detect_harness(payload: dict[str, Any], harness_override: str = "auto") -> str:
@@ -111,6 +175,8 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
         return {}
 
     last_input = str(payload.get("last_user_input") or "")
+    if not last_input and transcript_path:
+        last_input = infer_claude_last_user_input(transcript_path)
     turn_flags = extract_turn_flags(last_input)
     if turn_flags & BYPASS_TURN_FLAGS:
         return {}
@@ -165,17 +231,36 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
         )
         return format_claude_code_pre_tool_output(exp, tool_input)
 
-    # Case C: Inline file edits (Architect parent edit cap + lower-tier worker failure-streak guard)
+    # Case C: Inline file edits (worker 50-turn horizon cap + failure-streak guard + Architect parent edit cap)
     if tool_name in CLAUDE_CODE_EDIT_TOOLS:
         if turn_flags & INLINE_EDIT_TURN_FLAGS:
             return {}
-        parent_model = str(payload.get("model") or os.environ.get("CLAUDE_MODEL") or "").strip().lower()
+        parent_model = (
+            str(payload.get("model") or os.environ.get("CLAUDE_MODEL") or "").strip().lower()
+            or infer_transcript_model(transcript_path)
+        )
         target = str(
             tool_input.get("file_path")
             or tool_input.get("notebook_path")
             or tool_input.get("Path")
             or ""
         )
+        horizon_deny = check_worker_context_horizon(
+            {"Path": target},
+            last_input,
+            transcript_path,
+            cfg,
+        )
+        if horizon_deny is not None:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": str(
+                        horizon_deny.get("reason") or "Worker context horizon reached."
+                    ),
+                }
+            }
         if not _is_claude_code_architect_parent(parent_model, cfg):
             traj_deny = check_worker_edit_trajectory(
                 {"Path": target},
@@ -212,6 +297,44 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
                     ),
                 }
             }
+        return {}
+
+    # Case D: Heavy Architect parent reads (scout offload guard)
+    if tool_name in CLAUDE_CODE_READ_TOOLS:
+        parent_model = (
+            str(payload.get("model") or os.environ.get("CLAUDE_MODEL") or "").strip().lower()
+            or infer_transcript_model(transcript_path)
+        )
+        if _is_claude_code_architect_parent(parent_model, cfg) and not is_swarm_or_kernel_transcript(
+            transcript_path
+        ):
+            target = str(
+                tool_input.get("file_path")
+                or tool_input.get("path")
+                or tool_input.get("pattern")
+                or tool_input.get("Path")
+                or tool_input.get("SearchPath")
+                or ""
+            )
+            res = handle_read_or_executor_op(
+                {"Path": target},
+                "gemini-4-carbon-high",
+                conv_id or "default",
+                last_input,
+                transcript_path,
+                cfg,
+                tool_name="read_file",
+            )
+            if res.get("decision") == "deny":
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": str(
+                            res.get("reason") or "Heavy parent read budget reached."
+                        ),
+                    }
+                }
         return {}
 
     return {}

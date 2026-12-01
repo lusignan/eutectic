@@ -803,7 +803,22 @@ class TestQuotaStateMachine(RouterTestBase):
             self.assertEqual(exp_healthy_gem.overwrite_model, RouterConfig.default().models.neon_xhigh)
 
     def test_remaining_horizon_floor_modulation_expiry_replenishment_and_isolation(self) -> None:
-        cfg = RouterConfig.default()
+        from dataclasses import replace as dc_replace
+
+        default_cfg = RouterConfig.default()
+        self.assertEqual(
+            effective_builder_xhigh_floors(default_cfg, gemini_quota_override=0.50, now=1795340000.0),
+            (0.02, 0.02),
+        )
+        cfg = dc_replace(
+            default_cfg,
+            thresholds=dc_replace(
+                default_cfg.thresholds,
+                gemini_min_fallback_quota=0.05,
+                gemini_healthy_specialist_quota=0.15,
+                gemini_neon_xhigh_floor=0.35,
+            ),
+        )
         t0 = 1795340000.0
         rolling = cfg.thresholds.quota_rolling_window_seconds
         weekly = cfg.thresholds.quota_weekly_window_seconds
@@ -952,8 +967,6 @@ class TestQuotaStateMachine(RouterTestBase):
         self.assertAlmostEqual(refreshed["snapshot"]["gemini_window_seconds"], rolling)
 
         # Custom Thresholds invariant: f_min <= spec_floor <= sub_floor with zero static/active discontinuity.
-        from dataclasses import replace as dc_replace
-
         cfg_low_sub = dc_replace(
             cfg,
             thresholds=dc_replace(

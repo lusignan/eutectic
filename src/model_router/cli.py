@@ -1,4 +1,4 @@
-"""Cross-harness hook dispatcher and CLI (--explain, --replay, --refresh-quota) for Model Router."""
+"""Cross-harness hook dispatcher and CLI (--explain, --replay, --audit-packet, --refresh-quota)."""
 from __future__ import annotations
 
 import json
@@ -10,13 +10,34 @@ from typing import TYPE_CHECKING, Any
 from .adapters import detect_harness, format_claude_code_pre_tool_output, handle_claude_code_payload
 from .alloy import ALLOW, RouteExplanation, explain_swarm_route, handle_swarm, is_swarm_control_tool
 from .config import MODEL_PRESETS, RouterConfig, load_config
-from .guards import EDIT_TOOLS, handle_edit, handle_subagent, handle_workflow
+from .guards import (
+    EDIT_TOOLS,
+    EXECUTOR_OP_TOOLS,
+    handle_edit,
+    handle_read_or_executor_op,
+    handle_schedule,
+    handle_subagent,
+    handle_workflow,
+)
 from .quota import handle_post_tool_use, refresh_quota_snapshot
-from .replay import format_replay_report, replay_transcripts
 from .text import BYPASS_TURN_FLAGS, INLINE_EDIT_TURN_FLAGS, extract_turn_flags
 
 if TYPE_CHECKING:
     import argparse
+
+
+_ANTIGRAVITY_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "decision",
+    "reason",
+    "overwrite",
+})
+
+
+def _sanitize_antigravity_response(resp: dict[str, Any]) -> dict[str, Any]:
+    """Strip any non-protojson top-level keys from an Antigravity PreToolUse hook response."""
+    if set(resp.keys()).issubset(_ANTIGRAVITY_ALLOWED_KEYS):
+        return resp
+    return {k: v for k, v in resp.items() if k in _ANTIGRAVITY_ALLOWED_KEYS}
 
 
 def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> dict[str, Any]:
@@ -47,16 +68,41 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
     transcript_path = str(payload.get("transcriptPath") or "")
     conv_id = str(payload.get("conversationId") or "")
     if is_swarm_control_tool(tool_name):
-        return handle_swarm(raw_args, last_input, transcript_path, conf, conv_id=conv_id)
+        return _sanitize_antigravity_response(
+            handle_swarm(raw_args, last_input, transcript_path, conf, conv_id=conv_id)
+        )
     if tool_name == "invoke_subagent":
-        return handle_subagent(raw_args, model_name, conf, transcript_path)
+        return _sanitize_antigravity_response(
+            handle_subagent(raw_args, model_name, conf, transcript_path)
+        )
     if tool_name == "run_workflow":
-        return handle_workflow(raw_args, model_name, conf, transcript_path)
+        return _sanitize_antigravity_response(
+            handle_workflow(raw_args, model_name, conf, transcript_path)
+        )
+    if tool_name == "schedule":
+        return _sanitize_antigravity_response(
+            handle_schedule(raw_args, model_name, last_input, transcript_path, conf)
+        )
     if tool_name in EDIT_TOOLS:
         if turn_flags & INLINE_EDIT_TURN_FLAGS:
             return ALLOW
         edit_conv_id = str(payload.get("conversationId") or "default")
-        return handle_edit(raw_args, model_name, edit_conv_id, last_input, transcript_path, conf)
+        return _sanitize_antigravity_response(
+            handle_edit(raw_args, model_name, edit_conv_id, last_input, transcript_path, conf)
+        )
+    if tool_name in EXECUTOR_OP_TOOLS:
+        op_conv_id = str(payload.get("conversationId") or "default")
+        return _sanitize_antigravity_response(
+            handle_read_or_executor_op(
+                raw_args,
+                model_name,
+                op_conv_id,
+                last_input,
+                transcript_path,
+                conf,
+                tool_name=tool_name,
+            )
+        )
     return ALLOW
 
 
@@ -137,6 +183,36 @@ def _build_explain_parser() -> argparse.ArgumentParser:
         help="Read-only historical replay of a JSONL transcript file or directory.",
     )
     parser.add_argument(
+        "--audit-packet",
+        action="store_true",
+        help="Generate a clean-room Stage 4 audit packet (git diff, changed AST symbols, optional verification).",
+    )
+    parser.add_argument(
+        "--base",
+        default="HEAD",
+        metavar="REF",
+        help="Base git ref for --audit-packet (default: HEAD).",
+    )
+    parser.add_argument(
+        "--spec",
+        default="",
+        metavar="PATH",
+        help="Optional locked spec file path for --audit-packet.",
+    )
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=24_000,
+        metavar="N",
+        help="Maximum unified diff characters for --audit-packet (default: 24000).",
+    )
+    parser.add_argument(
+        "--verify-cmd",
+        default="",
+        metavar="CMD",
+        help="Optional deterministic verification command to execute for --audit-packet.",
+    )
+    parser.add_argument(
         "--max-files",
         type=int,
         default=500,
@@ -145,7 +221,7 @@ def _build_explain_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output for --replay.",
+        help="Emit machine-readable JSON output for --replay or --audit-packet.",
     )
     parser.add_argument(
         "--preset",
@@ -181,10 +257,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     has_replay = any(a == "--replay" or a.startswith("--replay=") for a in args_list)
-    if has_replay or "--explain" in args_list or "-h" in args_list or "--help" in args_list:
+    has_audit_packet = "--audit-packet" in args_list
+    if (
+        has_replay
+        or has_audit_packet
+        or "--explain" in args_list
+        or "-h" in args_list
+        or "--help" in args_list
+    ):
         parser = _build_explain_parser()
         parsed = parser.parse_args(args_list)
+        if parsed.audit_packet:
+            from .audit_packet import build_audit_packet, format_audit_packet
+
+            packet = build_audit_packet(
+                cwd=parsed.cwd,
+                base_ref=parsed.base,
+                spec_path=parsed.spec,
+                max_diff_chars=parsed.max_chars,
+                verify_cmd=parsed.verify_cmd,
+            )
+            if parsed.json:
+                print(json.dumps(packet.to_dict(), indent=2))
+            else:
+                print(format_audit_packet(packet))
+            return 1 if packet.verify_passed is False else 0
         if parsed.replay:
+            from .replay import format_replay_report, replay_transcripts
+
             target = Path(parsed.replay).expanduser()
             if not target.exists():
                 print(f"model-router: replay path does not exist: {parsed.replay}", file=sys.stderr)

@@ -481,7 +481,7 @@ class TestGuardsAndCli(RouterTestBase):
                     self.assertEqual(res, {"decision": "allow"})
 
     def test_cross_platform_state_paths_respect_plugin_data_and_env_overrides(self) -> None:
-        self.assertEqual(__version__, "0.2.2")
+        self.assertEqual(__version__, "0.2.3")
         plugin_dir = self.tmp_dir / "plugin_data"
         with mock.patch.dict(
             os.environ,
@@ -503,8 +503,16 @@ class TestGuardsAndCli(RouterTestBase):
             self.assertEqual(worker_roster_state_path(), plugin_dir / "worker_roster.json")
 
     def test_worker_edit_trajectory_failure_streak_guard_and_resets(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        self.assertEqual(RouterConfig.default().thresholds.max_worker_test_failures, 1)
+        cfg3 = dc_replace(
+            RouterConfig.default(),
+            thresholds=dc_replace(RouterConfig.default().thresholds, max_worker_test_failures=3),
+        )
+
         # 1. Antigravity lower-tier workers (gemini-4-neon-high & claude-sonnet-5-5-high)
-        # denied after 3 consecutive failed pytest/mypy runs; resets on post_message, pass, or @mention.
+        # denied after 1 failure under default threshold, or after 3 failures under custom max_worker_test_failures=3.
         def _agy_fail_pair(step_base: int, cmd: str, output: str) -> list[str]:
             return [
                 json.dumps(
@@ -533,15 +541,34 @@ class TestGuardsAndCli(RouterTestBase):
         header = json.dumps(
             {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "<swarm_worker> @worker [builder-high]"}
         )
-        two_fails = [
+        one_fail = [
             header,
             *_agy_fail_pair(1, "pytest -q tests/test_parser.py", "Command exited with code 1\n=== 2 failed ==="),
-            *_agy_fail_pair(3, "mypy --strict src", "Exit code: 1\nsrc/parser.py:12: error"),
         ]
         self.transcript_path.write_text(header + "\n", encoding="utf-8")
+        self.transcript_full_path.write_text("\n".join(one_fail) + "\n", encoding="utf-8")
+
+        # Default max_worker_test_failures=1 denies immediately on the 1st failure.
+        res_first_fail = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": "gemini-4-neon-high",
+                "conversationId": "w-traj-default",
+                "transcriptPath": str(self.transcript_path),
+                "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
+            }
+        )
+        self.assertEqual(res_first_fail["decision"], "deny")
+        self.assertTrue(set(res_first_fail.keys()).issubset({"decision", "reason", "overwrite"}))
+        self.assertIn("[trajectory.escalate_to_xhigh]", res_first_fail["reason"])
+
+        two_fails = [
+            *one_fail,
+            *_agy_fail_pair(3, "mypy --strict src", "Exit code: 1\nsrc/parser.py:12: error"),
+        ]
         self.transcript_full_path.write_text("\n".join(two_fails) + "\n", encoding="utf-8")
 
-        # 2 consecutive failures -> still allowed.
+        # 2 consecutive failures -> still allowed under custom max_worker_test_failures=3.
         for worker_model in ("gemini-4-neon-high", "claude-sonnet-5-5-high"):
             res_ok = decide(
                 {
@@ -550,7 +577,8 @@ class TestGuardsAndCli(RouterTestBase):
                     "conversationId": "w-traj",
                     "transcriptPath": str(self.transcript_path),
                     "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
-                }
+                },
+                cfg=cfg3,
             )
             self.assertEqual(res_ok, {"decision": "allow"})
 
@@ -570,10 +598,12 @@ class TestGuardsAndCli(RouterTestBase):
                         "conversationId": "w-traj",
                         "transcriptPath": str(self.transcript_path),
                         "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/parser.py"}},
-                    }
+                    },
+                    cfg=cfg3,
                 )
                 self.assertEqual(res_deny["decision"], "deny")
-                self.assertEqual(res_deny["rule_id"], "trajectory.escalate_to_xhigh")
+                self.assertTrue(set(res_deny.keys()).issubset({"decision", "reason", "overwrite"}))
+                self.assertIn("[trajectory.escalate_to_xhigh]", res_deny["reason"])
                 self.assertIn("3 consecutive", res_deny["reason"])
                 self.assertIn(self.models.neon_xhigh, res_deny["reason"])
 
@@ -812,7 +842,8 @@ class TestGuardsAndCli(RouterTestBase):
             }
         )
         self.assertEqual(res_batch_deny["decision"], "deny")
-        self.assertEqual(res_batch_deny["rule_id"], "trajectory.escalate_to_xhigh")
+        self.assertTrue(set(res_batch_deny.keys()).issubset({"decision", "reason", "overwrite"}))
+        self.assertIn("[trajectory.escalate_to_xhigh]", res_batch_deny["reason"])
 
         # Batched [mypy (pass), pytest (fail)] resets on mypy pass then counts pytest fail (=1);
         # two additional failed pytest turns push consecutive_failures to 3 -> deny.
@@ -862,7 +893,8 @@ class TestGuardsAndCli(RouterTestBase):
             }
         )
         self.assertEqual(res_dual_deny["decision"], "deny")
-        self.assertEqual(res_dual_deny["rule_id"], "trajectory.escalate_to_xhigh")
+        self.assertTrue(set(res_dual_deny.keys()).issubset({"decision", "reason", "overwrite"}))
+        self.assertIn("[trajectory.escalate_to_xhigh]", res_dual_deny["reason"])
 
         # 4. Claude Code user turn carrying tool_result + <system-reminder> text with "@" must NOT reset streak.
         cc_sys_rem_rows = [
@@ -1070,7 +1102,10 @@ class TestGuardsAndCli(RouterTestBase):
         self.assertEqual(loaded_ws.config_warnings, ())
         self.assertEqual(loaded_ws.thresholds.max_inline_doc_edits, 10)
         self.assertEqual(loaded_ws.thresholds.max_inline_doc_batches, 2)
-        self.assertAlmostEqual(loaded_ws.thresholds.gemini_neon_xhigh_floor, 0.35)
+        self.assertEqual(loaded_ws.thresholds.max_worker_test_failures, 1)
+        self.assertEqual(loaded_ws.thresholds.max_worker_turns, 50)
+        self.assertEqual(loaded_ws.thresholds.scout_offload_transcript_bytes, 250_000)
+        self.assertAlmostEqual(loaded_ws.thresholds.gemini_neon_xhigh_floor, 0.02)
 
         mp_example = REPO_ROOT / "examples" / "multi-provider.example.json"
         with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(mp_example)}):

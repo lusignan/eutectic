@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .adapters import CLAUDE_CODE_EDIT_TOOLS, _is_claude_code_architect_parent
+from .adapters import CLAUDE_CODE_EDIT_TOOLS, CLAUDE_CODE_READ_TOOLS, _is_claude_code_architect_parent
 from .alloy import (
     RouteExplanation,
     _evaluate_swarm_route,
@@ -22,13 +22,18 @@ from .guards import (
     _VERIFY_FAIL_RE,
     DOC_EXTENSIONS,
     EDIT_TOOLS,
+    EXECUTOR_OP_TOOLS,
+    READ_TOOLS,
     _extract_cmd_from_args,
     _flatten_content_text,
+    _is_architect_or_gemini_parent,
     _is_command_tool,
     _is_post_message_tool,
+    handle_schedule,
     handle_subagent,
     handle_workflow,
     is_gemini_parent,
+    is_parent_executor,
 )
 from .quota import (
     QUOTA_ERROR_MARKERS,
@@ -36,7 +41,13 @@ from .quota import (
     parse_pct_fraction,
     parse_reset_timestamp,
 )
-from .text import BYPASS_TURN_FLAGS, INLINE_EDIT_TURN_FLAGS, extract_turn_flags
+from .text import (
+    BYPASS_TURN_FLAGS,
+    INLINE_EDIT_TURN_FLAGS,
+    LONG_WORKER_OVERRIDE_FLAGS,
+    PARENT_READ_OVERRIDE_FLAGS,
+    extract_turn_flags,
+)
 
 _SKIP_DIRS: frozenset[str] = frozenset({".git", "__pycache__", "node_modules"})
 
@@ -65,6 +76,7 @@ _CLEAN_ROOM_BLOCK_RULES: frozenset[str] = frozenset({
     "audit.clean_room_fork_denied",
     "audit.clean_room_rationale_denied",
     "audit.model_switch_self_grade_denied",
+    "audit.unverified_red_build_denied",
 })
 
 _HAZARD_KEYS: tuple[str, ...] = (
@@ -75,6 +87,11 @@ _HAZARD_KEYS: tuple[str, ...] = (
     "unmanaged_workflow_blocks",
     "parent_inline_edit_cap_blocks",
     "worker_failure_streak_escalations",
+    "polling_monitor_blocks",
+    "parent_scout_offload_blocks",
+    "parent_executor_drift_blocks",
+    "polling_schedule_blocks",
+    "worker_horizon_cap_blocks",
 )
 
 
@@ -404,6 +421,7 @@ def _classify_role_slot(exp: RouteExplanation, conf: RouterConfig) -> str:
         "neon.tag_high_quota_saver",
         "neon.xhigh_quota_stepdown",
         "neon.explicit_high",
+        "scout.tag_high",
     ) and eff_low == bh:
         return "builder_high"
     if rid in (
@@ -537,6 +555,8 @@ class _ReplayAccumulator:
             self.prevented_hazards["prose_audit_cap_overflows"] += 1
         elif exp.rule_id in _CLEAN_ROOM_BLOCK_RULES:
             self.prevented_hazards["clean_room_audit_blocks"] += 1
+        elif exp.rule_id == "swarm.polling_monitor_denied":
+            self.prevented_hazards["polling_monitor_blocks"] += 1
 
         if (
             exp.decision == "allow"
@@ -591,17 +611,109 @@ def _replay_single_file(
     code_batches: list[str] = []
     doc_count = 0
     doc_batches: list[str] = []
+    read_count = 0
+    read_batches: list[str] = []
+    exec_count = 0
+    exec_batches: list[str] = []
 
+    worker_turns = 0
+    worker_allow_long = False
     consecutive_failures = 0
     pending_claude_verify_ids: set[str] = set()
     pending_agy_calls: deque[tuple[str, bool]] = deque()
 
     def _reset_turn_edits() -> None:
         nonlocal code_count, code_batches, doc_count, doc_batches
+        nonlocal read_count, read_batches, exec_count, exec_batches
         code_count = 0
         code_batches = []
         doc_count = 0
         doc_batches = []
+        read_count = 0
+        read_batches = []
+        exec_count = 0
+        exec_batches = []
+
+    def _simulate_read_or_executor_op(
+        op_args: dict[str, Any],
+        tname: str,
+        conf: RouterConfig,
+        *,
+        is_claude_code: bool,
+        is_worker_flag: bool,
+    ) -> None:
+        nonlocal read_count, read_batches, exec_count, exec_batches
+
+        turn_flags = extract_turn_flags(last_user_input)
+        if turn_flags & (BYPASS_TURN_FLAGS | INLINE_EDIT_TURN_FLAGS | PARENT_READ_OVERRIDE_FLAGS):
+            return
+        if is_worker_flag:
+            return
+        th = conf.thresholds
+        if th.scout_offload_transcript_bytes <= 0 or transcript_bytes_so_far < th.scout_offload_transcript_bytes:
+            return
+
+        target_path = str(
+            op_args.get("Path")
+            or op_args.get("TargetFile")
+            or op_args.get("SearchPath")
+            or op_args.get("DirectoryPath")
+            or op_args.get("file_path")
+            or op_args.get("path")
+            or op_args.get("pattern")
+            or ""
+        )
+        normalized_target = target_path.replace("\\", "/")
+        if any(seg in normalized_target for seg in ("/.gemini/", "/brain/", "/.claude/", "/.agents/")):
+            return
+
+        batch_id = f"b{batch_idx}"
+        if is_claude_code:
+            if not _is_claude_code_architect_parent(active_model_name, conf):
+                return
+            if th.max_parent_reads_heavy <= 0 or th.max_parent_read_batches_heavy <= 0:
+                return
+            new_count = read_count + 1
+            new_batches = [*read_batches, batch_id] if batch_id not in read_batches else read_batches
+            if new_count <= th.max_parent_reads_heavy and len(new_batches) <= th.max_parent_read_batches_heavy:
+                read_count = new_count
+                read_batches = new_batches
+            else:
+                acc.prevented_hazards["parent_scout_offload_blocks"] += 1
+                acc.rule_counts["parent.scout_offload_required"] = (
+                    acc.rule_counts.get("parent.scout_offload_required", 0) + 1
+                )
+            return
+
+        is_exec = is_parent_executor(active_model_name, conf)
+        if is_exec and tname in EXECUTOR_OP_TOOLS:
+            if th.max_executor_ops_heavy <= 0 or th.max_executor_ops_batches_heavy <= 0:
+                return
+            new_count = exec_count + 1
+            new_batches = [*exec_batches, batch_id] if batch_id not in exec_batches else exec_batches
+            if new_count <= th.max_executor_ops_heavy and len(new_batches) <= th.max_executor_ops_batches_heavy:
+                exec_count = new_count
+                exec_batches = new_batches
+            else:
+                acc.prevented_hazards["parent_executor_drift_blocks"] += 1
+                acc.rule_counts["executor.parent_drift_denied"] = (
+                    acc.rule_counts.get("executor.parent_drift_denied", 0) + 1
+                )
+            return
+
+        if not is_exec and tname in READ_TOOLS and _is_architect_or_gemini_parent(active_model_name, conf):
+            if th.max_parent_reads_heavy <= 0 or th.max_parent_read_batches_heavy <= 0:
+                return
+            new_count = read_count + 1
+            new_batches = [*read_batches, batch_id] if batch_id not in read_batches else read_batches
+            if new_count <= th.max_parent_reads_heavy and len(new_batches) <= th.max_parent_read_batches_heavy:
+                read_count = new_count
+                read_batches = new_batches
+            else:
+                acc.prevented_hazards["parent_scout_offload_blocks"] += 1
+                acc.rule_counts["parent.scout_offload_required"] = (
+                    acc.rule_counts.get("parent.scout_offload_required", 0) + 1
+                )
 
     def _simulate_edit(
         edit_args: dict[str, Any],
@@ -623,6 +735,18 @@ def _replay_single_file(
             return
 
         if is_worker_flag:
+            max_turns = conf.thresholds.max_worker_turns
+            if (
+                max_turns > 0
+                and worker_turns >= max_turns
+                and not worker_allow_long
+                and not (turn_flags & LONG_WORKER_OVERRIDE_FLAGS)
+            ):
+                acc.prevented_hazards["worker_horizon_cap_blocks"] += 1
+                acc.rule_counts["worker.context_horizon_exceeded"] = (
+                    acc.rule_counts.get("worker.context_horizon_exceeded", 0) + 1
+                )
+                return
             max_fails = conf.thresholds.max_worker_test_failures
             m_low = active_model_name.strip().lower()
             if (
@@ -766,6 +890,10 @@ def _replay_single_file(
                     if isinstance(content, str):
                         last_user_input = content
                         _reset_turn_edits()
+                        if "@" in content or worker_turns == 0:
+                            worker_allow_long = bool(
+                                extract_turn_flags(content) & LONG_WORKER_OVERRIDE_FLAGS
+                            )
                         if "@" in content:
                             consecutive_failures = 0
                             pending_claude_verify_ids.clear()
@@ -800,11 +928,17 @@ def _replay_single_file(
                         if not has_tool_result and prompt_parts:
                             last_user_input = "\n".join(prompt_parts)
                             _reset_turn_edits()
+                            if "@" in last_user_input or worker_turns == 0:
+                                worker_allow_long = bool(
+                                    extract_turn_flags(last_user_input) & LONG_WORKER_OVERRIDE_FLAGS
+                                )
                     continue
 
                 # Claude Code assistant rows
                 if role == "assistant" or row_type == "assistant":
                     batch_idx += 1
+                    if is_worker:
+                        worker_turns += 1
                     content = msg.get("content")
                     if isinstance(content, list):
                         for blk in content:
@@ -872,6 +1006,14 @@ def _replay_single_file(
                                     is_claude_code=True,
                                     is_worker_flag=is_worker,
                                 )
+                            elif tname in CLAUDE_CODE_READ_TOOLS:
+                                _simulate_read_or_executor_op(
+                                    parsed_in,
+                                    tname,
+                                    cc_cfg,
+                                    is_claude_code=True,
+                                    is_worker_flag=is_worker,
+                                )
                     continue
 
                 # Antigravity USER_INPUT
@@ -880,9 +1022,16 @@ def _replay_single_file(
                     last_user_input = txt
                     _reset_turn_edits()
                     if "@" in txt:
+                        worker_allow_long = bool(
+                            extract_turn_flags(txt) & LONG_WORKER_OVERRIDE_FLAGS
+                        )
                         consecutive_failures = 0
                         pending_agy_calls.clear()
                         pending_claude_verify_ids.clear()
+                    elif worker_turns == 0 and (
+                        extract_turn_flags(txt) & LONG_WORKER_OVERRIDE_FLAGS
+                    ):
+                        worker_allow_long = True
                     continue
 
                 # Antigravity SYSTEM_MESSAGE
@@ -890,9 +1039,16 @@ def _replay_single_file(
                     txt = _flatten_content_text(obj.get("content"))
                     qstate.ingest_system_quota_error(obj, txt, last_ts)
                     if "@" in txt:
+                        worker_allow_long = bool(
+                            extract_turn_flags(txt) & LONG_WORKER_OVERRIDE_FLAGS
+                        )
                         consecutive_failures = 0
                         pending_agy_calls.clear()
                         pending_claude_verify_ids.clear()
+                    elif worker_turns == 0 and (
+                        extract_turn_flags(txt) & LONG_WORKER_OVERRIDE_FLAGS
+                    ):
+                        worker_allow_long = True
                     continue
 
                 # Antigravity POST_MESSAGE
@@ -905,6 +1061,8 @@ def _replay_single_file(
                 if row_type_upper in ("PLANNER_RESPONSE", "TOOL_CALL"):
                     if row_type_upper == "PLANNER_RESPONSE":
                         batch_idx += 1
+                        if is_worker:
+                            worker_turns += 1
                         pending_agy_calls.clear()
                     raw_calls = obj.get("tool_calls") or obj.get("toolCalls")
                     calls: list[Any]
@@ -963,11 +1121,29 @@ def _replay_single_file(
                                 wf_res = handle_workflow(parsed_a, active_model_name, agy_cfg, "")
                                 if wf_res.get("decision") == "deny":
                                     acc.prevented_hazards["unmanaged_workflow_blocks"] += 1
+                        elif tname == "schedule":
+                            if not (turn_flags & BYPASS_TURN_FLAGS):
+                                sch_res = handle_schedule(
+                                    parsed_a, active_model_name, last_user_input, "", agy_cfg
+                                )
+                                if sch_res.get("decision") == "deny":
+                                    acc.prevented_hazards["polling_schedule_blocks"] += 1
+                                    acc.rule_counts["executor.polling_schedule_denied"] = (
+                                        acc.rule_counts.get("executor.polling_schedule_denied", 0) + 1
+                                    )
                         elif tname in EDIT_TOOLS:
                             target = str(parsed_a.get("Path") or parsed_a.get("TargetFile") or "")
                             _simulate_edit(
                                 parsed_a,
                                 target,
+                                agy_cfg,
+                                is_claude_code=False,
+                                is_worker_flag=is_worker,
+                            )
+                        elif tname in EXECUTOR_OP_TOOLS:
+                            _simulate_read_or_executor_op(
+                                parsed_a,
+                                tname,
                                 agy_cfg,
                                 is_claude_code=False,
                                 is_worker_flag=is_worker,

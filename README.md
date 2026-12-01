@@ -121,6 +121,13 @@ model-router --replay ~/.claude/projects --max-files 100
 model-router --replay ~/.gemini/antigravity/brain --preset antigravity --json
 ```
 
+Or generate a clean-room Stage 4 audit packet (changed files, AST-extracted Python symbols, bounded unified diff, locked spec excerpt, and optional verification output with zero Builder narrative rationale):
+
+```bash
+model-router --audit-packet --base HEAD --spec docs/spec.md \
+  --verify-cmd "python3 -m unittest discover -s tests -q"
+```
+
 ### 3. Register in Claude Code (`.claude/settings.json` + Optional `.agents/model-router.json`)
 
 Register the hook command in `.claude/settings.json` (complete template in [`examples/claude-code-settings.example.json`](examples/claude-code-settings.example.json); `.*swarm.*` covers optional MCP swarm servers while `swarm_wait` is ignored):
@@ -130,7 +137,7 @@ Register the hook command in `.claude/settings.json` (complete template in [`exa
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|.*swarm.*",
+        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|Read|Grep|Glob|.*swarm.*",
         "hooks": [
           {
             "type": "command",
@@ -181,14 +188,14 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 HTTP proxy routers (`LiteLLM`, `RouteLLM`) and `model-router` operate at different, composable layers of the stack: proxy routers dispatch individual API prompts for cost or latency, whereas `model-router` runs inside the agent harness at `PreToolUse`/`PostToolUse` boundaries to govern subagent lifecycle roles, rolling and weekly quota windows, and root edit budgets at `0` LLM tokens. Like metallurgy, which alloys distinct base metals so complementary strengths offset individual failure modes, `model-router`'s policy engine ([`src/model_router/alloy.py`](src/model_router/alloy.py)) binds separate model profiles to asymmetric lifecycle roles:
 
 - **Cross-family vs. single-family role separation:** Multi-provider presets (`antigravity`, `multi-provider`, and custom cross-vendor configs) route architecture/adversarial review, core implementation, and fast verification across distinct model families so no model grades its own work and **blind spots are less correlated**. Bidirectional `Builder != Auditor` anti-self-grading and clean-room Stage 4 isolation enforce this across every regime: `[cross-audit]`/`[triad-audit]` routes audits to the third-family `forensic` reviewer when healthy (falling back to `architect` on exhaustion), Stage 4 audit dispatches block `fork`/`resume` (`audit.clean_room_fork_denied`) and embedded Builder narrative rationales (`audit.clean_room_rationale_denied`), `swarm(action="model")` blocks in-place Builder/Grunt -> Auditor switches (`audit.model_switch_self_grade_denied`), exhausted third-party auditors fail over to `architect` instead of `builder_*`, and `max_prose_audit_rounds` overflows to `forensic` when healthy and distinct from `architect`. The single-provider `claude-code` preset tiers roles across `opus`, `sonnet`, and `haiku`; both `architect` and `forensic` map to `opus` unless paired with an external reviewer in `.agents/model-router.json`.
-- **Semantic role slots & closed-loop escalation (`ModelPool` & `guards.py`):** Every rule resolves against abstract role slots (`architect`, `builder_xhigh`, `grunt_low`, and peers) decoupled from hardcoded vendor strings, switchable via `"preset"` in `.agents/model-router.json` or `--preset` on the CLI. Header routing supports vendor-neutral worker tags (`[architect]`, `[builder]`, `[cross-audit]`, `[triad-audit]`, `[grunt]`, `[forensic]`), clean-room audit escape hatches (`[allow-fork]`, `[allow-rationale]`), and scoped turn flags (`[allow-inline]` for inline edit caps only, `[bypass-router]` for full router bypass, `[primary-exhausted]`, `[architect-builder-only]`) alongside legacy aliases. Remaining-horizon `resetTime` hazard floors (`effective_builder_xhigh_floors`) dynamically adjust `builder_xhigh` conservation across rolling/weekly windows, while `check_worker_edit_trajectory` stops blind edit retries after `max_worker_test_failures` (`3`) consecutive test/build failures (`trajectory.escalate_to_xhigh`) so lower-tier workers can escalate cleanly via stateful `swarm(action="model")` (`swarm.model_escalation` / `swarm.model_stepdown`).
+- **Semantic role slots & closed-loop escalation (`ModelPool`, `guards.py`, & `audit_packet.py`):** Every rule resolves against abstract role slots (`architect`, `builder_xhigh`, `builder_high`, `grunt_low`, and peers) decoupled from hardcoded vendor strings, switchable via `"preset"` in `.agents/model-router.json` or `--preset` on the CLI. Header routing supports vendor-neutral worker tags (`[architect]`, `[builder]`, `[scout]`, `[cross-audit]`, `[triad-audit]`, `[grunt]`, `[forensic]`), clean-room audit escape hatches (`[allow-fork]`, `[allow-rationale]`, `[allow-red-audit]`), and scoped turn flags (`[allow-inline]`, `[allow-parent-reads]`, `[allow-long-worker]`, `[allow-monitor]`, `[allow-schedule]`, `[bypass-router]`, `[primary-exhausted]`, `[architect-builder-only]`) alongside legacy aliases. Remaining-horizon `resetTime` hazard floors (`effective_builder_xhigh_floors`, defaulting to `0.02` floors for full headroom harvesting while supporting custom conservative floors) and Pareto-efficiency guards cap heavy (`>= 250 KB`) parent reads (`parent.scout_offload_required` -> `[scout]`), heavy Executor drift (`executor.parent_drift_denied`), standing polling monitors (`swarm.polling_monitor_denied`), polling schedules (`executor.polling_schedule_denied`), worker 50-turn context horizons (`worker.context_horizon_exceeded`), red-build audits (`audit.unverified_red_build_denied`), and lower-tier edit failure streaks (`max_worker_test_failures = 1` -> `trajectory.escalate_to_xhigh`).
 - **Preventing self-grading and parent context bloat:** Isolating multi-file edits inside dedicated Builder subagents prevents single-model confirmation loops and keeps heavy parent contexts compact.
 
 | Role Slot (`models.*`) | Systems Role | `claude-code` *(Claude Code default)* | `antigravity` *(Antigravity default)* | `multi-provider` |
 |---|---|---|---|---|
 | `architect` (`carbon`) | **Architect & Gatekeeper**: specs, causal/math derivations, dyad lead, final diff audit | `opus` | `gemini-4-carbon-high` | `o3` |
-| `builder_xhigh` (`neon_xhigh`) | **Builder / 1M Empirical Partner** *(Tier A/B)*: core implementation, numerical kernels, full-repo X-ray & ablations (Tier A down to `15%`, Tier B at `>= 35%`) | `sonnet` | `gemini-4-neon-xhigh` | `gemini-2.5-pro` |
-| `builder_high` (`neon_high`) | **Builder / 1M Empirical Partner** *(Tier C / step-down)*: binary-oracle exclusivity plumbing, explicit `[builder-high]`/`[neon-high]`, small untagged tweaks, and `15%-34%` Tier B step-down | `sonnet` | `gemini-4-neon-high` | `gemini-2.5-pro` |
+| `builder_xhigh` (`neon_xhigh`) | **Builder / 1M Empirical Partner** *(Tier A/B)*: core implementation, numerical kernels, full-repo X-ray & ablations (default `0.02` floors; customizable hazard floors via `.agents/model-router.json`) | `sonnet` | `gemini-4-neon-xhigh` | `gemini-2.5-pro` |
+| `builder_high` (`neon_high`) | **Builder / 1M Empirical Partner** *(Tier C / `[scout]`)*: disposable `[scout]` structural digests (`scout.tag_high`), binary-oracle exclusivity plumbing, explicit `[builder-high]`/`[neon-high]`, and small untagged tweaks | `sonnet` | `gemini-4-neon-high` | `gemini-2.5-pro` |
 | `grunt_high` (`sonnet_high`) | **Fast Verifier / Grunt**: docs/ledger sync, HTML/CSV exports, `compileall`/test/guard sweeps | `sonnet` | `claude-sonnet-5-5-high` | `claude-sonnet-4-5` |
 | `grunt_low` (`sonnet_low`) | **Fast Verifier / Grunt** *(light tier)*: linting, formatting, monitoring, atomic commits | `haiku` | `claude-sonnet-5-5-low` | `claude-haiku-4-5` |
 | `failover_grunt_high` (`hydrogen_high`) | **Failover Verifier / Grunt**: automatic failover when primary verifier/grunt quota `<= 2%` | `haiku` | `gemini-4-hydrogen-high` | `gemini-2.5-flash` |
@@ -232,15 +239,15 @@ Unattended multi-hour runs fail in two subtle ways: rolling `5h` RPC snapshots (
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Normal: "Primary Grunt > 2%, Builder >= 35%"
+    [*] --> Normal: "Primary Grunt > 2%, Builder >= 2% (default 0.02 floors)"
     Normal --> PrimaryExhausted: "swarm(models) <= 2% OR SYSTEM_MESSAGE/PostToolUse 429 (until ISO / Resets in ...)"
-    Normal --> BuilderConstrained: "5% <= Builder < 35% (Tier B steps down; Tier A stays >= 15%)"
-    Normal --> BuilderExhausted: "Builder < 5% (Primary Grunt > 2%)"
+    Normal --> BuilderConstrained: "Optional custom floors: f_min <= Builder < sub_floor (Tier B steps down)"
+    Normal --> BuilderExhausted: "Builder < 2% (Primary Grunt > 2%)"
     PrimaryExhausted --> PrimaryExhausted: "5h RPC healthy while now < claude_reset_ts\n(preserve exhausted=true, refresh builder_rem)"
     PrimaryExhausted --> Normal: "now >= claude_reset_ts OR newer step_ts > 2% (without active error_ts)"
-    BuilderConstrained --> Normal: "Builder >= 35%"
-    BuilderConstrained --> BuilderExhausted: "Builder < 5%"
-    BuilderExhausted --> Normal: "Builder >= 35%"
+    BuilderConstrained --> Normal: "Builder >= sub_floor"
+    BuilderConstrained --> BuilderExhausted: "Builder < f_min"
+    BuilderExhausted --> Normal: "Builder >= 2%"
     Normal --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity"
     PrimaryExhausted --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity"
     BuilderExhausted --> ExclusivityMode: "[architect-builder-only] / [carbon-neon] / config exclusivity\n(zero Verifier/Failover overflow)"
@@ -312,14 +319,14 @@ Measured on **Python 3.14.3 (`Darwin arm64`)**. Microsecond/sub-millisecond figu
 
 ```text
 model-router/
-├── src/model_router/     # Pure-stdlib control plane (adapters, alloy, cli, config, guards, quota, replay, text)
+├── src/model_router/     # Pure-stdlib control plane (adapters, alloy, audit_packet, cli, config, guards, quota, replay, text)
 ├── hooks/                # Executable PreToolUse/PostToolUse shim (model_stack_router.py)
 ├── skills/               # Optional workflow runbooks (research-dyad, alloy-build)
 ├── rules/                # Plugin operating rules (AGENTS.md)
 ├── examples/             # Drop-in Claude Code, workspace override, and multi-provider JSON templates
 ├── assets/               # SVG header, emblem, favicon & 1280x640 OpenGraph preview
 ├── benchmarks/           # Warm decide() & cold subprocess latency harness (bench_router.py)
-├── tests/                # 86 stdlib unittest / pytest tests covering routing, quota, guards, replay & hygiene
+├── tests/                # 94 stdlib unittest / pytest tests covering routing, quota, guards, replay, audit packets & hygiene
 └── docs/                 # ARCHITECTURE.md (module topology, hook adapters & state machines)
 ```
 

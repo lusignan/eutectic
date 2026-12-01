@@ -1,11 +1,15 @@
 """Model Router: Zero-dependency cross-harness PreToolUse/PostToolUse control plane & Model Alloy."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from .adapters import (
     CLAUDE_CODE_EDIT_TOOLS,
+    CLAUDE_CODE_READ_TOOLS,
     detect_harness,
     format_claude_code_pre_tool_output,
     handle_claude_code_payload,
+    infer_transcript_model,
 )
 from .alloy import (
     ALLOW,
@@ -40,11 +44,18 @@ from .config import (
 from .guards import (
     DOC_EXTENSIONS,
     EDIT_TOOLS,
+    EXECUTOR_OP_TOOLS,
+    READ_TOOLS,
+    check_worker_context_horizon,
     check_worker_edit_trajectory,
     handle_edit,
+    handle_read_or_executor_op,
+    handle_schedule,
     handle_subagent,
     handle_workflow,
+    infer_claude_last_user_input,
     is_gemini_parent,
+    is_parent_executor,
 )
 from .quota import (
     cached_exhaustion_still_valid,
@@ -62,18 +73,18 @@ from .quota import (
     read_quota_cache,
     refresh_quota_snapshot,
 )
-from .replay import (
-    ReplaySummary,
-    discover_transcripts,
-    format_replay_report,
-    replay_transcripts,
-)
 from .text import (
     BYPASS_TURN_FLAGS,
     CLEAN_ROOM_OVERRIDE_FLAGS,
     EXCLUSIVITY_FLAGS,
     EXHAUSTED_FLAGS,
     INLINE_EDIT_TURN_FLAGS,
+    LONG_WORKER_OVERRIDE_FLAGS,
+    MONITOR_OVERRIDE_FLAGS,
+    PARENT_READ_OVERRIDE_FLAGS,
+    RED_AUDIT_OVERRIDE_FLAGS,
+    SCHEDULE_OVERRIDE_FLAGS,
+    SCOUT_TAGS,
     extract_turn_flags,
     extract_worker_tags,
     is_carbon_neon_exclusive,
@@ -82,20 +93,74 @@ from .text import (
     strip_code_spans,
 )
 
-__version__ = "0.2.2"
+if TYPE_CHECKING:
+    from .audit_packet import (
+        AuditPacket,
+        build_audit_packet,
+        format_audit_packet,
+    )
+    from .replay import (
+        ReplaySummary,
+        discover_transcripts,
+        format_replay_report,
+        replay_transcripts,
+    )
+
+__version__ = "0.2.3"
+
+_AUDIT_PACKET_EXPORTS: frozenset[str] = frozenset({
+    "AuditPacket",
+    "build_audit_packet",
+    "format_audit_packet",
+})
+
+_REPLAY_EXPORTS: frozenset[str] = frozenset({
+    "ReplaySummary",
+    "discover_transcripts",
+    "format_replay_report",
+    "replay_transcripts",
+})
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve optional CLI/analytics exports lazily so hot PreToolUse hooks avoid importing them."""
+    if name in _AUDIT_PACKET_EXPORTS:
+        from . import audit_packet
+
+        val = getattr(audit_packet, name)
+        globals()[name] = val
+        return val
+    if name in _REPLAY_EXPORTS:
+        from . import replay
+
+        val = getattr(replay, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ALLOW",
     "BYPASS_TURN_FLAGS",
     "CLAUDE_CODE_EDIT_TOOLS",
+    "CLAUDE_CODE_READ_TOOLS",
     "CLEAN_ROOM_OVERRIDE_FLAGS",
     "DOC_EXTENSIONS",
     "EDIT_TOOLS",
     "EXCLUSIVITY_FLAGS",
+    "EXECUTOR_OP_TOOLS",
     "EXHAUSTED_FLAGS",
     "INLINE_EDIT_TURN_FLAGS",
+    "LONG_WORKER_OVERRIDE_FLAGS",
     "MODEL_PRESETS",
+    "MONITOR_OVERRIDE_FLAGS",
+    "PARENT_READ_OVERRIDE_FLAGS",
+    "READ_TOOLS",
+    "RED_AUDIT_OVERRIDE_FLAGS",
+    "SCHEDULE_OVERRIDE_FLAGS",
+    "SCOUT_TAGS",
     "AlloyConfig",
+    "AuditPacket",
     "ModelPool",
     "ReplaySummary",
     "RouteExplanation",
@@ -103,7 +168,9 @@ __all__ = [
     "Thresholds",
     "__version__",
     "apply_route_state_update",
+    "build_audit_packet",
     "cached_exhaustion_still_valid",
+    "check_worker_context_horizon",
     "check_worker_edit_trajectory",
     "classify_alloy_worker",
     "claude_pool_exhausted",
@@ -114,6 +181,7 @@ __all__ = [
     "explain_swarm_route",
     "extract_turn_flags",
     "extract_worker_tags",
+    "format_audit_packet",
     "format_claude_code_pre_tool_output",
     "format_explanation",
     "format_replay_report",
@@ -123,9 +191,13 @@ __all__ = [
     "handle_claude_code_payload",
     "handle_edit",
     "handle_post_tool_use",
+    "handle_read_or_executor_op",
+    "handle_schedule",
     "handle_subagent",
     "handle_swarm",
     "handle_workflow",
+    "infer_claude_last_user_input",
+    "infer_transcript_model",
     "is_carbon_authorized_role",
     "is_carbon_coding_loop",
     "is_carbon_neon_exclusive",
@@ -134,6 +206,7 @@ __all__ = [
     "is_grunt_task",
     "is_light_grunt",
     "is_neon_xhigh_task",
+    "is_parent_executor",
     "is_plumbing_grunt",
     "is_substantive_builder_task",
     "load_config",

@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|.*swarm.*",
+        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|Read|Grep|Glob|.*swarm.*",
         "hooks": [
           {
             "type": "command",

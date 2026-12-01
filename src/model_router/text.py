@@ -28,23 +28,51 @@ EXCLUSIVITY_FLAGS: frozenset[str] = frozenset({
 CLEAN_ROOM_OVERRIDE_FLAGS: frozenset[str] = frozenset({
     "[allow-fork]",
     "[allow-rationale]",
+    "[allow-red-audit]",
+})
+
+SCOUT_TAGS: frozenset[str] = frozenset({
+    "[scout]",
+})
+
+MONITOR_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-monitor]",
+})
+
+SCHEDULE_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-schedule]",
+})
+
+LONG_WORKER_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-long-worker]",
+})
+
+PARENT_READ_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-parent-reads]",
+})
+
+RED_AUDIT_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-red-audit]",
 })
 
 _WORKER_TAG_RE = re.compile(
-    r"\[(?:grunt-low|grunt"
+    r"\[(?:grunt-low|grunt|scout|swarm-monitor"
     r"|neon-kernel|neon-research|neon-dyad|neon-high|neon"
     r"|builder-xhigh|builder-research|builder-dyad|builder-high|builder"
     r"|carbon-build|carbon-dyad|carbon-neon|carbon"
     r"|architect-build|architect-dyad|architect-builder-only|architect"
     r"|cross-audit|triad-audit|dyad|opus|forensic|sonnet"
-    r"|claude-exhausted|primary-exhausted|allow-fork|allow-rationale)\]",
+    r"|claude-exhausted|primary-exhausted"
+    r"|allow-fork|allow-rationale|allow-red-audit|allow-monitor|allow-long-worker)\]",
     re.IGNORECASE,
 )
 
 _TURN_FLAG_RE = re.compile(
     r"\[(?:allow-gemini|inline-gemini|allow-inline|bypass-router"
     r"|claude-exhausted|primary-exhausted"
-    r"|carbon-neon|architect-builder-only|dyad|allow-fork|allow-rationale)\]",
+    r"|carbon-neon|architect-builder-only|dyad"
+    r"|allow-fork|allow-rationale|allow-red-audit"
+    r"|allow-monitor|allow-schedule|allow-long-worker|allow-parent-reads)\]",
     re.IGNORECASE,
 )
 

@@ -19,6 +19,7 @@ from .quota import (
 from .text import (
     BYPASS_TURN_FLAGS,
     EXHAUSTED_FLAGS,
+    SCOUT_TAGS,
     extract_turn_flags,
     extract_worker_tags,
     is_carbon_neon_exclusive,
@@ -86,6 +87,7 @@ _NEON_EXPLICIT_TAGS: frozenset[str] = _NEON_UPGRADE_TAGS | {"[neon]", "[builder]
 _NON_GRUNT_TAGS: frozenset[str] = (
     _NEON_EXPLICIT_TAGS
     | _NEON_HIGH_TAGS
+    | SCOUT_TAGS
     | _ARCHITECT_ROLE_TAGS
     | _ARCHITECT_BUILD_TAGS
     | _CROSS_AUDIT_TAGS
@@ -112,6 +114,15 @@ _BUILDER_RATIONALE_RE = re.compile(
     r"(?im)(?:^|\n)\s*(?:#+\s*|\*\*|-\s*|\*\s*)?"
     r"(?:builder(?:'s)?|author(?:'s)?|implementer(?:'s)?)\s+"
     r"(?:rationale|explanation|summary|self-report|justification|notes)\s*(?:\*\*\s*:?|:)"
+)
+_RED_BUILD_AUDIT_RE = re.compile(
+    r"(?im)(?:command exited with code\s+[1-9]\d*"
+    r"|exit code:\s*[1-9]\d*"
+    r"|^FAILED\s*\("
+    r"|==+[^\n]*?\b[1-9]\d*\s+(?:failed|errors?)\b"
+    r"|\bverification(?:\s+output)?\s*(?::\s*fail\b|\(fail\))"
+    r"|\btests?\s+(?:are\s+|still\s+)failing\b"
+    r"|\bbuild\s+is\s+(?:red|broken|failing)\b)"
 )
 _AUDITOR_TAG_STRIP_RE = re.compile(
     r"\[(?:architect|carbon|cross-audit|triad-audit|forensic|opus)\]",
@@ -275,7 +286,7 @@ def is_neon_xhigh_task(name: str, brief: str, cfg: RouterConfig | None = None) -
     tags = extract_worker_tags(name, brief)
     if tags & _NEON_UPGRADE_TAGS:
         return True
-    if tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"}):
+    if tags & (_NEON_HIGH_TAGS | SCOUT_TAGS | {"[grunt]", "[grunt-low]"}):
         return False
     if _is_plumbing_for_builder(name, brief, conf) and not (tags & _EXCL_NON_GRUNT_TAGS):
         return False
@@ -287,7 +298,9 @@ def is_substantive_builder_task(name: str, brief: str, cfg: RouterConfig | None 
     """Detect Tier B substantive code/architecture/research builds eligible for Builder XHigh >= floor."""
     conf = cfg or RouterConfig.default()
     tags = extract_worker_tags(name, brief)
-    if (tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"})) and not (tags & _NEON_UPGRADE_TAGS):
+    if (tags & (_NEON_HIGH_TAGS | SCOUT_TAGS | {"[grunt]", "[grunt-low]"})) and not (
+        tags & _NEON_UPGRADE_TAGS
+    ):
         return False
     if _is_plumbing_for_builder(name, brief, conf) and not (tags & _EXCL_NON_GRUNT_TAGS):
         return False
@@ -322,7 +335,9 @@ def _select_neon_tier(
     eff_spec = th.gemini_healthy_specialist_quota if spec_floor is None else spec_floor
     eff_sub = th.gemini_neon_xhigh_floor if sub_floor is None else sub_floor
     tags = extract_worker_tags(name, brief)
-    if (tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"})) and not (tags & _NEON_UPGRADE_TAGS):
+    if (tags & (_NEON_HIGH_TAGS | SCOUT_TAGS | {"[grunt]", "[grunt-low]"})) and not (
+        tags & _NEON_UPGRADE_TAGS
+    ):
         return conf.models.builder_high
     if _is_plumbing_for_builder(name, brief, conf) and not (tags & _EXCL_NON_GRUNT_TAGS):
         return conf.models.builder_high
@@ -464,6 +479,8 @@ def is_carbon_authorized_role(name: str, brief: str, cfg: RouterConfig | None = 
     tags = extract_worker_tags(name, brief)
     if tags & {"[grunt]", "[grunt-low]"}:
         return False
+    if (tags & SCOUT_TAGS) and not (tags & (_ARCHITECT_ROLE_TAGS | _CROSS_AUDIT_TAGS)):
+        return False
     if is_carbon_coding_loop(name, brief, conf) or has_plumbing_only_name(name, conf):
         return False
     if tags & (_ARCHITECT_ROLE_TAGS | _CROSS_AUDIT_TAGS):
@@ -479,6 +496,8 @@ def opus_authorized(name: str, brief: str, cfg: RouterConfig | None = None) -> b
     conf = cfg or RouterConfig.default()
     tags = extract_worker_tags(name, brief)
     if tags & {"[grunt]", "[grunt-low]"}:
+        return False
+    if (tags & SCOUT_TAGS) and not (tags & _FORENSIC_TAGS):
         return False
     if is_carbon_coding_loop(name, brief, conf) or has_plumbing_only_name(name, conf):
         return False
@@ -533,7 +552,7 @@ def is_clean_room_audit_dispatch(
     explicit_audit_tags = _CROSS_AUDIT_TAGS | {"[architect]", "[carbon]", "[forensic]", "[opus]"}
     builder_only_tags = (
         _NEON_EXPLICIT_TAGS - {"[builder-dyad]", "[neon-dyad]", "[dyad]"}
-    ) | _NEON_HIGH_TAGS
+    ) | _NEON_HIGH_TAGS | SCOUT_TAGS
     if (worker_tags & builder_only_tags) and not (worker_tags & explicit_audit_tags):
         return False
 
@@ -986,8 +1005,30 @@ def _evaluate_swarm_route_core(
                     conf.exclusivity,
                 )
 
-    # Clean-room audit guards before Stage 0 / routing resolution on action == "add"
+    # Standing polling monitor & clean-room audit guards before Stage 0 / routing resolution on action == "add"
     if action == "add":
+        if (
+            conf.thresholds.allow_polling_monitors <= 0
+            and "[allow-monitor]" not in (worker_tags | turn_flags)
+            and (
+                w_lower in ("monitor", "swarm-monitor", "board-monitor", "swarm_monitor")
+                or w_lower.startswith(
+                    ("monitor-", "swarm-monitor-", "board-monitor-", "swarm_monitor-")
+                )
+                or "[swarm-monitor]" in worker_tags
+            )
+        ):
+            return _make(
+                "swarm.polling_monitor_denied",
+                (
+                    f"Standing polling monitor worker '{w_name or '(unnamed)'}' denied: "
+                    "standing timer-polling monitors burn cumulative context tokens with zero code output. "
+                    "Rely on reactive swarm_wait and NotificationTimeoutSeconds instead (or pass [allow-monitor])."
+                ),
+                decision="deny",
+                exclusive_state=carbon_neon_only,
+            )
+
         fork_target = str(args.get("fork") or args.get("resume") or "").strip()
         is_clean_audit = is_clean_room_audit_dispatch(w_name, brief, worker_tags, req_lower, conf)
         if fork_target and is_clean_audit and "[allow-fork]" not in (worker_tags | turn_flags):
@@ -1012,6 +1053,21 @@ def _evaluate_swarm_route_core(
                     "Clean-room audit policy: Stage 4 audit briefs must not embed the Builder's "
                     "narrative rationale or summary. Pass only the locked spec path, git diff "
                     "scope, and raw verification artifact paths."
+                ),
+                decision="deny",
+                exclusive_state=carbon_neon_only,
+            )
+        if (
+            is_clean_audit
+            and _RED_BUILD_AUDIT_RE.search(strip_code_spans(brief))
+            and "[allow-red-audit]" not in (worker_tags | turn_flags)
+        ):
+            return _make(
+                "audit.unverified_red_build_denied",
+                (
+                    "Clean-room audit policy: Stage 4 audit briefs must not be dispatched on a red/failing "
+                    "build. Pass the 0-token deterministic verification suite before spawning a clean-room "
+                    "Stage 4 auditor (or pass [allow-red-audit])."
                 ),
                 decision="deny",
                 exclusive_state=carbon_neon_only,
@@ -1083,7 +1139,7 @@ def _evaluate_swarm_route_core(
             now=now,
         )
         demoted_to_high = (
-            bool(worker_tags & (_NEON_HIGH_TAGS | {"[grunt]", "[grunt-low]"}))
+            bool(worker_tags & (_NEON_HIGH_TAGS | SCOUT_TAGS | {"[grunt]", "[grunt-low]"}))
             and not bool(worker_tags & _NEON_UPGRADE_TAGS)
         ) or (
             _is_plumbing_for_builder(w_name, brief, conf)
@@ -1400,8 +1456,21 @@ def _evaluate_swarm_route_core(
             exhausted_state=exhausted,
         )
 
-    # Stage 5: Explicit Builder requests & 3-tier dyad/research/kernel/high routing
+    # Stage 5: Explicit Builder requests & 3-tier dyad/research/kernel/high/scout routing
     if req_lower in neon_xhigh_aliases:
+        if (
+            "[scout]" in worker_tags
+            and not (worker_tags & _NEON_UPGRADE_TAGS)
+            and gem_rem >= conf.thresholds.gemini_min_fallback_quota
+        ):
+            overwrite = None if req_lower == conf.models.builder_high.lower() else conf.models.builder_high
+            return _make(
+                "scout.tag_high",
+                "Explicit [scout] header routed to Builder High for disposable 1M-context structural digest.",
+                overwrite_model=overwrite,
+                effective_model=conf.models.builder_high,
+                exhausted_state=exhausted,
+            )
         if (
             (worker_tags & _NEON_HIGH_TAGS)
             and not (worker_tags & _NEON_UPGRADE_TAGS)
@@ -1450,6 +1519,15 @@ def _evaluate_swarm_route_core(
                 overwrite_model=conf.models.builder_xhigh,
                 exhausted_state=exhausted,
             )
+        if "[scout]" in worker_tags and gem_rem >= conf.thresholds.gemini_min_fallback_quota:
+            overwrite = None if req_lower == conf.models.builder_high.lower() else conf.models.builder_high
+            return _make(
+                "scout.tag_high",
+                "Explicit [scout] header routed to Builder High for disposable 1M-context structural digest.",
+                overwrite_model=overwrite,
+                effective_model=conf.models.builder_high,
+                exhausted_state=exhausted,
+            )
         if gem_rem >= conf.thresholds.gemini_min_fallback_quota:
             return _make(
                 "neon.explicit_high",
@@ -1474,6 +1552,16 @@ def _evaluate_swarm_route_core(
                 overwrite_model=conf.models.builder_high,
                 exhausted_state=exhausted,
             )
+
+    if "[scout]" in worker_tags and gem_rem >= conf.thresholds.gemini_min_fallback_quota:
+        overwrite = None if req_lower == conf.models.builder_high.lower() else conf.models.builder_high
+        return _make(
+            "scout.tag_high",
+            "Explicit [scout] header routed to Builder High for disposable 1M-context structural digest.",
+            overwrite_model=overwrite,
+            effective_model=conf.models.builder_high,
+            exhausted_state=exhausted,
+        )
 
     if (worker_tags & _NEON_HIGH_TAGS) and gem_rem >= conf.thresholds.gemini_min_fallback_quota:
         return _make(
@@ -1851,7 +1939,9 @@ def apply_route_state_update(
         prose_dirty = True
 
     if action == "add" and w_lower:
-        if (
+        if exp.rule_id == "scout.tag_high":
+            role_class = "tier_c"
+        elif (
             eff_low in {conf.models.architect.lower(), conf.models.forensic.lower()}
             and not (worker_tags & _ARCHITECT_BUILD_TAGS)
             and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
