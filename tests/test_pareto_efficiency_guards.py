@@ -1019,7 +1019,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
             base_ref="HEAD",
             spec_path=spec_file,
             max_diff_chars=120,
-            verify_cmd="python3 -c 'print(\"ALL_OK\")'",
+            verify_cmd=f'"{sys.executable}" -c "print(\'ALL_OK\')"',
         )
         self.assertIsInstance(pkt, AuditPacket)
         self.assertIn("engine.py", pkt.changed_files)
@@ -1050,9 +1050,10 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         pkt_fail = build_audit_packet(
             cwd=repo,
             base_ref="HEAD",
-            verify_cmd="python3 -c 'import sys; print(\"boom\"); sys.exit(1)'",
+            verify_cmd=f'"{sys.executable}" -c "import sys; print(\'boom\'); sys.exit(1)"',
         )
         self.assertFalse(pkt_fail.verify_passed)
+        self.assertIn("boom", pkt_fail.verify_output)
         rendered_fail = format_audit_packet(pkt_fail)
         exp_pkt_fail = explain_swarm_route(
             {
@@ -1076,7 +1077,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
                     "--spec",
                     str(spec_file),
                     "--verify-cmd",
-                    "python3 -c 'print(\"PASS\")'",
+                    f'"{sys.executable}" -c "print(\'PASS\')"',
                     "--json",
                 ]
             )
@@ -1093,7 +1094,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
                     "--cwd",
                     str(repo),
                     "--verify-cmd",
-                    "python3 -c 'import sys; sys.exit(1)'",
+                    f'"{sys.executable}" -c "import sys; sys.exit(1)"',
                 ]
             )
         self.assertEqual(rc_fail, 1)
