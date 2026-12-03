@@ -284,6 +284,7 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_inline_doc_edits",
     "max_inline_doc_batches",
     "max_prose_audit_rounds",
+    "max_spec_audit_rounds",
     "max_worker_test_failures",
     "max_worker_turns",
     "scout_offload_transcript_bytes",
@@ -410,6 +411,7 @@ class Thresholds:
     max_inline_doc_edits: int = 10
     max_inline_doc_batches: int = 2
     max_prose_audit_rounds: int = 2
+    max_spec_audit_rounds: int = 2
     max_worker_test_failures: int = 1
     max_worker_turns: int = 50
     scout_offload_transcript_bytes: int = 250_000
@@ -603,6 +605,9 @@ def _merge_override(
                 ),
                 max_prose_audit_rounds=int_updates.get(
                     "max_prose_audit_rounds", thresholds.max_prose_audit_rounds
+                ),
+                max_spec_audit_rounds=int_updates.get(
+                    "max_spec_audit_rounds", thresholds.max_spec_audit_rounds
                 ),
                 max_worker_test_failures=int_updates.get(
                     "max_worker_test_failures", thresholds.max_worker_test_failures

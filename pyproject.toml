@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "model-router"
-version = "0.2.3"
+version = "0.2.4"
 description = "Zero-dependency PreToolUse/PostToolUse subagent router, dual-window quota state machine, and parent-context edit-budget guard for Claude Code, Google Antigravity, and multi-agent harnesses (0 LLM tokens, pure Python stdlib)."
 readme = "README.md"
 license = { text = "MIT" }

@@ -77,6 +77,7 @@ _CLEAN_ROOM_BLOCK_RULES: frozenset[str] = frozenset({
     "audit.clean_room_rationale_denied",
     "audit.model_switch_self_grade_denied",
     "audit.unverified_red_build_denied",
+    "audit.spec_audit_loop_denied",
 })
 
 _HAZARD_KEYS: tuple[str, ...] = (
@@ -809,6 +810,7 @@ def _replay_single_file(
 
         entry = prose_state.get(conv_key)
         current_rounds = int(entry.get("count", 0)) if isinstance(entry, dict) else 0
+        current_spec_rounds = int(entry.get("spec_count", 0)) if isinstance(entry, dict) else 0
         roster_entry = (
             roster_state.get(f"{conv_key}:{w_lower}")
             if (action == "model" and w_lower)
@@ -823,6 +825,7 @@ def _replay_single_file(
             claude_quota_override=claude_ov,
             gemini_quota_override=gem_ov,
             consecutive_prose_rounds=current_rounds,
+            consecutive_spec_rounds=current_spec_rounds,
             gemini_reset_ts_override=gem_rst_ov,
             now=last_ts,
             roster_entry=roster_entry,
@@ -843,6 +846,7 @@ def _replay_single_file(
                 last_ts,
                 prose_state,
                 roster_state,
+                current_spec_rounds=current_spec_rounds,
             )
 
     try:

@@ -55,6 +55,10 @@ RED_AUDIT_OVERRIDE_FLAGS: frozenset[str] = frozenset({
     "[allow-red-audit]",
 })
 
+SPEC_AUDIT_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-spec-audit]",
+})
+
 _WORKER_TAG_RE = re.compile(
     r"\[(?:grunt-low|grunt|scout|swarm-monitor"
     r"|neon-kernel|neon-research|neon-dyad|neon-high|neon"
@@ -63,7 +67,7 @@ _WORKER_TAG_RE = re.compile(
     r"|architect-build|architect-dyad|architect-builder-only|architect"
     r"|cross-audit|triad-audit|dyad|opus|forensic|sonnet"
     r"|claude-exhausted|primary-exhausted"
-    r"|allow-fork|allow-rationale|allow-red-audit|allow-monitor|allow-long-worker)\]",
+    r"|allow-fork|allow-rationale|allow-red-audit|allow-spec-audit|allow-monitor|allow-long-worker)\]",
     re.IGNORECASE,
 )
 
@@ -71,7 +75,7 @@ _TURN_FLAG_RE = re.compile(
     r"\[(?:allow-gemini|inline-gemini|allow-inline|bypass-router"
     r"|claude-exhausted|primary-exhausted"
     r"|carbon-neon|architect-builder-only|dyad"
-    r"|allow-fork|allow-rationale|allow-red-audit"
+    r"|allow-fork|allow-rationale|allow-red-audit|allow-spec-audit"
     r"|allow-monitor|allow-schedule|allow-long-worker|allow-parent-reads)\]",
     re.IGNORECASE,
 )

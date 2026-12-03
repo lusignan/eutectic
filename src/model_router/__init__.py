@@ -21,14 +21,15 @@ from .alloy import (
     is_carbon_authorized_role,
     is_carbon_coding_loop,
     is_clean_room_audit_dispatch,
+    is_doc_only_revision_dispatch,
     is_grunt_task,
     is_light_grunt,
     is_neon_xhigh_task,
     is_plumbing_grunt,
+    is_spec_only_audit_dispatch,
     is_substantive_builder_task,
     opus_authorized,
 )
-from .cli import decide, format_explanation, main
 from .config import (
     MODEL_PRESETS,
     AlloyConfig,
@@ -85,6 +86,7 @@ from .text import (
     RED_AUDIT_OVERRIDE_FLAGS,
     SCHEDULE_OVERRIDE_FLAGS,
     SCOUT_TAGS,
+    SPEC_AUDIT_OVERRIDE_FLAGS,
     extract_turn_flags,
     extract_worker_tags,
     is_carbon_neon_exclusive,
@@ -99,6 +101,7 @@ if TYPE_CHECKING:
         build_audit_packet,
         format_audit_packet,
     )
+    from .cli import decide, format_explanation
     from .replay import (
         ReplaySummary,
         discover_transcripts,
@@ -106,12 +109,17 @@ if TYPE_CHECKING:
         replay_transcripts,
     )
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 _AUDIT_PACKET_EXPORTS: frozenset[str] = frozenset({
     "AuditPacket",
     "build_audit_packet",
     "format_audit_packet",
+})
+
+_CLI_EXPORTS: frozenset[str] = frozenset({
+    "decide",
+    "format_explanation",
 })
 
 _REPLAY_EXPORTS: frozenset[str] = frozenset({
@@ -122,8 +130,21 @@ _REPLAY_EXPORTS: frozenset[str] = frozenset({
 })
 
 
+def main(argv: list[str] | None = None) -> int:
+    """Run the Model Router CLI / PreToolUse hook entrypoint."""
+    from .cli import main as _cli_main
+
+    return _cli_main(argv)
+
+
 def __getattr__(name: str) -> Any:
-    """Resolve optional CLI/analytics exports lazily so hot PreToolUse hooks avoid importing them."""
+    """Resolve optional CLI/analytics exports lazily so hot PreToolUse hooks and runpy stay lean."""
+    if name in _CLI_EXPORTS:
+        from . import cli
+
+        val = getattr(cli, name)
+        globals()[name] = val
+        return val
     if name in _AUDIT_PACKET_EXPORTS:
         from . import audit_packet
 
@@ -159,6 +180,7 @@ __all__ = [
     "RED_AUDIT_OVERRIDE_FLAGS",
     "SCHEDULE_OVERRIDE_FLAGS",
     "SCOUT_TAGS",
+    "SPEC_AUDIT_OVERRIDE_FLAGS",
     "AlloyConfig",
     "AuditPacket",
     "ModelPool",
@@ -202,12 +224,14 @@ __all__ = [
     "is_carbon_coding_loop",
     "is_carbon_neon_exclusive",
     "is_clean_room_audit_dispatch",
+    "is_doc_only_revision_dispatch",
     "is_gemini_parent",
     "is_grunt_task",
     "is_light_grunt",
     "is_neon_xhigh_task",
     "is_parent_executor",
     "is_plumbing_grunt",
+    "is_spec_only_audit_dispatch",
     "is_substantive_builder_task",
     "load_config",
     "main",

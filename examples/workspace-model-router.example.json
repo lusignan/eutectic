@@ -19,6 +19,7 @@
     "max_inline_doc_edits": 10,
     "max_inline_doc_batches": 2,
     "max_prose_audit_rounds": 2,
+    "max_spec_audit_rounds": 2,
     "max_worker_test_failures": 1,
     "max_worker_turns": 50,
     "scout_offload_transcript_bytes": 250000,

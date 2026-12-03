@@ -1,7 +1,7 @@
 {
   "name": "model-router",
   "displayName": "Model Router",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Zero-dependency PreToolUse/PostToolUse subagent router, dual-window quota state machine, and parent-context edit-budget guard powered by the Model Alloy policy (0 LLM tokens, pure Python stdlib).",
   "author": {
     "name": "Zac de Lusignan",

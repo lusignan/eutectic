@@ -1,4 +1,4 @@
-"""Tests for v0.2.3 Pareto-efficiency guards: [scout], parent offload, polling blocks, 50-turn horizon, red-build audit, and audit packets."""
+"""Tests for v0.2.3/v0.2.4 Pareto-efficiency and spec-audit convergence guards."""
 from __future__ import annotations
 
 import io
@@ -15,6 +15,7 @@ from tests.helpers import HOOK_PATH, SRC_DIR, RouterTestBase, iso_utc, swarm_pay
 
 # isort: split
 from model_router import (
+    SPEC_AUDIT_OVERRIDE_FLAGS,
     AuditPacket,
     RouterConfig,
     build_audit_packet,
@@ -22,8 +23,11 @@ from model_router import (
     explain_swarm_route,
     format_audit_packet,
     infer_transcript_model,
+    is_doc_only_revision_dispatch,
     is_parent_executor,
+    is_spec_only_audit_dispatch,
     is_substantive_builder_task,
+    load_config,
     main,
     replay_transcripts,
 )
@@ -85,7 +89,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         self.assertEqual(exp_excl.rule_id, "exclusivity.neon")
         self.assertEqual(exp_excl.overwrite_model, self.models.builder_high)
 
-        # [scout] records role_class="tier_c" in worker_roster.json and resets prose_audit_rounds.
+        # [scout] records role_class="tier_c" in worker_roster.json and does NOT reset prose_audit_rounds.
         conv = "conv-scout-state"
         audit_brief = "@arch-audit [architect]\nAudit invariants; do NOT call edit_file."
         for idx in (1, 2):
@@ -100,12 +104,29 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         roster = json.loads(self.roster_state_path.read_text(encoding="utf-8"))
         self.assertEqual(roster[f"{conv}:repo-scout"]["role_class"], "tier_c")
 
-        # Prose audit counter was reset by scout Builder spawn -> Architect allowed again.
-        exp_arch_after = explain_swarm_route(
+        # Read-only [scout] does NOT reset prose_audit_rounds -> 3rd Architect audit overflows to Forensic.
+        exp_arch_after_scout = explain_swarm_route(
             {"action": "add", "name": "arch-3", "model": self.models.architect, "brief": audit_brief},
             conv_id=conv,
         )
-        self.assertEqual(exp_arch_after.rule_id, "carbon.explicit_authorized")
+        self.assertEqual(exp_arch_after_scout.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp_arch_after_scout.overwrite_model, self.models.forensic)
+
+        # Intervening code-mutating Builder resets prose_audit_rounds -> Architect allowed again.
+        exp_code = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "core-builder",
+                "brief": "@core-builder [builder]\nImplement parser updates in src/parser.py.",
+            },
+            conv_id=conv,
+        )
+        self.assertEqual(exp_code.decision, "allow")
+        exp_arch_after_code = explain_swarm_route(
+            {"action": "add", "name": "arch-4", "model": self.models.architect, "brief": audit_brief},
+            conv_id=conv,
+        )
+        self.assertEqual(exp_arch_after_code.rule_id, "carbon.explicit_authorized")
 
         # In-place scout -> Auditor switch is denied (Builder != Auditor).
         exp_sg = explain_swarm_route(
@@ -1261,6 +1282,795 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         hook_data = json.loads(proc_hook.stdout.strip())
         self.assertEqual(hook_data["before"], [])
         self.assertTrue(hook_data["has_lazy"])
+
+    def test_pre_build_spec_audit_convergence_cap_and_doc_only_non_reset(self) -> None:
+        cfg = RouterConfig.default()
+        self.assertEqual(SPEC_AUDIT_OVERRIDE_FLAGS, frozenset({"[allow-spec-audit]"}))
+        self.assertEqual(cfg.thresholds.max_spec_audit_rounds, 2)
+
+        # 1. Direct classifier checks for is_doc_only_revision_dispatch.
+        doc_only_cases = (
+            ("repo-scout", "@repo-scout [scout]\nMap src/ modules.", {"[scout]"}, "scout.tag_high"),
+            ("research-xray", "@research-xray [builder-research]\nInspect OOS slices.", {"[builder-research]"}, ""),
+            ("neon-dyad", "@neon-dyad [neon-dyad]\nFalsify hypothesis.", {"[neon-dyad]"}, ""),
+            ("spec-editor", "Make zero edits to src/, tests/, or configs/.", {"[builder-xhigh]"}, ""),
+            ("spec-editor", "Keep zero edits to `src/` while updating notes.", {"[builder]"}, ""),
+            ("spec-editor", "Make 0 edits outside the spec document.", {"[builder]"}, ""),
+            ("builder-doc-scope", "zero edits outside docs/spec.md", {"[builder]"}, ""),
+            ("spec-editor", "Do not modify any tracked files in src/ or tests/.", {"[builder]"}, ""),
+            ("spec-editor", "Must not touch .py files in this revision pass.", {"[builder]"}, ""),
+            ("spec-editor", "Write only docs/locked_spec.md with finalized equations.", {"[builder]"}, ""),
+            ("builder-spec-rev", "@builder-spec-rev [builder-xhigh]\nRevise specification.", {"[builder-xhigh]"}, ""),
+            ("builder-spec-rev2", "@builder-spec-rev2 [builder]\nPatch plan details.", {"[builder]"}, ""),
+            ("plan-update", "Sync design plan sections.", set(), ""),
+        )
+        for name, brief, tags, rid in doc_only_cases:
+            with self.subTest(doc_only=name, brief=brief[:32]):
+                self.assertTrue(is_doc_only_revision_dispatch(name, brief, tags, rid))
+
+        # Code-mutating builders and explicit [architect-build] are NOT doc-only.
+        self.assertFalse(
+            is_doc_only_revision_dispatch(
+                "core-builder",
+                "@core-builder [builder-xhigh]\nImplement solver in src/solver.py and tests/test_solver.py.",
+                {"[builder-xhigh]"},
+                "neon.tag_xhigh",
+            )
+        )
+        self.assertFalse(
+            is_doc_only_revision_dispatch(
+                "spec-rev",
+                "@spec-rev [architect-build]\nImplement changes.",
+                {"[architect-build]"},
+                "carbon.explicit_authorized",
+            )
+        )
+
+        # 2. Direct classifier checks for is_spec_only_audit_dispatch.
+        spec_audit_cases = (
+            (
+                "spec-cross-audit-1",
+                "@spec-cross-audit-1 [cross-audit]\nAudit mathematical invariants; do NOT call edit_file.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+            (
+                "spec-review-2",
+                "@spec-review-2 [architect]\nReview causal assumptions; do NOT call edit_file.",
+                {"[architect]"},
+                self.models.architect.lower(),
+            ),
+            (
+                "reviewer",
+                "@reviewer [cross-audit]\nRun specification cross-audit on docs/plan.md.",
+                {"[cross-audit]"},
+                "",
+            ),
+            (
+                "reviewer",
+                "@reviewer [architect]\nAudit of docs/locked_spec.md before Stage 2 build.",
+                {"[architect]"},
+                self.models.architect.lower(),
+            ),
+            (
+                "reviewer",
+                "@reviewer [cross-audit]\nAudit the docs/module_spec_v2.md document.",
+                {"[cross-audit]"},
+                "",
+            ),
+            (
+                "spec-cross-audit-3",
+                "[cross-audit] Perform a clean-room specification cross-audit of "
+                "docs/specs/locked_spec.md and verify call-site signatures in src/foo.py.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+            (
+                "cross-audit-3",
+                "[cross-audit] Audit docs/specs/locked_spec.md against src/foo.py.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+            (
+                "spec-cross-audit-4",
+                "[cross-audit] Re-verify §3.2 equations after revision 3 (read src/foo.py for context).",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+        )
+        for name, brief, tags, req_low in spec_audit_cases:
+            with self.subTest(spec_audit=name, brief=brief[:36]):
+                self.assertTrue(is_spec_only_audit_dispatch(name, brief, tags, req_low, cfg))
+
+        # Stage 4 post-build git diff / --audit-packet dispatches are NOT spec-only audits.
+        stage4_diff_cases = (
+            (
+                "stage4-audit",
+                "@stage4-audit [cross-audit]\nAudit git diff of src/parser.py against docs/locked_spec.md.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+            (
+                "arch-audit",
+                "@arch-audit [architect]\nAudit frozen git diff against docs/spec.md; do NOT call edit_file.",
+                {"[architect]"},
+                self.models.architect.lower(),
+            ),
+            (
+                "spec-cross-audit",
+                "@spec-cross-audit [cross-audit]\nReview --audit-packet output against docs/locked_spec.md.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+            (
+                "gate-audit",
+                "@gate-audit [architect]\nAudit frozen build of src/engine.py against spec.md.",
+                {"[architect]"},
+                self.models.architect.lower(),
+            ),
+            (
+                "spec-audit-3",
+                "[cross-audit] Audit src/foo.py against locked_spec.md.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+            (
+                "router-audit-4",
+                "[cross-audit] Perform a Stage 4 audit of git -C /repo diff.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+            (
+                "spec-audit-4",
+                "[cross-audit] Perform a Stage 4 audit of git -C /repo diff.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+        )
+        for name, brief, tags, req_low in stage4_diff_cases:
+            with self.subTest(stage4_diff=name, brief=brief[:36]):
+                self.assertFalse(is_spec_only_audit_dispatch(name, brief, tags, req_low, cfg))
+
+        # 3. End-to-end ping-pong under healthy Forensic AND exhausted Architect fallback.
+        for mode, claude_q, expect_rule, expect_model in (
+            ("forensic", 0.60, "cross_audit.forensic", self.models.forensic),
+            ("architect_fallback", 0.0, "cross_audit.dyad_fallback", self.models.architect),
+        ):
+            with self.subTest(mode=mode):
+                conv = f"conv-spec-cap-{mode}"
+                spec_brief = (
+                    "@spec-cross-audit [cross-audit]\n"
+                    "Audit non-mechanical causal invariants in docs/locked_spec.md; do NOT call edit_file."
+                )
+
+                # Round 1 allowed -> spec_count == 1.
+                exp1 = explain_swarm_route(
+                    {"action": "add", "name": "spec-cross-audit-1", "model": "", "brief": spec_brief},
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp1.decision, "allow")
+                self.assertEqual(exp1.rule_id, expect_rule)
+                self.assertEqual(exp1.effective_model, expect_model)
+                st1 = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+                self.assertEqual(st1[conv]["spec_count"], 1)
+
+                # Doc-only builder, [scout], and [builder-research] MUST NOT reset spec_count.
+                non_reset_workers = (
+                    (
+                        "builder-spec-rev1",
+                        "@builder-spec-rev1 [builder-xhigh]\n"
+                        "Update docs/locked_spec.md. Make zero edits to src/, tests/, or configs/.",
+                    ),
+                    ("repo-scout", "@repo-scout [scout]\nProduce structural digest of src/."),
+                    (
+                        "research-xray",
+                        "@research-xray [builder-research]\nInspect call graph and OOS slices.",
+                    ),
+                )
+                for w_name, w_brief in non_reset_workers:
+                    exp_nr = explain_swarm_route(
+                        {"action": "add", "name": w_name, "brief": w_brief},
+                        claude_quota_override=claude_q,
+                        gemini_quota_override=0.90,
+                        conv_id=conv,
+                    )
+                    self.assertEqual(exp_nr.decision, "allow")
+                st_after_nr = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+                self.assertEqual(st_after_nr[conv]["spec_count"], 1)
+
+                # Round 2 allowed -> spec_count == 2.
+                exp2 = explain_swarm_route(
+                    {"action": "add", "name": "spec-cross-audit-2", "model": "", "brief": spec_brief},
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp2.decision, "allow")
+                self.assertEqual(exp2.rule_id, expect_rule)
+                st2 = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+                self.assertEqual(st2[conv]["spec_count"], 2)
+
+                # Another doc-only builder revision still does not reset spec_count.
+                explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "builder-spec-rev2",
+                        "brief": "@builder-spec-rev2 [builder]\nWrite only docs/locked_spec.md.",
+                    },
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+
+                # Round 3 DENIED with audit.spec_audit_loop_denied and ZERO state mutation on deny!
+                before_prose = self.prose_rounds_path.read_text(encoding="utf-8")
+                before_roster = self.roster_state_path.read_text(encoding="utf-8")
+                with mock.patch("model_router.alloy.atomic_write_json") as mock_write:
+                    exp3 = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "spec-cross-audit-3",
+                            "model": "",
+                            "brief": spec_brief,
+                        },
+                        claude_quota_override=claude_q,
+                        gemini_quota_override=0.90,
+                        conv_id=conv,
+                    )
+                    self.assertEqual(exp3.decision, "deny")
+                    self.assertEqual(exp3.rule_id, "audit.spec_audit_loop_denied")
+                    self.assertIn("max_spec_audit_rounds=2", exp3.reason)
+                    self.assertIn("[allow-spec-audit]", exp3.reason)
+                    mock_write.assert_not_called()
+                self.assertEqual(self.prose_rounds_path.read_text(encoding="utf-8"), before_prose)
+                self.assertEqual(self.roster_state_path.read_text(encoding="utf-8"), before_roster)
+
+                # Stage 4 post-build git diff / --audit-packet dispatches stay allowed even at spec_count=2.
+                exp_s4_cross = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "stage4-cross",
+                        "model": "",
+                        "brief": (
+                            "@stage4-cross [cross-audit]\n"
+                            "Audit git diff of src/engine.py against docs/locked_spec.md; do NOT call edit_file."
+                        ),
+                    },
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_s4_cross.decision, "allow")
+                self.assertNotEqual(exp_s4_cross.rule_id, "audit.spec_audit_loop_denied")
+
+                exp_s4_pkt = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "spec-cross-audit-pkt",
+                        "model": self.models.architect,
+                        "brief": (
+                            "@spec-cross-audit-pkt [architect]\n"
+                            "Audit --audit-packet diff against docs/locked_spec.md; do NOT call edit_file."
+                        ),
+                    },
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_s4_pkt.decision, "allow")
+                self.assertNotEqual(exp_s4_pkt.rule_id, "audit.spec_audit_loop_denied")
+
+                # [allow-spec-audit] overrides in worker header and turn input.
+                exp_ov_hdr = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "spec-cross-audit-ov1",
+                        "model": "",
+                        "brief": f"@spec-cross-audit-ov1 [cross-audit] [allow-spec-audit]\n{spec_brief}",
+                    },
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_ov_hdr.decision, "allow")
+
+                exp_ov_turn = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "spec-cross-audit-ov2",
+                        "model": "",
+                        "brief": spec_brief,
+                    },
+                    last_input="[allow-spec-audit] one extra spec check",
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_ov_turn.decision, "allow")
+
+                # Intervening code-mutating Builder resets BOTH count=0 and spec_count=0!
+                exp_code_build = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "core-builder",
+                        "brief": (
+                            "@core-builder [builder-xhigh]\n"
+                            "Implement locked spec in src/engine.py and tests/test_engine.py."
+                        ),
+                    },
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_code_build.decision, "allow")
+                st_reset = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+                self.assertEqual(st_reset[conv]["count"], 0)
+                self.assertEqual(st_reset[conv]["spec_count"], 0)
+
+                # Subsequent spec audit allowed again with spec_count=1.
+                exp_after_reset = explain_swarm_route(
+                    {"action": "add", "name": "spec-cross-audit-4", "model": "", "brief": spec_brief},
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_after_reset.decision, "allow")
+                self.assertEqual(exp_after_reset.rule_id, expect_rule)
+                st_post = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+                self.assertEqual(st_post[conv]["spec_count"], 1)
+
+        # 4. JSON thresholds.max_spec_audit_rounds override (cap=1 denies on 2nd; cap=0 disables).
+        cfg_file_1 = self.tmp_dir / "spec_cap_1.json"
+        cfg_file_1.write_text(json.dumps({"thresholds": {"max_spec_audit_rounds": 1}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(cfg_file_1)}):
+            cfg1 = load_config()
+        self.assertEqual(cfg1.thresholds.max_spec_audit_rounds, 1)
+        self.assertEqual(cfg1.config_warnings, ())
+        spec_brief_c = "@spec-cross-audit [cross-audit]\nAudit docs/locked_spec.md; do NOT call edit_file."
+        self.assertEqual(
+            explain_swarm_route(
+                {"action": "add", "name": "spec-cross-audit-1", "brief": spec_brief_c},
+                cfg=cfg1,
+                conv_id="conv-spec-cap1",
+            ).decision,
+            "allow",
+        )
+        exp_c2 = explain_swarm_route(
+            {"action": "add", "name": "spec-cross-audit-2", "brief": spec_brief_c},
+            cfg=cfg1,
+            conv_id="conv-spec-cap1",
+        )
+        self.assertEqual(exp_c2.decision, "deny")
+        self.assertEqual(exp_c2.rule_id, "audit.spec_audit_loop_denied")
+
+        cfg0 = dc_replace(cfg, thresholds=dc_replace(cfg.thresholds, max_spec_audit_rounds=0))
+        self.assertEqual(
+            explain_swarm_route(
+                {"action": "add", "name": "spec-cross-audit-3", "brief": spec_brief_c},
+                cfg=cfg0,
+                conv_id="conv-spec-cap1",
+            ).decision,
+            "allow",
+        )
+
+    def test_negative_constraint_code_builds_reset_audit_counters(self) -> None:
+        negative_constraint_code_briefs = (
+            (
+                "builder-neg-fixtures",
+                "@builder-neg-fixtures [builder-xhigh]\n"
+                "Implement classifier updates in src/model_router/alloy.py. Do not modify tests/fixtures.",
+                {"[builder-xhigh]"},
+            ),
+            (
+                "builder-neg-configs",
+                "@builder-neg-configs [builder-xhigh]\n"
+                "Fix routing behavior in src/model_router/alloy.py; do not change configs/.",
+                {"[builder-xhigh]"},
+            ),
+            (
+                "builder-neg-legacy",
+                "@builder-neg-legacy [builder-xhigh]\n"
+                "Patch helper in src/model_router/alloy.py and tests/test_pareto_efficiency_guards.py; "
+                "never touch src/legacy/.",
+                {"[builder-xhigh]"},
+            ),
+            (
+                "builder-impl-spec-no-path",
+                "[builder] Implement locked_spec.md. Do not modify tests/fixtures.",
+                {"[builder]"},
+            ),
+            (
+                "builder-est-no-configs",
+                "[builder] Build the new estimator. Do not change configs/.",
+                {"[builder]"},
+            ),
+            (
+                "builder-est-no-legacy",
+                "[builder] Build the new estimator. Never touch src/legacy/.",
+                {"[builder]"},
+            ),
+            (
+                "builder-outside-core",
+                "[builder] Fix the bug. Do not modify any .py files outside src/core/.",
+                {"[builder]"},
+            ),
+        )
+        for idx, (w_name, w_brief, w_tags) in enumerate(negative_constraint_code_briefs, start=1):
+            with self.subTest(neg_constraint_code_build=w_name):
+                self.assertFalse(
+                    is_doc_only_revision_dispatch(w_name, w_brief, w_tags, "neon.tag_xhigh")
+                )
+                conv_neg = f"conv-neg-reset-{idx}"
+                self.prose_rounds_path.write_text(
+                    json.dumps({conv_neg: {"count": 2, "spec_count": 2, "ts": self.t0}}),
+                    encoding="utf-8",
+                )
+                exp_build = explain_swarm_route(
+                    {"action": "add", "name": w_name, "brief": w_brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.90,
+                    conv_id=conv_neg,
+                    now=self.t0 + 1.0,
+                )
+                self.assertEqual(exp_build.decision, "allow")
+                st_neg = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+                self.assertEqual(st_neg[conv_neg]["count"], 0)
+                self.assertEqual(st_neg[conv_neg]["spec_count"], 0)
+
+        # Broad code freezes and doc-only briefs still remain doc-only and do NOT reset count/spec_count.
+        broad_freeze_doc_only_briefs = (
+            (
+                "spec-editor-zero-edits",
+                "Make zero edits to src/, tests/, or configs/.",
+                {"[builder-xhigh]"},
+            ),
+            (
+                "spec-editor-zero-edits-tagged",
+                "[builder] Make zero edits to src/, tests/, or configs/.",
+                {"[builder]"},
+            ),
+            (
+                "spec-editor-write-only-md",
+                "[builder] Write only docs/spec.md; do not edit any .py files.",
+                {"[builder]"},
+            ),
+            (
+                "spec-editor-fix-broad-freeze",
+                "[builder] Fix equations in docs/spec.md. Make zero edits to src/, tests/, or configs/.",
+                {"[builder]"},
+            ),
+            (
+                "builder-spec-rev",
+                "@builder-spec-rev [builder]\nImplement spec table updates.",
+                {"[builder]"},
+            ),
+            (
+                "spec-editor",
+                "Update docs/locked_spec.md. Do not edit src/foo.py or modify tests/bar.py.",
+                {"[builder]"},
+            ),
+            (
+                "builder-outside-doc",
+                "[builder] Fix equations in docs/spec.md. Make zero edits outside docs/spec.md.",
+                {"[builder]"},
+            ),
+        )
+        for idx, (w_name, w_brief, w_tags) in enumerate(broad_freeze_doc_only_briefs, start=1):
+            with self.subTest(doc_only_non_reset=w_name):
+                self.assertTrue(is_doc_only_revision_dispatch(w_name, w_brief, w_tags, ""))
+                conv_doc = f"conv-doc-nonreset-{idx}"
+                self.prose_rounds_path.write_text(
+                    json.dumps({conv_doc: {"count": 2, "spec_count": 2, "ts": self.t0}}),
+                    encoding="utf-8",
+                )
+                exp_doc = explain_swarm_route(
+                    {"action": "add", "name": w_name, "brief": w_brief},
+                    claude_quota_override=0.60,
+                    gemini_quota_override=0.90,
+                    conv_id=conv_doc,
+                    now=self.t0 + 1.0,
+                )
+                self.assertEqual(exp_doc.decision, "allow")
+                st_doc = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+                self.assertEqual(st_doc[conv_doc]["count"], 2)
+                self.assertEqual(st_doc[conv_doc]["spec_count"], 2)
+
+    def test_post_build_implementation_audit_not_classified_as_spec_only(self) -> None:
+        cfg = RouterConfig.default()
+        impl_brief = (
+            "[cross-audit] Audit the implementation of locked_spec.md "
+            "in src/model_router/alloy.py (tests green)."
+        )
+        post_build_cases = (
+            ("stage4-impl-audit", impl_brief, {"[cross-audit]"}, self.models.forensic.lower()),
+            ("spec-cross-audit", impl_brief, {"[cross-audit]"}, self.models.forensic.lower()),
+            (
+                "reviewer",
+                "[cross-audit] Audit src/model_router/alloy.py against docs/locked_spec.md.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+            (
+                "reviewer",
+                "[cross-audit] Audit the patch diff against docs/locked_spec.md.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+            ),
+        )
+        for name, brief, tags, req_low in post_build_cases:
+            with self.subTest(post_build_audit=name, brief=brief[:40]):
+                self.assertFalse(is_spec_only_audit_dispatch(name, brief, tags, req_low, cfg))
+
+        # Spec-only audit whose brief mentions code paths strictly inside negation remains spec-only.
+        self.assertTrue(
+            is_spec_only_audit_dispatch(
+                "reviewer",
+                "@reviewer [cross-audit]\nAudit docs/locked_spec.md. Do not edit src/foo.py or tests/.",
+                {"[cross-audit]"},
+                self.models.forensic.lower(),
+                cfg,
+            )
+        )
+
+        # Allowed even when spec_count >= 2 (cap reached).
+        conv = "conv-post-build-impl-audit"
+        self.prose_rounds_path.write_text(
+            json.dumps({conv: {"count": 1, "spec_count": 2, "ts": self.t0}}),
+            encoding="utf-8",
+        )
+        exp_impl = explain_swarm_route(
+            {"action": "add", "name": "stage4-impl-audit", "model": "", "brief": impl_brief},
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+            now=self.t0 + 1.0,
+        )
+        self.assertEqual(exp_impl.decision, "allow")
+        self.assertNotEqual(exp_impl.rule_id, "audit.spec_audit_loop_denied")
+
+        conv_spec_named = "conv-spec-named-code-audit"
+        self.prose_rounds_path.write_text(
+            json.dumps({conv_spec_named: {"count": 1, "spec_count": 2, "ts": self.t0}}),
+            encoding="utf-8",
+        )
+        exp_spec_named_code = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "spec-audit-3",
+                "model": "",
+                "brief": "[cross-audit] Audit src/foo.py against locked_spec.md.",
+            },
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv_spec_named,
+            now=self.t0 + 2.0,
+        )
+        self.assertEqual(exp_spec_named_code.decision, "allow")
+        self.assertNotEqual(exp_spec_named_code.rule_id, "audit.spec_audit_loop_denied")
+
+    def test_spec_audit_roster_backfill_and_read_only_replay(self) -> None:
+        t0 = self.t0
+        spec_brief = "@spec-cross-audit [cross-audit]\nAudit docs/locked_spec.md; do NOT call edit_file."
+
+        # 1. Mid-flight upgrade backfill: prose_audit_rounds.json lacks "spec_count",
+        #    while worker_roster.json holds 2 prior spec-cross-audit rounds + doc-only builder + scout.
+        conv_bf = "conv-backfill-legacy"
+        self.prose_rounds_path.write_text(
+            json.dumps({conv_bf: {"count": 1, "ts": t0}}),
+            encoding="utf-8",
+        )
+        self.roster_state_path.write_text(
+            json.dumps(
+                {
+                    f"{conv_bf}:spec-cross-audit-1": {
+                        "role_class": "auditor",
+                        "brief": spec_brief,
+                        "tags": ["[cross-audit]"],
+                        "effective_model": self.models.forensic,
+                        "ts": t0 - 300.0,
+                    },
+                    f"{conv_bf}:builder-spec-rev1": {
+                        "role_class": "tier_b",
+                        "brief": "Update docs/locked_spec.md. Make zero edits to src/, tests/, or configs/.",
+                        "tags": ["[builder-xhigh]"],
+                        "effective_model": self.models.builder_xhigh,
+                        "ts": t0 - 200.0,
+                    },
+                    f"{conv_bf}:repo-scout": {
+                        "role_class": "tier_c",
+                        "brief": "@repo-scout [scout]\nMap src/ layout.",
+                        "tags": ["[scout]"],
+                        "effective_model": self.models.builder_high,
+                        "ts": t0 - 150.0,
+                    },
+                    f"{conv_bf}:spec-cross-audit-2": {
+                        "role_class": "auditor",
+                        "brief": spec_brief,
+                        "tags": ["[cross-audit]"],
+                        "effective_model": self.models.forensic,
+                        "ts": t0 - 100.0,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        exp_bf_deny = explain_swarm_route(
+            {"action": "add", "name": "spec-cross-audit-3", "brief": spec_brief},
+            conv_id=conv_bf,
+            now=t0,
+        )
+        self.assertEqual(exp_bf_deny.decision, "deny")
+        self.assertEqual(exp_bf_deny.rule_id, "audit.spec_audit_loop_denied")
+
+        # Backfill also works when prose_audit_rounds.json does not exist at all,
+        # and resets to 0 when a code-mutating Builder appears later in worker_roster.json.
+        self.prose_rounds_path.unlink()
+        exp_no_prose_deny = explain_swarm_route(
+            {"action": "add", "name": "spec-cross-audit-3", "brief": spec_brief},
+            conv_id=conv_bf,
+            now=t0,
+        )
+        self.assertEqual(exp_no_prose_deny.decision, "deny")
+        self.assertEqual(exp_no_prose_deny.rule_id, "audit.spec_audit_loop_denied")
+
+        roster_with_code = json.loads(self.roster_state_path.read_text(encoding="utf-8"))
+        roster_with_code[f"{conv_bf}:core-builder"] = {
+            "role_class": "tier_a",
+            "brief": "@core-builder [builder-xhigh]\nImplement solver updates in src/solver.py.",
+            "tags": ["[builder-xhigh]"],
+            "effective_model": self.models.builder_xhigh,
+            "ts": t0 - 50.0,
+        }
+        self.roster_state_path.write_text(json.dumps(roster_with_code), encoding="utf-8")
+        exp_bf_reset = explain_swarm_route(
+            {"action": "add", "name": "spec-cross-audit-3", "brief": spec_brief},
+            conv_id=conv_bf,
+            now=t0,
+        )
+        self.assertEqual(exp_bf_reset.decision, "allow")
+        self.assertEqual(exp_bf_reset.rule_id, "cross_audit.forensic")
+
+        # 2. replay_transcripts counts audit.spec_audit_loop_denied under clean_room_audit_blocks (read-only).
+        replay_file = self.tmp_dir / "spec_loop_replay.jsonl"
+        replay_rows = [
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "created_at": iso_utc(t0),
+                    "content": "Lock spec and implement.",
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "model": self.models.architect,
+                    "created_at": iso_utc(t0 + 1),
+                    "tool_calls": [
+                        {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "spec-cross-audit-1",
+                                "brief": spec_brief,
+                            },
+                        },
+                        {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "builder-spec-rev1",
+                                "brief": (
+                                    "@builder-spec-rev1 [builder-xhigh]\n"
+                                    "Update docs/locked_spec.md. Make zero edits to src/, tests/, or configs/."
+                                ),
+                            },
+                        },
+                        {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "spec-cross-audit-2",
+                                "brief": spec_brief,
+                            },
+                        },
+                        {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "repo-scout",
+                                "brief": "@repo-scout [scout]\nMap src/ layout.",
+                            },
+                        },
+                        {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "spec-cross-audit-3",
+                                "brief": spec_brief,
+                            },
+                        },
+                        {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "core-builder",
+                                "brief": "@core-builder [builder-xhigh]\nImplement changes in src/solver.py.",
+                            },
+                        },
+                        {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "stage4-audit",
+                                "brief": (
+                                    "@stage4-audit [cross-audit]\n"
+                                    "Audit git diff of src/solver.py against docs/locked_spec.md."
+                                ),
+                            },
+                        },
+                    ],
+                }
+            ),
+        ]
+        replay_file.write_text("\n".join(replay_rows) + "\n", encoding="utf-8")
+
+        with (
+            mock.patch("model_router.quota.read_quota_cache", side_effect=AssertionError("disk read")),
+            mock.patch("model_router.quota.atomic_write_json", side_effect=AssertionError("disk write")),
+        ):
+            summary = replay_transcripts(replay_file)
+
+        self.assertEqual(summary.rule_counts["audit.spec_audit_loop_denied"], 1)
+        self.assertEqual(summary.prevented_hazards["clean_room_audit_blocks"], 1)
+        self.assertEqual(summary.rule_counts["cross_audit.forensic"], 3)
+
+    def test_cli_module_main_entrypoint_executes_replay_json(self) -> None:
+        t0 = self.t0
+        spec_brief = "@spec-cross-audit [cross-audit]\nAudit docs/locked_spec.md; do NOT call edit_file."
+        replay_file = self.tmp_dir / "cli_main_replay.jsonl"
+        replay_rows = [
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": self.models.architect,
+                    "created_at": iso_utc(t0),
+                    "tool_calls": [
+                        {"name": "swarm", "args": {"action": "add", "name": "spec-cross-audit-1", "brief": spec_brief}},
+                        {"name": "swarm", "args": {"action": "add", "name": "spec-cross-audit-2", "brief": spec_brief}},
+                        {"name": "swarm", "args": {"action": "add", "name": "spec-cross-audit-3", "brief": spec_brief}},
+                    ],
+                }
+            )
+        ]
+        replay_file.write_text("\n".join(replay_rows) + "\n", encoding="utf-8")
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SRC_DIR)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-W",
+                "error::RuntimeWarning",
+                "-m",
+                "model_router.cli",
+                "--replay",
+                str(replay_file),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        self.assertEqual(proc.stderr, "")
+        cli_payload = json.loads(proc.stdout)
+        self.assertEqual(cli_payload["rule_counts"]["audit.spec_audit_loop_denied"], 1)
+        self.assertEqual(cli_payload["prevented_hazards"]["clean_room_audit_blocks"], 1)
 
 
 if __name__ == "__main__":

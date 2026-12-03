@@ -20,6 +20,7 @@ from .text import (
     BYPASS_TURN_FLAGS,
     EXHAUSTED_FLAGS,
     SCOUT_TAGS,
+    SPEC_AUDIT_OVERRIDE_FLAGS,
     extract_turn_flags,
     extract_worker_tags,
     is_carbon_neon_exclusive,
@@ -127,6 +128,153 @@ _RED_BUILD_AUDIT_RE = re.compile(
 _AUDITOR_TAG_STRIP_RE = re.compile(
     r"\[(?:architect|carbon|cross-audit|triad-audit|forensic|opus)\]",
     re.IGNORECASE,
+)
+_READ_ONLY_RESEARCH_DYAD_TAGS: frozenset[str] = frozenset({
+    "[builder-research]",
+    "[neon-research]",
+    "[builder-dyad]",
+    "[neon-dyad]",
+    "[architect-dyad]",
+    "[carbon-dyad]",
+    "[dyad]",
+})
+_EXPLICIT_CODE_BUILDER_TAGS: frozenset[str] = frozenset({
+    "[builder]",
+    "[builder-xhigh]",
+    "[builder-high]",
+    "[neon]",
+    "[neon-kernel]",
+    "[neon-high]",
+})
+_MENTION_OR_TAG_RE = re.compile(r"(?:@[a-z0-9_-]+|\[[^\]\n]{1,40}\])", re.IGNORECASE)
+_CODE_BUILD_IMPERATIVE_VERB_RE = re.compile(
+    r"\b(?:implement|build|wire|fix|patch|refactor)\b",
+    re.IGNORECASE,
+)
+_DOC_ONLY_WRITE_CLAUSE_PATTERN = (
+    r"\b(?:write|edit|update|modify)\s+only\s+(?:(?!(?:\.(?=\s|$)|[\n;])).){1,120}\.(?:md|mdx|rst|txt)\b"
+)
+_DOC_ONLY_WRITE_CLAUSE_RE = re.compile(_DOC_ONLY_WRITE_CLAUSE_PATTERN, re.IGNORECASE)
+_DOC_ONLY_SCOPE_TARGET_PATTERN = (
+    r"(?:(?:the\s+)?(?:`?(?:\./)?[a-z0-9_/*-]+(?:\.[a-z0-9_/*-]+)*\.(?:md|mdx|rst|txt)\b`?"
+    r"|`?(?:\./)?docs?/(?:(?![a-z0-9_/*-]|\.[a-z0-9_/*-])"
+    r"|(?:[a-z0-9_/*-]+(?:\.[a-z0-9_/*-]+)*)/(?![a-z0-9_/*-]|\.[a-z0-9_/*-]))`?"
+    r"|`?docs?\b`?(?!/|\.[a-z0-9_/-]))"
+    r"|the\s+(?:spec(?:ification)?|plan|readme)\b(?!/|\.[a-z0-9_/-]))"
+)
+_NON_DOC_OUTSIDE_QUALIFIER_LOOKAHEAD = (
+    r"(?!`?(?:\s+(?:files?|modules?|paths?|sources?))?"
+    r"\s+(?:outside(?:\s+of)?|except(?:\s+(?:in|for))?|other\s+than)"
+    r"\s+(?!" + _DOC_ONLY_SCOPE_TARGET_PATTERN + r")"
+    r"(?:the\s+)?[`\"']?(?:/?(?:[a-z0-9_*-]|\.(?=[a-z0-9_/*-]))+/"
+    r"|[a-z0-9_*-]+(?:\.[a-z0-9_*-]+)*\.(?:py|pyi|js|ts|tsx|go|rs|c|h|cpp|sh|json|yaml|yml|toml)\b"
+    r"|(?:src|tests?|configs?|hooks|research)\b))"
+)
+_ZERO_CODE_EDITS_RE = re.compile(
+    r"(?:\b(?:zero|0|no)\s+edits?\*{0,2}\s+(?:to|in|across)\s+"
+    r"(?:`?src(?:/(?:[a-z0-9_/*-]|\.(?=[a-z0-9_/*-]))*(?![a-z0-9_/*-]|\.(?=[a-z0-9_/*-]))|\b(?!/))"
+    r"|(?:source\s+)?`?code\b|`?(?:\*\*/|\*)?\.py\b)"
+    + _NON_DOC_OUTSIDE_QUALIFIER_LOOKAHEAD
+    + r"|\b(?:zero|0|no)\s+edits?\*{0,2}\s+outside(?:\s+of)?\s+"
+    + _DOC_ONLY_SCOPE_TARGET_PATTERN
+    + r"|\b(?:do\s+not|don't|never|must\s+not|without)\s+(?:edit\w*|modif\w*|mutat\w*|touch\w*|chang\w*)"
+    r"\s+(?:any\s+)?(?:tracked\s+)?(?:files?\s+in\s+)?"
+    r"(?:`?(?:tests?|configs?)(?:/[a-z0-9_./-]*)?`?\s*(?:,\s*(?:or|and|nor)\b|,|/|\bor\b|\band\b|\bnor\b)\s*){0,2}"
+    r"(?:`?src(?:/(?:[a-z0-9_/*-]|\.(?=[a-z0-9_/*-]))*(?![a-z0-9_/*-]|\.(?=[a-z0-9_/*-]))|\b(?!/))"
+    r"|(?:source\s+)?`?code\b|`?(?:\*\*/|\*)?\.py\b)"
+    + _NON_DOC_OUTSIDE_QUALIFIER_LOOKAHEAD
+    + r"|\b(?:do\s+not|don't|never|must\s+not|without)\s+(?:edit\w*|modif\w*|mutat\w*|touch\w*|chang\w*)"
+    r"\s+(?:any\s+)?(?:tracked\s+)?(?:(?:code|source|other)\s+)?(?:(?:files?|anything|paths?)\s+)?"
+    r"outside(?:\s+of)?\s+"
+    + _DOC_ONLY_SCOPE_TARGET_PATTERN
+    + r"|"
+    + _DOC_ONLY_WRITE_CLAUSE_PATTERN
+    + r")",
+    re.IGNORECASE,
+)
+_BROAD_ZERO_CODE_EDITS_RE = re.compile(
+    r"(?:\b(?:zero|0|no)\s+edits?\*{0,2}\s+(?:to|in|across)\s+"
+    r"(?:`?src(?:/(?![a-z0-9_-]|\.[a-z0-9_/-])|\b(?!/))|(?:source\s+)?`?code\b|`?(?:\*\*/|\*)?\.py\b)"
+    + _NON_DOC_OUTSIDE_QUALIFIER_LOOKAHEAD
+    + r"|\b(?:zero|0|no)\s+edits?\*{0,2}\s+outside(?:\s+of)?\s+"
+    + _DOC_ONLY_SCOPE_TARGET_PATTERN
+    + r"|\b(?:do\s+not|don't|never|must\s+not|without)\s+(?:edit\w*|modif\w*|mutat\w*|touch\w*|chang\w*)"
+    r"\s+(?:any\s+)?(?:tracked\s+)?(?:files?\s+in\s+)?"
+    r"(?:`?(?:tests?|configs?)(?:/[a-z0-9_./-]*)?`?\s*(?:,\s*(?:or|and|nor)\b|,|/|\bor\b|\band\b|\bnor\b)\s*){0,2}"
+    r"(?:`?src(?:/(?![a-z0-9_-]|\.[a-z0-9_/-])|\b(?!/))|(?:source\s+)?`?code\b|`?(?:\*\*/|\*)?\.py\b)"
+    + _NON_DOC_OUTSIDE_QUALIFIER_LOOKAHEAD
+    + r"|\b(?:do\s+not|don't|never|must\s+not|without)\s+(?:edit\w*|modif\w*|mutat\w*|touch\w*|chang\w*)"
+    r"\s+(?:any\s+)?(?:tracked\s+)?(?:(?:code|source|other)\s+)?(?:(?:files?|anything|paths?)\s+)?"
+    r"outside(?:\s+of)?\s+"
+    + _DOC_ONLY_SCOPE_TARGET_PATTERN
+    + r"|"
+    + _DOC_ONLY_WRITE_CLAUSE_PATTERN
+    + r")",
+    re.IGNORECASE,
+)
+_POSITIVE_CODE_BUILD_VERB = (
+    r"(?:implement|build|wire|add|fix|patch|refactor|modify|edit|write|update|create|migrate)"
+)
+_NEGATED_EDIT_CLAUSE_RE = re.compile(
+    r"\b(?:(?:do\s+not|don't|never|must\s+not|cannot|can't|avoid|forbid\w*|prohibit\w*|without)"
+    r"\s+(?:(?:any|all|tracked|source|code)\s+)*"
+    r"(?:call\w*|us\w*|run\w*|invok\w*|mak\w*|perform\w*|apply\w*|edit\w*|modif\w*|mutat\w*"
+    r"|touch\w*|chang\w*|writ\w*|updat\w*|creat\w*|refactor\w*|patch\w*|alter\w*|delet\w*"
+    r"|remov\w*|add\w*|implement\w*|build\w*|wir(?:e\w*|ing)|fix\w*|changes?|edits?|modifications?)"
+    r"|(?:zero|0|no)\s+(?:(?:code|file|tracked|source)\s+)*"
+    r"(?:edits?|changes?|modifications?|mutations?|writes?|updates?|patches?|touches?))"
+    r"(?:(?!(?:,\s*(?:instead|but|however)\b"
+    r"|,\s*and\s+" + _POSITIVE_CODE_BUILD_VERB + r"\b"
+    r"|\s+(?:--|\u2014|\u2013|-)\s+"
+    r"|\.(?=\s|$)"
+    r"|[\n;!?()])).){0,160}",
+    re.IGNORECASE,
+)
+_POSITIVE_CODE_TARGET_RE = re.compile(
+    r"\b"
+    + _POSITIVE_CODE_BUILD_VERB
+    + r"\b(?:(?!(?:\.(?=\s|$)|[\n;])).){0,120}"
+    r"(?:\.py\b|\bsrc/|\btests?/|\bconfigs?/|\bhooks/|\bresearch/)",
+    re.IGNORECASE,
+)
+_SPEC_DOC_REVISION_NAME_RE = re.compile(
+    r"(?:^|[-_])(?:spec|doc|docs|readme|plan)[-_](?:rev|fix|patch|edit|update|sync)[a-z0-9_-]*$"
+)
+_AUDIT_PACKET_FLAG_RE = re.compile(r"--audit-packet\b", re.IGNORECASE)
+_GIT_DIFF_AUDIT_RE = re.compile(
+    r"(?:\bgit\s+(?:-C\s+\S+\s+)?diff\b|--audit-packet\b|\bfrozen\s+`?(?:git\s+)?diff\b|\bfrozen\s+build\b|\bpatch\s+diff\b)",
+    re.IGNORECASE,
+)
+_POST_BUILD_TEST_STATUS_RE = re.compile(
+    r"(?:\btests?\s+(?:green|pass|passed|passing)\b|\bcompileall\b)",
+    re.IGNORECASE,
+)
+_POST_BUILD_IMPL_AUDIT_RE = re.compile(
+    r"\b(?:audit|review|inspect|verify|check)\b(?:\s+(?:the|this|our|new|final))?\s+implementation\b",
+    re.IGNORECASE,
+)
+_SPEC_DOC_TOKEN_PATTERN = (
+    r"(?:locked[_\s-]spec\b|\bspec\.md\b|_spec(?:_[a-z0-9]+)*\.md\b"
+    r"|\bdocs/(?:specs?|plans?)/[a-z0-9_./-]+\.md\b)"
+)
+_SPEC_DOC_PRIMARY_AUDIT_RE = re.compile(
+    r"(?:\bpre[-_\s]?build\b[^\n.;]{0,100}\b(?:cross[-_\s]?)?(?:audit|review)\b"
+    r"|\b(?:cross[-_\s]?)?(?:audit|review)\b[^\n.;]{0,100}\bpre[-_\s]?build\b"
+    r"|\bspec(?:ification)?\s+(?:cross[-_\s]?)?(?:audit|review)\b"
+    r"|\b(?:re-?)?(?:audit|review|inspect|verify|check)\b"
+    r"(?:(?!(?:\.py\b|\bsrc/|\btests?/|\bhooks/|\bagainst\b|\bversus\b|\bvs\.?\b|\.(?=\s|$)|[\n;])).){0,120}"
+    + _SPEC_DOC_TOKEN_PATTERN
+    + r")",
+    re.IGNORECASE,
+)
+_DIRECT_CODE_OBJECT_AUDIT_RE = re.compile(
+    r"\b(?:re-?)?(?:audit|review|inspect|verify|check)\b"
+    r"(?:(?!(?:" + _SPEC_DOC_TOKEN_PATTERN + r"|\bspec(?:ification)?\b|\.(?=\s|$)|[(\n;])).){0,80}"
+    r"(?:\.py\b|\bsrc/|\btests?/|\bhooks/|\bimplementation\b)",
+    re.IGNORECASE,
+)
+_SPEC_AUDIT_NAME_RE = re.compile(
+    r"(?:^|[-_])spec[-_](?:cross[-_])?(?:audit|review)[a-z0-9_-]*$"
 )
 
 
@@ -575,6 +723,88 @@ def is_clean_room_audit_dispatch(
     )
 
 
+def _scrub_negated_edit_clauses(text: str) -> str:
+    """Remove negated edit/mutation constraint clauses so negative path rules do not look like targets."""
+    if not text:
+        return ""
+    return _NEGATED_EDIT_CLAUSE_RE.sub(" ", text)
+
+
+def _has_positive_code_target(brief: str) -> bool:
+    """Return True when a brief contains a positive code-implementation target outside negated clauses."""
+    if not brief:
+        return False
+    scrubbed = _DOC_ONLY_WRITE_CLAUSE_RE.sub(" ", _scrub_negated_edit_clauses(brief))
+    return bool(_POSITIVE_CODE_TARGET_RE.search(scrubbed))
+
+
+def _has_positive_build_verb(brief: str) -> bool:
+    """Return True when a brief contains a non-negated imperative build verb outside code/negation clauses."""
+    if not brief:
+        return False
+    cleaned = _MENTION_OR_TAG_RE.sub(" ", strip_code_spans(brief))
+    scrubbed = _DOC_ONLY_WRITE_CLAUSE_RE.sub(" ", _scrub_negated_edit_clauses(cleaned))
+    return bool(_CODE_BUILD_IMPERATIVE_VERB_RE.search(scrubbed))
+
+
+def is_doc_only_revision_dispatch(
+    w_name: str,
+    brief: str,
+    worker_tags: set[str],
+    rule_id: str = "",
+) -> bool:
+    """Return True when a worker dispatch does not perform a code-implementation wave."""
+    norm_tags = {t.lower() for t in worker_tags} if worker_tags else extract_worker_tags(w_name, brief)
+    if norm_tags & _ARCHITECT_BUILD_TAGS:
+        return False
+    if rule_id == "scout.tag_high" or bool(norm_tags & SCOUT_TAGS):
+        return True
+    if norm_tags & _READ_ONLY_RESEARCH_DYAD_TAGS:
+        return True
+    nm = w_name.strip().lower()
+    if nm and _SPEC_DOC_REVISION_NAME_RE.search(nm):
+        return True
+    if (
+        brief
+        and (norm_tags & _EXPLICIT_CODE_BUILDER_TAGS)
+        and _has_positive_build_verb(brief)
+        and not _BROAD_ZERO_CODE_EDITS_RE.search(brief)
+    ):
+        return False
+    if brief and _ZERO_CODE_EDITS_RE.search(brief):
+        return not _has_positive_code_target(brief)
+    return False
+
+
+def is_spec_only_audit_dispatch(
+    w_name: str,
+    brief: str,
+    worker_tags: set[str],
+    req_lower: str,
+    conf: RouterConfig,
+) -> bool:
+    """Return True when a clean-room audit targets a pre-build spec/plan doc rather than a code diff."""
+    if not is_clean_room_audit_dispatch(w_name, brief, worker_tags, req_lower, conf):
+        return False
+    scrubbed_brief = _scrub_negated_edit_clauses(brief)
+    scrubbed = f"{w_name}\n{scrubbed_brief}"
+    if (
+        _AUDIT_PACKET_FLAG_RE.search(scrubbed)
+        or _GIT_DIFF_AUDIT_RE.search(scrubbed)
+        or _POST_BUILD_TEST_STATUS_RE.search(scrubbed)
+        or _POST_BUILD_IMPL_AUDIT_RE.search(scrubbed)
+    ):
+        return False
+    if _SPEC_DOC_PRIMARY_AUDIT_RE.search(scrubbed_brief):
+        return True
+    if _DIRECT_CODE_OBJECT_AUDIT_RE.search(scrubbed_brief):
+        return False
+    nm = w_name.strip().lower()
+    if nm and _SPEC_AUDIT_NAME_RE.search(nm):
+        return True
+    return False
+
+
 def classify_alloy_worker(
     name: str,
     brief: str,
@@ -677,6 +907,7 @@ def _evaluate_swarm_route(
     roster_entry: dict[str, Any] | None = None,
     *,
     gpt_quota_override: float | None = None,
+    consecutive_spec_rounds: int = 0,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and enforce post-classification model-switch guards."""
     conf = cfg or RouterConfig.default()
@@ -692,6 +923,7 @@ def _evaluate_swarm_route(
         now=now,
         roster_entry=roster_entry,
         gpt_quota_override=gpt_quota_override,
+        consecutive_spec_rounds=consecutive_spec_rounds,
     )
     action = str(args.get("action") or "").strip().lower()
     stored_role = str((roster_entry or {}).get("role_class") or "")
@@ -744,6 +976,7 @@ def _evaluate_swarm_route_core(
     roster_entry: dict[str, Any] | None = None,
     *,
     gpt_quota_override: float | None = None,
+    consecutive_spec_rounds: int = 0,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and return a structured RouteExplanation."""
     conf = conf or RouterConfig.default()
@@ -1068,6 +1301,26 @@ def _evaluate_swarm_route_core(
                     "Clean-room audit policy: Stage 4 audit briefs must not be dispatched on a red/failing "
                     "build. Pass the 0-token deterministic verification suite before spawning a clean-room "
                     "Stage 4 auditor (or pass [allow-red-audit])."
+                ),
+                decision="deny",
+                exclusive_state=carbon_neon_only,
+            )
+        if (
+            is_clean_audit
+            and conf.thresholds.max_spec_audit_rounds > 0
+            and consecutive_spec_rounds >= conf.thresholds.max_spec_audit_rounds
+            and is_spec_only_audit_dispatch(w_name, brief, worker_tags, req_lower, conf)
+            and not ((worker_tags | turn_flags) & SPEC_AUDIT_OVERRIDE_FLAGS)
+        ):
+            return _make(
+                "audit.spec_audit_loop_denied",
+                (
+                    "Clean-room audit policy: pre-build specification audit cap reached "
+                    f"(max_spec_audit_rounds={conf.thresholds.max_spec_audit_rounds}) "
+                    "without an intervening code build. Fold remaining specification notes into "
+                    "pre-registration, advance to Stage 2 code implementation + deterministic "
+                    "compileall/pytest verification, and run Stage 4 clean-room audit once on "
+                    "the verified git diff (or pass [allow-spec-audit])."
                 ),
                 decision="deny",
                 exclusive_state=carbon_neon_only,
@@ -1893,6 +2146,43 @@ def _load_worker_roster_state(conf: RouterConfig, cur_now: float) -> tuple[dict[
     return pruned, len(pruned) != len(raw)
 
 
+def _infer_spec_rounds_from_roster(
+    conv_key: str,
+    roster_state: dict[str, dict[str, Any]],
+    conf: RouterConfig,
+) -> int:
+    """Backfill consecutive pre-build spec-only audit rounds from worker_roster.json when spec_count is absent."""
+    if not conv_key or not roster_state:
+        return 0
+    prefix = f"{conv_key}:"
+    ordered: list[tuple[float, str, dict[str, Any]]] = []
+    for key, val in roster_state.items():
+        if not key.startswith(prefix) or not isinstance(val, dict):
+            continue
+        raw_ts = val.get("ts", 0.0)
+        ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
+        ordered.append((ts, key[len(prefix) :], val))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    spec_count = 0
+    for _, w_name, val in ordered:
+        role_class = str(val.get("role_class") or "")
+        brief = str(val.get("brief") or "")
+        raw_tags = val.get("tags")
+        tags: set[str] = (
+            {str(t).lower() for t in raw_tags if isinstance(t, str)}
+            if isinstance(raw_tags, list)
+            else extract_worker_tags(w_name, brief)
+        )
+        if role_class in ("tier_a", "tier_b", "tier_c"):
+            if not is_doc_only_revision_dispatch(w_name, brief, tags):
+                spec_count = 0
+        elif role_class == "auditor":
+            eff_model = str(val.get("effective_model") or "").strip().lower()
+            if is_spec_only_audit_dispatch(w_name, brief, tags, eff_model, conf):
+                spec_count += 1
+    return spec_count
+
+
 def apply_route_state_update(
     exp: RouteExplanation,
     args: dict[str, Any],
@@ -1902,6 +2192,7 @@ def apply_route_state_update(
     cur_now: float,
     prose_state: dict[str, dict[str, Any]],
     roster_state: dict[str, dict[str, Any]],
+    current_spec_rounds: int = 0,
 ) -> tuple[bool, bool]:
     """Apply in-memory prose-audit round and worker-roster updates for an evaluated route."""
     prose_dirty = False
@@ -1926,16 +2217,35 @@ def apply_route_state_update(
         and not (worker_tags & _ARCHITECT_BUILD_TAGS)
         and eff_low == conf.models.architect.lower()
     )
+    is_spec_audit_allowed = (
+        action == "add"
+        and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
+        and is_spec_only_audit_dispatch(
+            w_name,
+            brief,
+            worker_tags,
+            str(args.get("model") or "").strip().lower(),
+            conf,
+        )
+    )
     is_builder_spawn = (
         exp.rule_id not in ("carbon.prose_audit_cap_redirect", "grunt.explicit_tag", "grunt.heuristic")
         and eff_low in builder_models
     )
+    is_doc_only_builder = is_doc_only_revision_dispatch(w_name, brief, worker_tags, exp.rule_id)
+    is_code_builder_spawn = action == "add" and is_builder_spawn and not is_doc_only_builder
 
-    if is_prose_audit_allowed:
-        prose_state[conv_key] = {"count": current_rounds + 1, "ts": cur_now}
+    if is_prose_audit_allowed or is_spec_audit_allowed:
+        prose_state[conv_key] = {
+            "count": current_rounds + (1 if is_prose_audit_allowed else 0),
+            "spec_count": current_spec_rounds + (1 if is_spec_audit_allowed else 0),
+            "ts": cur_now,
+        }
         prose_dirty = True
-    elif is_builder_spawn and (current_rounds != 0 or conv_key in prose_state):
-        prose_state[conv_key] = {"count": 0, "ts": cur_now}
+    elif is_code_builder_spawn and (
+        current_rounds != 0 or current_spec_rounds != 0 or conv_key in prose_state
+    ):
+        prose_state[conv_key] = {"count": 0, "spec_count": 0, "ts": cur_now}
         prose_dirty = True
 
     if action == "add" and w_lower:
@@ -2021,6 +2331,7 @@ def explain_swarm_route(
             claude_quota_override=claude_quota_override,
             gemini_quota_override=gemini_quota_override,
             consecutive_prose_rounds=0,
+            consecutive_spec_rounds=0,
             gemini_reset_ts_override=gemini_reset_ts_override,
             now=now,
         )
@@ -2030,6 +2341,10 @@ def explain_swarm_route(
     roster_state, roster_dirty = _load_worker_roster_state(conf, cur_now)
     entry = state.get(conv_key)
     current_rounds = int(entry.get("count", 0)) if isinstance(entry, dict) else 0
+    if isinstance(entry, dict) and "spec_count" in entry:
+        current_spec_rounds = int(entry.get("spec_count", 0))
+    else:
+        current_spec_rounds = _infer_spec_rounds_from_roster(conv_key, roster_state, conf)
     roster_entry = roster_state.get(f"{conv_key}:{w_lower}") if (action == "model" and w_lower) else None
 
     exp = _evaluate_swarm_route(
@@ -2040,6 +2355,7 @@ def explain_swarm_route(
         claude_quota_override=claude_quota_override,
         gemini_quota_override=gemini_quota_override,
         consecutive_prose_rounds=current_rounds,
+        consecutive_spec_rounds=current_spec_rounds,
         gemini_reset_ts_override=gemini_reset_ts_override,
         now=now,
         roster_entry=roster_entry,
@@ -2054,6 +2370,7 @@ def explain_swarm_route(
         cur_now,
         state,
         roster_state,
+        current_spec_rounds=current_spec_rounds,
     )
     dirty = dirty or prose_updated
     roster_dirty = roster_dirty or roster_updated

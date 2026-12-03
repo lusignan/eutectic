@@ -596,6 +596,172 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         )
         self.assertEqual(rationale_ok, {})
 
+    def test_claude_code_spec_audit_convergence_cap_and_code_builder_reset(self) -> None:
+        cfg = RouterConfig.default("claude-code")
+        sess = "cc-spec-cap"
+        spec_prompt = (
+            "@spec-cross-audit [cross-audit]\n"
+            "Audit non-mechanical causal invariants in docs/locked_spec.md; do NOT call edit_file."
+        )
+
+        # Round 1 + doc-only revision + Round 2 are allowed.
+        self.assertEqual(
+            decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess,
+                    "tool_name": "Task",
+                    "tool_input": {
+                        "description": "spec-cross-audit-1",
+                        "model": "opus",
+                        "prompt": spec_prompt,
+                    },
+                },
+                cfg=cfg,
+            ),
+            {},
+        )
+        self.assertEqual(
+            decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess,
+                    "tool_name": "Task",
+                    "tool_input": {
+                        "description": "builder-spec-rev1",
+                        "model": "sonnet",
+                        "prompt": (
+                            "@builder-spec-rev1 [builder]\n"
+                            "Update docs/locked_spec.md. Make zero edits to src/, tests/, or configs/."
+                        ),
+                    },
+                },
+                cfg=cfg,
+            ),
+            {},
+        )
+        self.assertEqual(
+            decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess,
+                    "tool_name": "Agent",
+                    "tool_input": {
+                        "description": "spec-cross-audit-2",
+                        "model": "opus",
+                        "prompt": spec_prompt,
+                    },
+                },
+                cfg=cfg,
+            ),
+            {},
+        )
+
+        # Round 3 is denied and propagates audit.spec_audit_loop_denied via Claude Code hookSpecificOutput.
+        deny_r3 = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": sess,
+                "tool_name": "Task",
+                "tool_input": {
+                    "description": "spec-cross-audit-3",
+                    "model": "opus",
+                    "prompt": spec_prompt,
+                },
+            },
+            cfg=cfg,
+        )
+        self.assertIn("hookSpecificOutput", deny_r3)
+        hso = deny_r3["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "PreToolUse")
+        self.assertEqual(hso["permissionDecision"], "deny")
+        self.assertIn("audit.spec_audit_loop_denied", hso["permissionDecisionReason"])
+        self.assertIn("max_spec_audit_rounds=2", hso["permissionDecisionReason"])
+
+        # [allow-spec-audit] overrides cap; Stage 4 git diff audit is not treated as spec-only.
+        self.assertEqual(
+            decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess,
+                    "last_user_input": "[allow-spec-audit] explicit extra spec check",
+                    "tool_name": "Task",
+                    "tool_input": {
+                        "description": "spec-cross-audit-ov",
+                        "model": "opus",
+                        "prompt": spec_prompt,
+                    },
+                },
+                cfg=cfg,
+            ),
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "permissionDecisionReason": (
+                        "Model Router [carbon.prose_audit_cap_redirect]: Consecutive Architect "
+                        "prose-audit cap reached (max_prose_audit_rounds=2) without an intervening "
+                        "Builder spawn; redirected to sonnet."
+                    ),
+                    "updatedInput": {
+                        "description": "spec-cross-audit-ov",
+                        "model": "sonnet",
+                        "prompt": spec_prompt,
+                    },
+                }
+            },
+        )
+
+        # Code-mutating Builder resets count and spec_count so subsequent spec audit is allowed on opus.
+        self.assertEqual(
+            decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess,
+                    "tool_name": "Task",
+                    "tool_input": {
+                        "description": "core-builder",
+                        "model": "sonnet",
+                        "prompt": "@core-builder [builder]\nImplement auth fixes in src/auth.py.",
+                    },
+                },
+                cfg=cfg,
+            ),
+            {},
+        )
+        self.assertEqual(
+            decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess,
+                    "tool_name": "Task",
+                    "tool_input": {
+                        "description": "stage4-diff-audit",
+                        "model": "opus",
+                        "prompt": "@stage4-diff-audit [cross-audit]\nAudit git diff of src/auth.py against docs/locked_spec.md.",
+                    },
+                },
+                cfg=cfg,
+            ),
+            {},
+        )
+        self.assertEqual(
+            decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess,
+                    "tool_name": "Task",
+                    "tool_input": {
+                        "description": "spec-cross-audit-4",
+                        "model": "opus",
+                        "prompt": spec_prompt,
+                    },
+                },
+                cfg=cfg,
+            ),
+            {},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
