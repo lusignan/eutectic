@@ -2072,6 +2072,449 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         self.assertEqual(cli_payload["rule_counts"]["audit.spec_audit_loop_denied"], 1)
         self.assertEqual(cli_payload["prevented_hazards"]["clean_room_audit_blocks"], 1)
 
+    def test_worktree_paths_governed_by_horizon_and_trajectory_while_brain_stays_exempt(self) -> None:
+        wt_unix = "/workspace/.gemini/antigravity/worktrees/conv-1/wt-a/research/mod.py"
+        wt_win = r"C:\workspace\.gemini\antigravity\worktrees\conv-1\wt-a\research\mod.py"
+        brain_path = "/workspace/.gemini/antigravity/brain/conv-1/plan.json"
+        gemini_cfg_path = "/workspace/.gemini/config/settings.json"
+
+        # 1. Worker context horizon governs worktree edits at/above max_worker_turns, not brain/config paths.
+        header = json.dumps(
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "<swarm_worker> @w-wt [builder-xhigh]"}
+        )
+        rows_49 = [
+            header,
+            *[
+                json.dumps({"step_index": i + 1, "type": "PLANNER_RESPONSE", "content": f"step {i}"})
+                for i in range(49)
+            ],
+        ]
+        self.transcript_path.write_text(header + "\n", encoding="utf-8")
+        self.transcript_full_path.write_text("\n".join(rows_49) + "\n", encoding="utf-8")
+
+        self.assertEqual(
+            decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": self.models.builder_xhigh,
+                    "conversationId": "w-wt-horizon",
+                    "transcriptPath": str(self.transcript_path),
+                    "toolCall": {"name": "edit_file", "args": {"Path": wt_unix}},
+                }
+            ),
+            {"decision": "allow"},
+        )
+
+        rows_51 = [
+            *rows_49,
+            json.dumps({"step_index": 50, "type": "PLANNER_RESPONSE", "content": "step 49"}),
+            json.dumps({"step_index": 51, "type": "PLANNER_RESPONSE", "content": "step 50"}),
+        ]
+        self.transcript_full_path.write_text("\n".join(rows_51) + "\n", encoding="utf-8")
+
+        for wt_path in (wt_unix, wt_win):
+            with self.subTest(wt_path=wt_path):
+                res_wt = decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": self.models.builder_xhigh,
+                        "conversationId": "w-wt-horizon",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "edit_file", "args": {"Path": wt_path}},
+                    }
+                )
+                self.assertEqual(res_wt["decision"], "deny")
+                self.assertTrue(set(res_wt.keys()).issubset({"decision", "reason", "overwrite"}))
+                self.assertIn("[worker.context_horizon_exceeded]", res_wt["reason"])
+                self.assertIn("post_message", res_wt["reason"])
+                self.assertIn("@coordinator", res_wt["reason"])
+                self.assertIn("swarm_wait", res_wt["reason"])
+
+        for exempt_path in (brain_path, gemini_cfg_path):
+            with self.subTest(exempt_path=exempt_path):
+                self.assertEqual(
+                    decide(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "modelName": self.models.builder_xhigh,
+                            "conversationId": "w-wt-horizon",
+                            "transcriptPath": str(self.transcript_path),
+                            "toolCall": {"name": "write_file", "args": {"Path": exempt_path}},
+                        }
+                    ),
+                    {"decision": "allow"},
+                )
+
+        # 2. Edit-trajectory failure-streak guard governs worktree edits, while brain stays exempt.
+        wt_fail_tr = self.tmp_dir / "w_wt_fail.jsonl"
+        wt_fail_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "<swarm_worker> @w-wt [builder-high]"}
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [
+                                {"id": "c1", "name": "run_command", "args": {"CommandLine": "pytest -q"}}
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "TOOL_RESULT",
+                            "tool_call_id": "c1",
+                            "content": "=== 1 failed, 4 passed in 0.2s ===",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        res_traj = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": self.models.builder_high,
+                "conversationId": "w-wt-traj",
+                "transcriptPath": str(wt_fail_tr),
+                "toolCall": {"name": "edit_file", "args": {"Path": wt_unix}},
+            }
+        )
+        self.assertEqual(res_traj["decision"], "deny")
+        self.assertIn("[trajectory.escalate_to_xhigh]", res_traj["reason"])
+
+        self.assertEqual(
+            decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": self.models.builder_high,
+                    "conversationId": "w-wt-traj",
+                    "transcriptPath": str(wt_fail_tr),
+                    "toolCall": {"name": "write_file", "args": {"Path": brain_path}},
+                }
+            ),
+            {"decision": "allow"},
+        )
+
+        # 3. Inline parent edit cap also governs worktree files while keeping brain/config exempt.
+        parent_tr = self.tmp_dir / "parent_wt_edits.jsonl"
+        parent_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Patch files"}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "batch 1"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        for idx in range(5):
+            self.assertEqual(
+                decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": "orchestrator (carbon)",
+                        "conversationId": "conv-parent-wt",
+                        "lastUserInput": "Patch files",
+                        "transcriptPath": str(parent_tr),
+                        "toolCall": {
+                            "name": "edit_file",
+                            "args": {"Path": f"/workspace/.gemini/antigravity/worktrees/conv-1/wt-a/research/m{idx}.py"},
+                        },
+                    }
+                ),
+                {"decision": "allow"},
+            )
+        res_parent_wt = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": "orchestrator (carbon)",
+                "conversationId": "conv-parent-wt",
+                "lastUserInput": "Patch files",
+                "transcriptPath": str(parent_tr),
+                "toolCall": {"name": "edit_file", "args": {"Path": wt_unix}},
+            }
+        )
+        self.assertEqual(res_parent_wt["decision"], "deny")
+        self.assertEqual(
+            decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": "orchestrator (carbon)",
+                    "conversationId": "conv-parent-wt",
+                    "lastUserInput": "Patch files",
+                    "transcriptPath": str(parent_tr),
+                    "toolCall": {"name": "write_file", "args": {"Path": brain_path}},
+                }
+            ),
+            {"decision": "allow"},
+        )
+
+    def test_shell_horizon_cap_enforced_with_clean_git_handoff_exemption(self) -> None:
+        header = json.dumps(
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "<swarm_worker> @w-shell [builder-xhigh]"}
+        )
+        rows_49 = [
+            header,
+            *[
+                json.dumps({"step_index": i + 1, "type": "PLANNER_RESPONSE", "content": f"step {i}"})
+                for i in range(49)
+            ],
+        ]
+        self.transcript_path.write_text(header + "\n", encoding="utf-8")
+        self.transcript_full_path.write_text("\n".join(rows_49) + "\n", encoding="utf-8")
+
+        # Under horizon (49 turns), normal python shell commands are allowed.
+        self.assertEqual(
+            decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": self.models.builder_xhigh,
+                    "conversationId": "w-shell-horizon",
+                    "transcriptPath": str(self.transcript_path),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
+                }
+            ),
+            {"decision": "allow"},
+        )
+
+        # At/above horizon (51 turns), non-handoff shell commands and shell-chaining bypasses are denied.
+        rows_51 = [
+            *rows_49,
+            json.dumps({"step_index": 50, "type": "PLANNER_RESPONSE", "content": "step 49"}),
+            json.dumps({"step_index": 51, "type": "PLANNER_RESPONSE", "content": "step 50"}),
+        ]
+        self.transcript_full_path.write_text("\n".join(rows_51) + "\n", encoding="utf-8")
+
+        denied_commands = (
+            "python3 -c 'print(1)'",
+            "pytest -q",
+            "git status && python3 probe.py",
+            "git status; python3 probe.py",
+            "git status || python3 probe.py",
+            "git log | python3 -c 'import sys'",
+            "git status & python3 probe.py",
+            "git status\npython3 probe.py",
+            'git commit -m "$(python3 probe.py)"',
+            'git commit -m "`python3 probe.py`"',
+            'git -c core.pager="python3 probe.py" log',
+            "GIT_EXTERNAL_DIFF=python3 git diff",
+            "git diff --ext-diff",
+            "git diff --output=/tmp/patch.py",
+            "git status > /tmp/status.txt",
+            "git checkout main",
+            "git push origin main",
+            "cd /workspace/.gemini/antigravity/worktrees/conv-1/wt-a",
+        )
+        for cmd in denied_commands:
+            with self.subTest(denied_cmd=cmd):
+                res = decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": self.models.builder_xhigh,
+                        "conversationId": "w-shell-horizon",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    }
+                )
+                self.assertEqual(res["decision"], "deny")
+                self.assertTrue(set(res.keys()).issubset({"decision", "reason", "overwrite"}))
+                self.assertIn("[worker.context_horizon_exceeded]", res["reason"])
+                self.assertIn("post_message", res["reason"])
+                self.assertIn("@coordinator", res["reason"])
+                self.assertIn("swarm_wait", res["reason"])
+
+        # Clean read-only / commit handoff git commands remain permitted.
+        allowed_handoff_commands = (
+            "git status",
+            "git status -s",
+            "git diff",
+            "git diff --stat HEAD",
+            "git log -n 5 --oneline",
+            "git add research/mod.py",
+            'git commit -m "checkpoint: verified worktree changes"',
+            'git commit -m "checkpoint: handle a && b; c > d"',
+            "git commit -m 'literal $(not_executed) ok'",
+            "git -C /workspace/.gemini/antigravity/worktrees/conv-1/wt-a status -s",
+            'git --no-pager diff --cached',
+            'git add research/mod.py && git commit -m "checkpoint"',
+            'cd /workspace/.gemini/antigravity/worktrees/conv-1/wt-a && git add research/mod.py && git commit -m "checkpoint"',
+        )
+        for cmd in allowed_handoff_commands:
+            with self.subTest(allowed_cmd=cmd):
+                self.assertEqual(
+                    decide(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "modelName": self.models.builder_xhigh,
+                            "conversationId": "w-shell-horizon",
+                            "transcriptPath": str(self.transcript_path),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                        }
+                    ),
+                    {"decision": "allow"},
+                )
+
+        # [allow-long-worker] override re-allows python shell commands.
+        rows_override = [
+            *rows_51,
+            json.dumps(
+                {
+                    "step_index": 52,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "@w-shell [allow-long-worker] run final verification command",
+                }
+            ),
+        ]
+        self.transcript_full_path.write_text("\n".join(rows_override) + "\n", encoding="utf-8")
+        self.assertEqual(
+            decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": self.models.builder_xhigh,
+                    "conversationId": "w-shell-horizon",
+                    "transcriptPath": str(self.transcript_path),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
+                }
+            ),
+            {"decision": "allow"},
+        )
+
+        # Non-worker parent session running run_command at 55 turns is not blocked by worker horizon.
+        parent_long_tr = self.tmp_dir / "parent_long.jsonl"
+        parent_long_rows = [
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Run probe."}),
+            *[
+                json.dumps({"step_index": i + 1, "type": "PLANNER_RESPONSE", "content": f"turn {i}"})
+                for i in range(55)
+            ],
+        ]
+        parent_long_tr.write_text("\n".join(parent_long_rows) + "\n", encoding="utf-8")
+        self.assertEqual(
+            decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": "orchestrator (carbon)",
+                    "conversationId": "parent-long",
+                    "lastUserInput": "Run probe.",
+                    "transcriptPath": str(parent_long_tr),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -c 'print(1)'"}},
+                }
+            ),
+            {"decision": "allow"},
+        )
+
+        # Claude Code sidechain worker Bash tool obeys the same horizon cap + git handoff exemption.
+        sub_dir = self.tmp_dir / "proj_bash" / "subagents"
+        sub_dir.mkdir(parents=True)
+        cc_worker = sub_dir / "agent-bash.jsonl"
+        cc_rows = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "isSidechain": True,
+                    "message": {"role": "user", "content": "@w-cc [builder-xhigh] Implement module."},
+                }
+            ),
+            *[
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "isSidechain": True,
+                        "message": {"role": "assistant", "model": "sonnet", "content": f"turn {i}"},
+                    }
+                )
+                for i in range(51)
+            ],
+        ]
+        cc_worker.write_text("\n".join(cc_rows) + "\n", encoding="utf-8")
+        cc_cfg = RouterConfig.default("claude-code")
+
+        for cc_denied in ("python3 probe.py", "git status && python3 probe.py"):
+            res_cc = decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "cc-bash-1",
+                    "transcript_path": str(cc_worker),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cc_denied},
+                },
+                cfg=cc_cfg,
+            )
+            self.assertEqual(res_cc["hookSpecificOutput"]["permissionDecision"], "deny")
+            reason_cc = res_cc["hookSpecificOutput"]["permissionDecisionReason"]
+            self.assertIn("worker.context_horizon_exceeded", reason_cc)
+            self.assertIn("@coordinator", reason_cc)
+            self.assertIn("swarm_wait", reason_cc)
+
+        for cc_allowed in ("git status -s", 'git add src/mod.py && git commit -m "checkpoint"'):
+            self.assertEqual(
+                decide(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "session_id": "cc-bash-1",
+                        "transcript_path": str(cc_worker),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": cc_allowed},
+                    },
+                    cfg=cc_cfg,
+                ),
+                {},
+            )
+
+        # Replay tracks over-horizon worktree edits and non-handoff shell commands while exempting clean git handoff.
+        replay_wt = self.tmp_dir / "replay_wt_shell.jsonl"
+        replay_wt_rows = [
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "model": self.models.builder_xhigh,
+                    "content": "<swarm_worker> @w-wt-shell [builder-xhigh] Implement.",
+                }
+            ),
+            *[
+                json.dumps(
+                    {
+                        "step_index": i + 1,
+                        "type": "PLANNER_RESPONSE",
+                        "model": self.models.builder_xhigh,
+                        "tool_calls": (
+                            [
+                                {
+                                    "name": "edit_file",
+                                    "args": {
+                                        "Path": "/workspace/.gemini/antigravity/worktrees/c1/wt/research/mod.py"
+                                    },
+                                },
+                                {
+                                    "name": "write_file",
+                                    "args": {"Path": "/workspace/.gemini/antigravity/brain/c1/plan.json"},
+                                },
+                                {"name": "run_command", "args": {"CommandLine": "git status -s"}},
+                                {"name": "run_command", "args": {"CommandLine": "git status && python3 probe.py"}},
+                            ]
+                            if i == 50
+                            else []
+                        ),
+                    }
+                )
+                for i in range(51)
+            ],
+        ]
+        replay_wt.write_text("\n".join(replay_wt_rows) + "\n", encoding="utf-8")
+        with (
+            mock.patch("model_router.quota.read_quota_cache", side_effect=AssertionError("disk read")),
+            mock.patch("model_router.quota.atomic_write_json", side_effect=AssertionError("disk write")),
+        ):
+            summary = replay_transcripts(replay_wt)
+        self.assertEqual(summary.rule_counts["worker.context_horizon_exceeded"], 2)
+        self.assertEqual(summary.prevented_hazards["worker_horizon_cap_blocks"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

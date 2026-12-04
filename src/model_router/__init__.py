@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 from .adapters import (
     CLAUDE_CODE_EDIT_TOOLS,
     CLAUDE_CODE_READ_TOOLS,
+    CLAUDE_CODE_SHELL_TOOLS,
     detect_harness,
     format_claude_code_pre_tool_output,
     handle_claude_code_payload,
@@ -47,6 +48,7 @@ from .guards import (
     EDIT_TOOLS,
     EXECUTOR_OP_TOOLS,
     READ_TOOLS,
+    SHELL_TOOLS,
     check_worker_context_horizon,
     check_worker_edit_trajectory,
     handle_edit,
@@ -56,6 +58,7 @@ from .guards import (
     handle_workflow,
     infer_claude_last_user_input,
     is_gemini_parent,
+    is_handoff_git_command,
     is_parent_executor,
 )
 from .quota import (
@@ -165,6 +168,7 @@ __all__ = [
     "BYPASS_TURN_FLAGS",
     "CLAUDE_CODE_EDIT_TOOLS",
     "CLAUDE_CODE_READ_TOOLS",
+    "CLAUDE_CODE_SHELL_TOOLS",
     "CLEAN_ROOM_OVERRIDE_FLAGS",
     "DOC_EXTENSIONS",
     "EDIT_TOOLS",
@@ -180,6 +184,7 @@ __all__ = [
     "RED_AUDIT_OVERRIDE_FLAGS",
     "SCHEDULE_OVERRIDE_FLAGS",
     "SCOUT_TAGS",
+    "SHELL_TOOLS",
     "SPEC_AUDIT_OVERRIDE_FLAGS",
     "AlloyConfig",
     "AuditPacket",
@@ -227,6 +232,7 @@ __all__ = [
     "is_doc_only_revision_dispatch",
     "is_gemini_parent",
     "is_grunt_task",
+    "is_handoff_git_command",
     "is_light_grunt",
     "is_neon_xhigh_task",
     "is_parent_executor",

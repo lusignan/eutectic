@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .adapters import CLAUDE_CODE_EDIT_TOOLS, CLAUDE_CODE_READ_TOOLS, _is_claude_code_architect_parent
+from .adapters import (
+    CLAUDE_CODE_EDIT_TOOLS,
+    CLAUDE_CODE_READ_TOOLS,
+    CLAUDE_CODE_SHELL_TOOLS,
+    _is_claude_code_architect_parent,
+)
 from .alloy import (
     RouteExplanation,
     _evaluate_swarm_route,
@@ -24,15 +29,18 @@ from .guards import (
     EDIT_TOOLS,
     EXECUTOR_OP_TOOLS,
     READ_TOOLS,
+    SHELL_TOOLS,
     _extract_cmd_from_args,
     _flatten_content_text,
     _is_architect_or_gemini_parent,
     _is_command_tool,
+    _is_non_worktree_gemini_state_path,
     _is_post_message_tool,
     handle_schedule,
     handle_subagent,
     handle_workflow,
     is_gemini_parent,
+    is_handoff_git_command,
     is_parent_executor,
 )
 from .quota import (
@@ -635,6 +643,28 @@ def _replay_single_file(
         exec_count = 0
         exec_batches = []
 
+    def _simulate_shell_horizon(
+        op_args: dict[str, Any],
+        conf: RouterConfig,
+        *,
+        is_worker_flag: bool,
+    ) -> bool:
+        if not is_worker_flag:
+            return False
+        turn_flags = extract_turn_flags(last_user_input)
+        if turn_flags & (BYPASS_TURN_FLAGS | INLINE_EDIT_TURN_FLAGS | LONG_WORKER_OVERRIDE_FLAGS):
+            return False
+        if is_handoff_git_command(_extract_cmd_from_args(op_args)):
+            return False
+        max_turns = conf.thresholds.max_worker_turns
+        if max_turns > 0 and worker_turns >= max_turns and not worker_allow_long:
+            acc.prevented_hazards["worker_horizon_cap_blocks"] += 1
+            acc.rule_counts["worker.context_horizon_exceeded"] = (
+                acc.rule_counts.get("worker.context_horizon_exceeded", 0) + 1
+            )
+            return True
+        return False
+
     def _simulate_read_or_executor_op(
         op_args: dict[str, Any],
         tname: str,
@@ -665,7 +695,11 @@ def _replay_single_file(
             or ""
         )
         normalized_target = target_path.replace("\\", "/")
-        if any(seg in normalized_target for seg in ("/.gemini/", "/brain/", "/.claude/", "/.agents/")):
+        if (
+            _is_non_worktree_gemini_state_path(normalized_target)
+            or "/.claude/" in normalized_target
+            or "/.agents/" in normalized_target
+        ):
             return
 
         batch_id = f"b{batch_idx}"
@@ -732,7 +766,7 @@ def _replay_single_file(
         if edit_args.get("ArtifactMetadata") is not None or bool(edit_args.get("IsArtifact")):
             return
         normalized_target = target_path.replace("\\", "/")
-        if "/.gemini/" in normalized_target or "/brain/" in normalized_target:
+        if _is_non_worktree_gemini_state_path(normalized_target):
             return
 
         if is_worker_flag:
@@ -1018,6 +1052,12 @@ def _replay_single_file(
                                     is_claude_code=True,
                                     is_worker_flag=is_worker,
                                 )
+                            elif tname in CLAUDE_CODE_SHELL_TOOLS:
+                                _simulate_shell_horizon(
+                                    parsed_in,
+                                    cc_cfg,
+                                    is_worker_flag=is_worker,
+                                )
                     continue
 
                 # Antigravity USER_INPUT
@@ -1144,6 +1184,19 @@ def _replay_single_file(
                                 is_claude_code=False,
                                 is_worker_flag=is_worker,
                             )
+                        elif tname in SHELL_TOOLS:
+                            if not _simulate_shell_horizon(
+                                parsed_a,
+                                agy_cfg,
+                                is_worker_flag=is_worker,
+                            ) and tname in EXECUTOR_OP_TOOLS:
+                                _simulate_read_or_executor_op(
+                                    parsed_a,
+                                    tname,
+                                    agy_cfg,
+                                    is_claude_code=False,
+                                    is_worker_flag=is_worker,
+                                )
                         elif tname in EXECUTOR_OP_TOOLS:
                             _simulate_read_or_executor_op(
                                 parsed_a,

@@ -13,6 +13,8 @@ from .config import MODEL_PRESETS, RouterConfig, load_config
 from .guards import (
     EDIT_TOOLS,
     EXECUTOR_OP_TOOLS,
+    SHELL_TOOLS,
+    check_worker_context_horizon,
     handle_edit,
     handle_read_or_executor_op,
     handle_schedule,
@@ -90,6 +92,16 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
         return _sanitize_antigravity_response(
             handle_edit(raw_args, model_name, edit_conv_id, last_input, transcript_path, conf)
         )
+    if tool_name in SHELL_TOOLS:
+        shell_horizon_deny = check_worker_context_horizon(
+            raw_args,
+            last_input,
+            transcript_path,
+            conf,
+            tool_name=tool_name,
+        )
+        if shell_horizon_deny is not None:
+            return _sanitize_antigravity_response(shell_horizon_deny)
     if tool_name in EXECUTOR_OP_TOOLS:
         op_conv_id = str(payload.get("conversationId") or "default")
         return _sanitize_antigravity_response(

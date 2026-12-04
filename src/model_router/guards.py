@@ -46,8 +46,36 @@ READ_TOOLS: frozenset[str] = frozenset({
     "list_dir",
 })
 
+SHELL_TOOLS: frozenset[str] = frozenset({
+    "run_command",
+    "Bash",
+})
+
 EXECUTOR_OP_TOOLS: frozenset[str] = READ_TOOLS | frozenset({
     "run_command",
+})
+
+_HANDOFF_GIT_SUBCOMMANDS: frozenset[str] = frozenset({
+    "status",
+    "diff",
+    "log",
+    "add",
+    "commit",
+})
+
+_FORBIDDEN_UNQUOTED_SHELL_CHARS: frozenset[str] = frozenset({
+    "\n",
+    "\r",
+    ";",
+    "|",
+    "`",
+    "(",
+    ")",
+    "<",
+    ">",
+    "{",
+    "}",
+    "$",
 })
 
 _SWARM_TRANSCRIPT_MARKERS: tuple[str, ...] = (
@@ -435,6 +463,176 @@ def _is_command_tool(name: str) -> bool:
     )
 
 
+def _is_non_worktree_gemini_state_path(normalized_target: str) -> bool:
+    """Return True for Gemini/brain internal state paths, excluding Antigravity worktrees."""
+    return "/brain/" in normalized_target or (
+        "/.gemini/" in normalized_target
+        and "/.gemini/antigravity/worktrees/" not in normalized_target
+    )
+
+
+def _split_handoff_shell_segments(cmd: str) -> list[list[str]] | None:
+    """Parse a shell command into &&-delimited argv segments, rejecting unsafe shell syntax."""
+    if not cmd or not cmd.strip():
+        return None
+
+    segments: list[list[str]] = []
+    cur_seg: list[str] = []
+    cur_tok: list[str] = []
+    has_tok = False
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                cur_tok.append(ch)
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "\\":
+                if i + 1 >= n:
+                    return None
+                cur_tok.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+                return None
+            cur_tok.append(ch)
+            i += 1
+            continue
+
+        if ch in (" ", "\t"):
+            if has_tok:
+                cur_seg.append("".join(cur_tok))
+                cur_tok = []
+                has_tok = False
+            i += 1
+            continue
+
+        if ch in _FORBIDDEN_UNQUOTED_SHELL_CHARS:
+            return None
+
+        if ch == "#" and not has_tok:
+            return None
+
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&" and (i + 2 >= n or cmd[i + 2] != "&"):
+                if has_tok:
+                    cur_seg.append("".join(cur_tok))
+                    cur_tok = []
+                    has_tok = False
+                if not cur_seg:
+                    return None
+                segments.append(cur_seg)
+                cur_seg = []
+                i += 2
+                continue
+            return None
+
+        if ch == "'":
+            in_single = True
+            has_tok = True
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            has_tok = True
+            i += 1
+            continue
+
+        if ch == "\\":
+            if i + 1 >= n or cmd[i + 1] in ("\n", "\r"):
+                return None
+            cur_tok.append(cmd[i + 1])
+            has_tok = True
+            i += 2
+            continue
+
+        cur_tok.append(ch)
+        has_tok = True
+        i += 1
+
+    if in_single or in_double:
+        return None
+    if has_tok:
+        cur_seg.append("".join(cur_tok))
+    if not cur_seg:
+        return None
+    segments.append(cur_seg)
+    return segments
+
+
+def _is_handoff_git_segment(tokens: list[str]) -> bool:
+    """Return True when a single tokenized command is a clean read-only/commit handoff git call."""
+    if not tokens or tokens[0] != "git":
+        return False
+
+    pos = 1
+    n = len(tokens)
+    while pos < n and tokens[pos].startswith("-"):
+        flag = tokens[pos]
+        if flag == "-C":
+            if pos + 1 >= n or not tokens[pos + 1] or tokens[pos + 1].startswith("-"):
+                return False
+            pos += 2
+        elif flag.startswith("-C") and len(flag) > 2 and not flag[2:].startswith("-"):
+            pos += 1
+        elif flag in ("--no-pager", "-P", "--no-optional-locks"):
+            pos += 1
+        else:
+            return False
+
+    if pos >= n:
+        return False
+
+    subcmd = tokens[pos]
+    if subcmd not in _HANDOFF_GIT_SUBCOMMANDS:
+        return False
+
+    rest = tokens[pos + 1 :]
+    if subcmd in ("diff", "log"):
+        for arg in rest:
+            if arg == "--ext-diff" or arg == "--output" or arg.startswith("--output="):
+                return False
+    return True
+
+
+def is_handoff_git_command(cmd: str) -> bool:
+    """Return True only for clean read-only/commit handoff git commands without unsafe chaining."""
+    segments = _split_handoff_shell_segments(cmd)
+    if not segments:
+        return False
+
+    saw_git = False
+    for idx, tokens in enumerate(segments):
+        if tokens[0] == "cd":
+            if (
+                idx != 0
+                or len(segments) < 2
+                or len(tokens) != 2
+                or not tokens[1]
+                or tokens[1].startswith("-")
+            ):
+                return False
+            continue
+        if not _is_handoff_git_segment(tokens):
+            return False
+        saw_git = True
+    return saw_git
+
+
 def check_worker_edit_trajectory(
     args: dict[str, Any],
     model_name: str,
@@ -452,7 +650,7 @@ def check_worker_edit_trajectory(
 
     target_path = str(args.get("Path") or args.get("TargetFile") or "")
     normalized_target = target_path.replace("\\", "/")
-    if "/.gemini/" in normalized_target or "/brain/" in normalized_target:
+    if _is_non_worktree_gemini_state_path(normalized_target):
         return None
 
     if not is_swarm_or_kernel_transcript(transcript_path):
@@ -691,8 +889,10 @@ def check_worker_context_horizon(
     last_input: str,
     transcript_path: str,
     cfg: RouterConfig | None = None,
+    *,
+    tool_name: str = "",
 ) -> dict[str, Any] | None:
-    """Deny further edits once a spawned worker reaches max_worker_turns so it checkpoints cleanly."""
+    """Deny further edits or non-handoff shell commands once a spawned worker reaches max_worker_turns."""
     conf = cfg or RouterConfig.default()
     max_turns = conf.thresholds.max_worker_turns
     if max_turns <= 0 or not transcript_path:
@@ -703,13 +903,19 @@ def check_worker_context_horizon(
     ):
         return None
 
-    if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
-        return None
+    is_shell_tool = tool_name in SHELL_TOOLS or (bool(tool_name) and _is_command_tool(tool_name))
+    if is_shell_tool:
+        cmd = _extract_cmd_from_args(args)
+        if is_handoff_git_command(cmd):
+            return None
+    else:
+        if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
+            return None
 
-    target_path = str(args.get("Path") or args.get("TargetFile") or "")
-    normalized_target = target_path.replace("\\", "/")
-    if "/.gemini/" in normalized_target or "/brain/" in normalized_target:
-        return None
+        target_path = str(args.get("Path") or args.get("TargetFile") or "")
+        normalized_target = target_path.replace("\\", "/")
+        if _is_non_worktree_gemini_state_path(normalized_target):
+            return None
 
     if not is_swarm_or_kernel_transcript(transcript_path):
         return None
@@ -787,13 +993,20 @@ def check_worker_context_horizon(
         return None
 
     if turn_count >= max_turns and not latest_allow_long:
+        action_note = (
+            "Stop non-handoff shell commands (only clean git status/diff/log/add/commit "
+            "handoff commands are allowed)"
+            if is_shell_tool
+            else "Stop editing"
+        )
         return {
             "decision": "deny",
             "reason": (
                 f"Model Router [worker.context_horizon_exceeded]: worker reached {turn_count} turns "
-                f"(cap: {max_turns}). Stop editing and post_message a compact <= 4 KB checkpoint "
-                "(verified files, remaining spec items, exact target file:line slice) to @coordinator "
-                "for a fresh clean-slate wave (or pass [allow-long-worker])."
+                f"(cap: {max_turns}). {action_note}, commit any verified branch changes if needed, "
+                "send a compact <= 4 KB checkpoint via post_message explicitly addressing @coordinator "
+                "(verified files, remaining spec items, exact target file:line slice), and call "
+                "swarm_wait for a fresh clean-slate wave (or pass [allow-long-worker])."
             ),
         }
     return None
@@ -864,7 +1077,11 @@ def handle_read_or_executor_op(
         or ""
     )
     normalized_target = target_path.replace("\\", "/")
-    if any(seg in normalized_target for seg in ("/.gemini/", "/brain/", "/.claude/", "/.agents/")):
+    if (
+        _is_non_worktree_gemini_state_path(normalized_target)
+        or "/.claude/" in normalized_target
+        or "/.agents/" in normalized_target
+    ):
         return ALLOW
 
     conf = cfg or RouterConfig.default()
@@ -1035,7 +1252,7 @@ def handle_edit(
 
     target_path = str(args.get("Path") or args.get("TargetFile") or "")
     normalized_target = target_path.replace("\\", "/")
-    if "/.gemini/" in normalized_target or "/brain/" in normalized_target:
+    if _is_non_worktree_gemini_state_path(normalized_target):
         return ALLOW
 
     horizon_deny = check_worker_context_horizon(args, last_input, transcript_path, cfg)

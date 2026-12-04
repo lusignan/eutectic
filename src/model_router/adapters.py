@@ -32,6 +32,10 @@ CLAUDE_CODE_READ_TOOLS: frozenset[str] = frozenset({
     "Glob",
 })
 
+CLAUDE_CODE_SHELL_TOOLS: frozenset[str] = frozenset({
+    "Bash",
+})
+
 
 def infer_transcript_model(transcript_path: str) -> str:
     """Infer the newest non-synthetic model string from the tail of a JSONL transcript."""
@@ -335,6 +339,27 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
                         ),
                     }
                 }
+        return {}
+
+    # Case E: Worker context horizon guard on shell commands (exempting clean git handoff)
+    if tool_name in CLAUDE_CODE_SHELL_TOOLS:
+        horizon_deny = check_worker_context_horizon(
+            tool_input,
+            last_input,
+            transcript_path,
+            cfg,
+            tool_name=tool_name,
+        )
+        if horizon_deny is not None:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": str(
+                        horizon_deny.get("reason") or "Worker context horizon reached."
+                    ),
+                }
+            }
         return {}
 
     return {}
