@@ -5,20 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "eutectic"
 version = "0.3.0"
-description = "Stateless routers fail to beat static baselines; a eutectic is the specific multi-element alloy ratio that fuses at a lower energy threshold than any single constituent alone, which is what role-separated multi-LLM execution with clean-room AST audits actually achieves (0 LLM tokens, pure Python stdlib)."
+description = "Zero-dependency multi-LLM role routing, prefix-cache hysteresis, POLA sandboxes & clean-room AST audit packets (0.48 ms warm p50, 0 tokens)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [{ name = "Zac de Lusignan" }]
 keywords = [
-    "eutectic",
-    "antigravity",
+    "ai-agents",
+    "agent-harness",
+    "control-plane",
+    "llm-routing",
     "claude-code",
-    "multi-agent",
-    "model-routing",
-    "llm-orchestration",
-    "hooks",
-    "quota-management",
+    "gemini-cli",
+    "antigravity",
+    "mcp",
+    "zero-dependencies",
+    "developer-tools",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
