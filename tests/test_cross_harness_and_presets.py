@@ -14,7 +14,7 @@ from unittest import mock
 from tests.helpers import HOOK_PATH, RouterTestBase, iso_utc
 
 # isort: split
-from model_router import (
+from eutectic import (
     MODEL_PRESETS,
     RouterConfig,
     decide,
@@ -179,7 +179,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         cfg = RouterConfig.default("claude-code")
         t_err = 1795342000.0
         t_reset = 1795350000.0
-        with mock.patch("model_router.quota.time.time", return_value=t_err):
+        with mock.patch("eutectic.quota.time.time", return_value=t_err):
             out = decide(
                 {
                     "hook_event_name": "PostToolUse",
@@ -218,7 +218,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
             ),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(custom_json)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(custom_json)}):
             cfg = load_config()
 
         self.assertEqual(cfg.preset, "multi-provider")
@@ -291,7 +291,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         ws_dir = self.tmp_dir / "cc_repo"
         (ws_dir / ".git").mkdir(parents=True)
         (ws_dir / ".agents").mkdir(parents=True)
-        (ws_dir / ".agents" / "model-router.json").write_text(
+        (ws_dir / ".agents" / "eutectic.json").write_text(
             json.dumps({"preset": "claude-code"}), encoding="utf-8"
         )
         cc_payload = {
@@ -306,14 +306,13 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         }
         clean_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "MODEL_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
-            "MODEL_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
-            "MODEL_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
-            "MODEL_ROUTER_ROSTER_STATE_PATH": str(self.roster_state_path),
-            "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
-            "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
-            "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
-            "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
+            "EUTECTIC_QUOTA_CACHE_PATH": str(self.cache_path),
+            "EUTECTIC_EDIT_STATE_PATH": str(self.edit_state_path),
+            "EUTECTIC_PROSE_STATE_PATH": str(self.prose_rounds_path),
+            "EUTECTIC_ROSTER_STATE_PATH": str(self.roster_state_path),
+            "EUTECTIC_CLAUDE_QUOTA": "0.55",
+            "EUTECTIC_GEMINI_QUOTA": "0.93",
+            "EUTECTIC_DISABLE_GLOBAL_CONFIG": "1",
         }
         for win_key in ("SYSTEMROOT", "SystemRoot", "COMSPEC", "WINDIR", "TEMP", "TMP"):
             if win_key in os.environ:
@@ -330,7 +329,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         self.assertEqual(resp["hookSpecificOutput"]["updatedInput"]["model"], "haiku")
 
     def test_claude_code_zero_config_defaults_and_override_precedence(self) -> None:
-        # Zero-config workspace (isolated .git boundary, no .agents/model-router.json) auto-defaults to claude-code.
+        # Zero-config workspace (isolated .git boundary, no .agents/eutectic.json) auto-defaults to claude-code.
         empty_repo = self.tmp_dir / "zero_cfg_cc_repo"
         (empty_repo / ".git").mkdir(parents=True)
 
@@ -389,11 +388,11 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         )
         self.assertEqual(res_omitted_build["hookSpecificOutput"]["updatedInput"]["model"], "sonnet")
 
-        # Workspace .agents/model-router.json specifying multi-provider overrides the claude-code default.
+        # Workspace .agents/eutectic.json specifying multi-provider overrides the claude-code default.
         mp_repo = self.tmp_dir / "mp_cc_repo"
         (mp_repo / ".git").mkdir(parents=True)
         (mp_repo / ".agents").mkdir(parents=True)
-        (mp_repo / ".agents" / "model-router.json").write_text(
+        (mp_repo / ".agents" / "eutectic.json").write_text(
             json.dumps({"preset": "multi-provider"}), encoding="utf-8"
         )
         res_mp_grunt = decide(
@@ -430,7 +429,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
             json.dumps({"light_grunt_keywords": ["custom_quick_bump"]}),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(kw_global)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(kw_global)}):
             res_kw = decide(
                 {
                     "hook_event_name": "PreToolUse",
@@ -699,7 +698,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "allow",
                     "permissionDecisionReason": (
-                        "Model Router [carbon.prose_audit_cap_redirect]: Consecutive Architect "
+                        "Eutectic [carbon.prose_audit_cap_redirect]: Consecutive Architect "
                         "prose-audit cap reached (max_prose_audit_rounds=2) without an intervening "
                         "Builder spawn; redirected to sonnet."
                     ),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Microbenchmark suite for Model Router (7 warm in-process workloads + cold hook subprocess)."""
+"""Microbenchmark suite for Eutectic (7 warm in-process workloads + cold hook subprocess)."""
 from __future__ import annotations
 
 import argparse
@@ -17,12 +17,12 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
-HOOK_PATH = REPO_ROOT / "hooks" / "model_stack_router.py"
+HOOK_PATH = REPO_ROOT / "hooks" / "eutectic_hook.py"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from model_router.cli import decide  # noqa: E402
-from model_router.config import RouterConfig  # noqa: E402
+from eutectic.cli import decide  # noqa: E402
+from eutectic.config import RouterConfig  # noqa: E402
 
 
 def _iso_utc(ts: float) -> str:
@@ -130,6 +130,8 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
         tmp_dir = Path(tmp)
         cache_path = tmp_dir / "quota_cache.json"
         edit_state_path = tmp_dir / "turn_edits.json"
+        prose_state_path = tmp_dir / "prose_audit_rounds.json"
+        roster_state_path = tmp_dir / "worker_roster.json"
         brain_dir = tmp_dir / "brain"
 
         conv_256 = brain_dir / "conv_256k" / ".system_generated" / "logs"
@@ -153,12 +155,18 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
         env_backup = dict(os.environ)
         os.environ.update(
             {
-                "MODEL_ROUTER_QUOTA_CACHE_PATH": str(cache_path),
-                "MODEL_ROUTER_EDIT_STATE_PATH": str(edit_state_path),
-                "MODEL_ROUTER_BRAIN_DIR": str(brain_dir),
-                "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
-                "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
+                "EUTECTIC_QUOTA_CACHE_PATH": str(cache_path),
+                "EUTECTIC_EDIT_STATE_PATH": str(edit_state_path),
+                "EUTECTIC_PROSE_STATE_PATH": str(prose_state_path),
+                "EUTECTIC_ROSTER_STATE_PATH": str(roster_state_path),
+                "EUTECTIC_BRAIN_DIR": str(brain_dir),
+                "EUTECTIC_CLAUDE_QUOTA": "0.55",
+                "EUTECTIC_GEMINI_QUOTA": "0.93",
+                "EUTECTIC_DISABLE_GLOBAL_CONFIG": "1",
+                "EUTECTIC_CONFIG_PATH": "",
+                "MODEL_ROUTER_CONFIG_PATH": "",
                 "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
+                "AGY_ROUTER_CONFIG_PATH": "",
                 "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
                 "ANTIGRAVITY_LS_ADDRESS": "",
                 "ANTIGRAVITY_CSRF_TOKEN": "",
@@ -323,13 +331,14 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
             sub_payload = json.dumps(workloads[0][1])
             clean_env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "MODEL_ROUTER_QUOTA_CACHE_PATH": str(cache_path),
-                "MODEL_ROUTER_EDIT_STATE_PATH": str(edit_state_path),
-                "MODEL_ROUTER_BRAIN_DIR": str(brain_dir),
-                "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
-                "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
-                "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
-                "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
+                "EUTECTIC_QUOTA_CACHE_PATH": str(cache_path),
+                "EUTECTIC_EDIT_STATE_PATH": str(edit_state_path),
+                "EUTECTIC_PROSE_STATE_PATH": str(prose_state_path),
+                "EUTECTIC_ROSTER_STATE_PATH": str(roster_state_path),
+                "EUTECTIC_BRAIN_DIR": str(brain_dir),
+                "EUTECTIC_CLAUDE_QUOTA": "0.55",
+                "EUTECTIC_GEMINI_QUOTA": "0.93",
+                "EUTECTIC_DISABLE_GLOBAL_CONFIG": "1",
             }
             for win_key in ("SYSTEMROOT", "SystemRoot", "COMSPEC", "WINDIR", "TEMP", "TMP"):
                 if win_key in os.environ:
@@ -352,7 +361,7 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
 
             results.append(
                 _summarize(
-                    f"Cold hook subprocess (`{Path(py_bin).name} ./hooks/model_stack_router.py`)",
+                    f"Cold hook subprocess (`{Path(py_bin).name} ./hooks/eutectic_hook.py`)",
                     cold_samples_ms,
                     cold_iterations,
                 )
@@ -378,7 +387,7 @@ def format_markdown_table(results: list[dict[str, Any]]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Benchmark Model Router latency.")
+    parser = argparse.ArgumentParser(description="Benchmark Eutectic latency.")
     parser.add_argument("--warm-iterations", type=int, default=2000, help="Total warm decide() iterations.")
     parser.add_argument("--cold-iterations", type=int, default=20, help="Cold hook subprocess runs.")
     parser.add_argument(

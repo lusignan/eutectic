@@ -2,11 +2,11 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|Read|Grep|Glob|.*swarm.*",
+        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|Read|Grep|Glob|Bash|.*swarm.*",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /path/to/model-router/hooks/model_stack_router.py",
+            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
             "timeout": 10
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /path/to/model-router/hooks/model_stack_router.py",
+            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
             "timeout": 10
           }
         ]

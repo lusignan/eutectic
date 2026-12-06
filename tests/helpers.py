@@ -1,4 +1,4 @@
-"""Shared fixtures and helpers for Model Router unit tests."""
+"""Shared fixtures and helpers for Eutectic unit tests."""
 from __future__ import annotations
 
 import datetime as dt
@@ -13,7 +13,8 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
-HOOK_PATH = REPO_ROOT / "hooks" / "model_stack_router.py"
+HOOK_PATH = REPO_ROOT / "hooks" / "eutectic_hook.py"
+LEGACY_HOOK_PATH = REPO_ROOT / "hooks" / "model_stack_router.py"
 
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -135,27 +136,40 @@ class RouterTestBase(unittest.TestCase):
         self._env_patcher = mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
-                "MODEL_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
-                "MODEL_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
-                "MODEL_ROUTER_ROSTER_STATE_PATH": str(self.roster_state_path),
-                "MODEL_ROUTER_BRAIN_DIR": str(self.brain_dir),
-                "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
-                "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
+                "EUTECTIC_QUOTA_CACHE_PATH": str(self.cache_path),
+                "EUTECTIC_EDIT_STATE_PATH": str(self.edit_state_path),
+                "EUTECTIC_PROSE_STATE_PATH": str(self.prose_rounds_path),
+                "EUTECTIC_ROSTER_STATE_PATH": str(self.roster_state_path),
+                "EUTECTIC_BRAIN_DIR": str(self.brain_dir),
+                "EUTECTIC_CLAUDE_QUOTA": "0.55",
+                "EUTECTIC_GEMINI_QUOTA": "0.93",
+                "EUTECTIC_GEMINI_RESET_TS": "",
+                "EUTECTIC_GPT_QUOTA": "",
+                "EUTECTIC_DISABLE_GLOBAL_CONFIG": "1",
+                "EUTECTIC_CONFIG_PATH": "",
+                "EUTECTIC_SUITE_ROOTS": "",
+                "MODEL_ROUTER_QUOTA_CACHE_PATH": "",
+                "MODEL_ROUTER_EDIT_STATE_PATH": "",
+                "MODEL_ROUTER_PROSE_STATE_PATH": "",
+                "MODEL_ROUTER_ROSTER_STATE_PATH": "",
+                "MODEL_ROUTER_BRAIN_DIR": "",
+                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "MODEL_ROUTER_GEMINI_QUOTA": "",
                 "MODEL_ROUTER_GEMINI_RESET_TS": "",
                 "MODEL_ROUTER_GPT_QUOTA": "",
-                "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
+                "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "",
                 "MODEL_ROUTER_CONFIG_PATH": "",
-                "AGY_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
-                "AGY_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
-                "AGY_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
-                "AGY_ROUTER_ROSTER_STATE_PATH": str(self.roster_state_path),
-                "AGY_ROUTER_BRAIN_DIR": str(self.brain_dir),
-                "AGY_ROUTER_CLAUDE_QUOTA": "0.55",
-                "AGY_ROUTER_GEMINI_QUOTA": "0.93",
+                "MODEL_ROUTER_SUITE_ROOTS": "",
+                "AGY_ROUTER_QUOTA_CACHE_PATH": "",
+                "AGY_ROUTER_EDIT_STATE_PATH": "",
+                "AGY_ROUTER_PROSE_STATE_PATH": "",
+                "AGY_ROUTER_ROSTER_STATE_PATH": "",
+                "AGY_ROUTER_BRAIN_DIR": "",
+                "AGY_ROUTER_CLAUDE_QUOTA": "",
+                "AGY_ROUTER_GEMINI_QUOTA": "",
                 "AGY_ROUTER_GEMINI_RESET_TS": "",
                 "AGY_ROUTER_GPT_QUOTA": "",
-                "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
+                "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "",
                 "AGY_ROUTER_CONFIG_PATH": "",
                 "PLUGIN_DATA": "",
                 "CLAUDE_MODEL": "",

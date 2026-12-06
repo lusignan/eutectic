@@ -1,4 +1,4 @@
-"""Model Router: Zero-dependency cross-harness PreToolUse/PostToolUse control plane & Model Alloy."""
+"""Backward-compatibility shim for `eutectic` (preserving lazy PEP 562 analytics exports)."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -10,6 +10,7 @@ from .adapters import (
     detect_harness,
     format_claude_code_pre_tool_output,
     handle_claude_code_payload,
+    handle_gemini_cli_payload,
     infer_transcript_model,
 )
 from .alloy import (
@@ -49,9 +50,13 @@ from .guards import (
     EXECUTOR_OP_TOOLS,
     READ_TOOLS,
     SHELL_TOOLS,
+    check_unchanged_duplicate_read,
     check_worker_context_horizon,
     check_worker_edit_trajectory,
+    check_worker_readonly_pola,
+    check_worker_test_lock,
     handle_edit,
+    handle_manage_task,
     handle_read_or_executor_op,
     handle_schedule,
     handle_subagent,
@@ -60,6 +65,7 @@ from .guards import (
     is_gemini_parent,
     is_handoff_git_command,
     is_parent_executor,
+    resolve_transcript_path,
 )
 from .quota import (
     cached_exhaustion_still_valid,
@@ -80,19 +86,27 @@ from .quota import (
 from .text import (
     BYPASS_TURN_FLAGS,
     CLEAN_ROOM_OVERRIDE_FLAGS,
+    CODE_EXCLUSIVITY_FLAGS,
     EXCLUSIVITY_FLAGS,
     EXHAUSTED_FLAGS,
     INLINE_EDIT_TURN_FLAGS,
     LONG_WORKER_OVERRIDE_FLAGS,
     MONITOR_OVERRIDE_FLAGS,
     PARENT_READ_OVERRIDE_FLAGS,
+    QUARANTINED_SCOUT_TAGS,
     RED_AUDIT_OVERRIDE_FLAGS,
+    REREAD_OVERRIDE_FLAGS,
     SCHEDULE_OVERRIDE_FLAGS,
     SCOUT_TAGS,
     SPEC_AUDIT_OVERRIDE_FLAGS,
+    STEPDOWN_OVERRIDE_FLAGS,
+    TEST_EDIT_OVERRIDE_FLAGS,
+    TEST_LOCK_TAGS,
+    WORKER_EDIT_OVERRIDE_FLAGS,
     extract_turn_flags,
     extract_worker_tags,
     is_carbon_neon_exclusive,
+    is_code_scoped_exclusive,
     mask_code_spans,
     scrub_negated_coding_markers,
     strip_code_spans,
@@ -103,6 +117,7 @@ if TYPE_CHECKING:
         AuditPacket,
         build_audit_packet,
         format_audit_packet,
+        resolve_audit_base_ref,
     )
     from .cli import decide, format_explanation
     from .replay import (
@@ -112,12 +127,13 @@ if TYPE_CHECKING:
         replay_transcripts,
     )
 
-__version__ = "0.2.4"
+__version__ = "0.3.0"
 
 _AUDIT_PACKET_EXPORTS: frozenset[str] = frozenset({
     "AuditPacket",
     "build_audit_packet",
     "format_audit_packet",
+    "resolve_audit_base_ref",
 })
 
 _CLI_EXPORTS: frozenset[str] = frozenset({
@@ -134,14 +150,14 @@ _REPLAY_EXPORTS: frozenset[str] = frozenset({
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the Model Router CLI / PreToolUse hook entrypoint."""
+    """Run the Eutectic CLI / PreToolUse hook entrypoint via the legacy `model_router` namespace."""
     from .cli import main as _cli_main
 
     return _cli_main(argv)
 
 
 def __getattr__(name: str) -> Any:
-    """Resolve optional CLI/analytics exports lazily so hot PreToolUse hooks and runpy stay lean."""
+    """Resolve optional CLI/analytics exports lazily so hot hooks keep audit_packet/replay unloaded."""
     if name in _CLI_EXPORTS:
         from . import cli
 
@@ -170,6 +186,7 @@ __all__ = [
     "CLAUDE_CODE_READ_TOOLS",
     "CLAUDE_CODE_SHELL_TOOLS",
     "CLEAN_ROOM_OVERRIDE_FLAGS",
+    "CODE_EXCLUSIVITY_FLAGS",
     "DOC_EXTENSIONS",
     "EDIT_TOOLS",
     "EXCLUSIVITY_FLAGS",
@@ -180,12 +197,18 @@ __all__ = [
     "MODEL_PRESETS",
     "MONITOR_OVERRIDE_FLAGS",
     "PARENT_READ_OVERRIDE_FLAGS",
+    "QUARANTINED_SCOUT_TAGS",
     "READ_TOOLS",
     "RED_AUDIT_OVERRIDE_FLAGS",
+    "REREAD_OVERRIDE_FLAGS",
     "SCHEDULE_OVERRIDE_FLAGS",
     "SCOUT_TAGS",
     "SHELL_TOOLS",
     "SPEC_AUDIT_OVERRIDE_FLAGS",
+    "STEPDOWN_OVERRIDE_FLAGS",
+    "TEST_EDIT_OVERRIDE_FLAGS",
+    "TEST_LOCK_TAGS",
+    "WORKER_EDIT_OVERRIDE_FLAGS",
     "AlloyConfig",
     "AuditPacket",
     "ModelPool",
@@ -197,8 +220,11 @@ __all__ = [
     "apply_route_state_update",
     "build_audit_packet",
     "cached_exhaustion_still_valid",
+    "check_unchanged_duplicate_read",
     "check_worker_context_horizon",
     "check_worker_edit_trajectory",
+    "check_worker_readonly_pola",
+    "check_worker_test_lock",
     "classify_alloy_worker",
     "claude_pool_exhausted",
     "decide",
@@ -217,6 +243,8 @@ __all__ = [
     "gpt_pool_exhausted",
     "handle_claude_code_payload",
     "handle_edit",
+    "handle_gemini_cli_payload",
+    "handle_manage_task",
     "handle_post_tool_use",
     "handle_read_or_executor_op",
     "handle_schedule",
@@ -229,6 +257,7 @@ __all__ = [
     "is_carbon_coding_loop",
     "is_carbon_neon_exclusive",
     "is_clean_room_audit_dispatch",
+    "is_code_scoped_exclusive",
     "is_doc_only_revision_dispatch",
     "is_gemini_parent",
     "is_grunt_task",
@@ -253,6 +282,8 @@ __all__ = [
     "read_quota_cache",
     "refresh_quota_snapshot",
     "replay_transcripts",
+    "resolve_audit_base_ref",
+    "resolve_transcript_path",
     "scrub_negated_coding_markers",
     "strip_code_spans",
     "turn_edits_state_path",

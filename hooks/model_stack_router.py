@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-harness PreToolUse/PostToolUse hook entrypoint for Model Router (Alloy Policy)."""
+"""Backward-compatibility hook entrypoint delegating to Eutectic (Alloy Policy)."""
 from __future__ import annotations
 
 import sys
@@ -10,14 +10,15 @@ _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-import model_router as _model_router  # noqa: E402
-from model_router import (  # noqa: E402
+import eutectic as _eutectic  # noqa: E402
+from eutectic import (  # noqa: E402
     ALLOW,
     BYPASS_TURN_FLAGS,
     CLAUDE_CODE_EDIT_TOOLS,
     CLAUDE_CODE_READ_TOOLS,
     CLAUDE_CODE_SHELL_TOOLS,
     CLEAN_ROOM_OVERRIDE_FLAGS,
+    CODE_EXCLUSIVITY_FLAGS,
     EDIT_TOOLS,
     EXCLUSIVITY_FLAGS,
     EXECUTOR_OP_TOOLS,
@@ -26,19 +27,28 @@ from model_router import (  # noqa: E402
     MODEL_PRESETS,
     MONITOR_OVERRIDE_FLAGS,
     PARENT_READ_OVERRIDE_FLAGS,
+    QUARANTINED_SCOUT_TAGS,
     READ_TOOLS,
     RED_AUDIT_OVERRIDE_FLAGS,
+    REREAD_OVERRIDE_FLAGS,
     SCHEDULE_OVERRIDE_FLAGS,
     SCOUT_TAGS,
     SHELL_TOOLS,
     SPEC_AUDIT_OVERRIDE_FLAGS,
+    STEPDOWN_OVERRIDE_FLAGS,
+    TEST_EDIT_OVERRIDE_FLAGS,
+    TEST_LOCK_TAGS,
+    WORKER_EDIT_OVERRIDE_FLAGS,
     AlloyConfig,
     ModelPool,
     RouteExplanation,
     RouterConfig,
     Thresholds,
+    check_unchanged_duplicate_read,
     check_worker_context_horizon,
     check_worker_edit_trajectory,
+    check_worker_readonly_pola,
+    check_worker_test_lock,
     classify_alloy_worker,
     claude_pool_exhausted,
     decide,
@@ -53,6 +63,8 @@ from model_router import (  # noqa: E402
     gemini_remaining_fraction,
     handle_claude_code_payload,
     handle_edit,
+    handle_gemini_cli_payload,
+    handle_manage_task,
     handle_post_tool_use,
     handle_read_or_executor_op,
     handle_schedule,
@@ -64,6 +76,7 @@ from model_router import (  # noqa: E402
     is_carbon_authorized_role,
     is_carbon_coding_loop,
     is_carbon_neon_exclusive,
+    is_code_scoped_exclusive,
     is_doc_only_revision_dispatch,
     is_gemini_parent,
     is_grunt_task,
@@ -79,6 +92,7 @@ from model_router import (  # noqa: E402
     mask_code_spans,
     opus_authorized,
     quota_cache_path,
+    resolve_transcript_path,
     scrub_negated_coding_markers,
     strip_code_spans,
     turn_edits_state_path,
@@ -86,7 +100,7 @@ from model_router import (  # noqa: E402
 )
 
 if TYPE_CHECKING:
-    from model_router import (
+    from eutectic import (
         AuditPacket,
         ReplaySummary,
         build_audit_packet,
@@ -94,6 +108,7 @@ if TYPE_CHECKING:
         format_audit_packet,
         format_replay_report,
         replay_transcripts,
+        resolve_audit_base_ref,
     )
 
 _DEFAULT_MODELS = ModelPool()
@@ -114,13 +129,14 @@ _LAZY_REEXPORTS: frozenset[str] = frozenset({
     "format_audit_packet",
     "format_replay_report",
     "replay_transcripts",
+    "resolve_audit_base_ref",
 })
 
 
 def __getattr__(name: str) -> Any:
     """Resolve optional analytics/audit-packet re-exports lazily to keep cold hook startup lean."""
     if name in _LAZY_REEXPORTS:
-        val = getattr(_model_router, name)
+        val = getattr(_eutectic, name)
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -134,6 +150,7 @@ __all__ = [
     "CLAUDE_CODE_READ_TOOLS",
     "CLAUDE_CODE_SHELL_TOOLS",
     "CLEAN_ROOM_OVERRIDE_FLAGS",
+    "CODE_EXCLUSIVITY_FLAGS",
     "EDIT_TOOLS",
     "EXCLUSIVITY_FLAGS",
     "EXECUTOR_OP_TOOLS",
@@ -147,14 +164,20 @@ __all__ = [
     "NEON_XHIGH_WORKER",
     "OPUS_WORKER",
     "PARENT_READ_OVERRIDE_FLAGS",
+    "QUARANTINED_SCOUT_TAGS",
     "READ_TOOLS",
     "RED_AUDIT_OVERRIDE_FLAGS",
+    "REREAD_OVERRIDE_FLAGS",
     "SCHEDULE_OVERRIDE_FLAGS",
     "SCOUT_TAGS",
     "SHELL_TOOLS",
     "SONNET_HIGH_WORKER",
     "SONNET_LOW_WORKER",
     "SPEC_AUDIT_OVERRIDE_FLAGS",
+    "STEPDOWN_OVERRIDE_FLAGS",
+    "TEST_EDIT_OVERRIDE_FLAGS",
+    "TEST_LOCK_TAGS",
+    "WORKER_EDIT_OVERRIDE_FLAGS",
     "AlloyConfig",
     "AuditPacket",
     "ModelPool",
@@ -163,8 +186,11 @@ __all__ = [
     "RouterConfig",
     "Thresholds",
     "build_audit_packet",
+    "check_unchanged_duplicate_read",
     "check_worker_context_horizon",
     "check_worker_edit_trajectory",
+    "check_worker_readonly_pola",
+    "check_worker_test_lock",
     "classify_alloy_worker",
     "claude_pool_exhausted",
     "decide",
@@ -182,6 +208,8 @@ __all__ = [
     "gemini_remaining_fraction",
     "handle_claude_code_payload",
     "handle_edit",
+    "handle_gemini_cli_payload",
+    "handle_manage_task",
     "handle_post_tool_use",
     "handle_read_or_executor_op",
     "handle_schedule",
@@ -193,6 +221,7 @@ __all__ = [
     "is_carbon_authorized_role",
     "is_carbon_coding_loop",
     "is_carbon_neon_exclusive",
+    "is_code_scoped_exclusive",
     "is_doc_only_revision_dispatch",
     "is_gemini_parent",
     "is_grunt_task",
@@ -209,6 +238,8 @@ __all__ = [
     "opus_authorized",
     "quota_cache_path",
     "replay_transcripts",
+    "resolve_audit_base_ref",
+    "resolve_transcript_path",
     "scrub_negated_coding_markers",
     "strip_code_spans",
     "turn_edits_state_path",

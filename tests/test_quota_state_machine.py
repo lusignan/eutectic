@@ -14,7 +14,7 @@ from tests.helpers import (
 )
 
 # isort: split
-from model_router import (
+from eutectic import (
     RouterConfig,
     claude_pool_exhausted,
     decide,
@@ -29,7 +29,7 @@ from model_router import (
     poll_transcripts_for_quota,
     refresh_quota_snapshot,
 )
-from model_router.quota import candidate_full_transcripts
+from eutectic.quota import candidate_full_transcripts
 
 
 class TestQuotaStateMachine(RouterTestBase):
@@ -44,12 +44,12 @@ class TestQuotaStateMachine(RouterTestBase):
             encoding="utf-8",
         )
 
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_step1 + 5.0))
             warm_cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
             self.assertAlmostEqual(warm_cache["step_ts"], t_step1, places=3)
 
-            with mock.patch("model_router.quota.time.time", return_value=t_post):
+            with mock.patch("eutectic.quota.time.time", return_value=t_post):
                 out = decide(
                     {
                         "hookEventName": "PostToolUse",
@@ -104,7 +104,7 @@ class TestQuotaStateMachine(RouterTestBase):
             encoding="utf-8",
         )
 
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_post + 1.0))
             updated = json.loads(self.cache_path.read_text(encoding="utf-8"))
             self.assertAlmostEqual(updated["step_ts"], t_step2, places=3)
@@ -118,8 +118,8 @@ class TestQuotaStateMachine(RouterTestBase):
             make_swarm_models_line(t_old, "80%", "90%", claude_reset_ts=t_reset) + "\n",
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
-            with mock.patch("model_router.quota.time.time", return_value=t_post):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            with mock.patch("eutectic.quota.time.time", return_value=t_post):
                 decide(
                     {
                         "hookEventName": "PostToolUse",
@@ -161,12 +161,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_healthy):
             self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=now))
             merged = json.loads(self.cache_path.read_text(encoding="utf-8"))
             self.assertTrue(merged["exhausted"])
@@ -190,7 +190,7 @@ class TestQuotaStateMachine(RouterTestBase):
             ),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=now))
             expired = json.loads(self.cache_path.read_text(encoding="utf-8"))
             self.assertFalse(expired["exhausted"])
@@ -203,8 +203,8 @@ class TestQuotaStateMachine(RouterTestBase):
             make_swarm_models_line(t_old_step, "85%", "92%", claude_reset_ts=t_reset) + "\n",
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
-            with mock.patch("model_router.quota.time.time", return_value=t_err):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            with mock.patch("eutectic.quota.time.time", return_value=t_err):
                 decide(
                     {
                         "hookEventName": "PostToolUse",
@@ -237,7 +237,7 @@ class TestQuotaStateMachine(RouterTestBase):
             ),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
             self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t0 + 600.0))
             self.cache_path.write_text(
                 json.dumps(
@@ -289,12 +289,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_snap):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_snap):
             refreshed = refresh_quota_snapshot(
                 cfg=RouterConfig.default(),
                 transcript_path=str(self.transcript_path),
@@ -330,7 +330,7 @@ class TestQuotaStateMachine(RouterTestBase):
         self.assertIsNone(parse_reset_timestamp("", base))
 
         # PostToolUse 429 with relative duration records exact reset timestamp for Claude & GPT.
-        with mock.patch("model_router.quota.time.time", return_value=base):
+        with mock.patch("eutectic.quota.time.time", return_value=base):
             decide(
                 {
                     "hookEventName": "PostToolUse",
@@ -372,12 +372,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_healthy):
             # Cold cache: transcript must be polled before LS so LS cannot preempt weekly exhaustion.
             self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=now))
             merged = json.loads(self.cache_path.read_text(encoding="utf-8"))
@@ -396,12 +396,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_exhausted):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_exhausted):
             self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=now))
             merged2 = json.loads(self.cache_path.read_text(encoding="utf-8"))
             self.assertTrue(merged2["exhausted"])
@@ -417,12 +417,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_low_gem):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_low_gem):
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=now))
 
     def test_system_message_third_party_429_detection_and_prose_immunity(self) -> None:
@@ -443,7 +443,7 @@ class TestQuotaStateMachine(RouterTestBase):
             + "\n",
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
             self.assertIsNone(poll_transcripts_for_quota(str(self.transcript_path), now=t_err + 10.0))
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_err + 10.0))
 
@@ -455,7 +455,7 @@ class TestQuotaStateMachine(RouterTestBase):
             + "\n",
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
             self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t_err + 15.0))
             snap = json.loads(self.cache_path.read_text(encoding="utf-8"))
             self.assertTrue(snap["exhausted"])
@@ -500,13 +500,13 @@ class TestQuotaStateMachine(RouterTestBase):
             + "\n",
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=now))
             self.assertTrue(gpt_pool_exhausted(now=now))
             self.assertFalse(gpt_pool_exhausted(now=t_reset + 10.0))
 
         # Stage 7: explicit gpt-5 fails over when gpt_pool_exhausted is True (via cache or env).
-        with mock.patch("model_router.quota.time.time", return_value=now):
+        with mock.patch("eutectic.quota.time.time", return_value=now):
             exp_fail = explain_swarm_route(
                 {
                     "action": "add",
@@ -519,8 +519,8 @@ class TestQuotaStateMachine(RouterTestBase):
         self.assertTrue(exp_fail.claude_exhausted)
         self.assertEqual(exp_fail.overwrite_model, RouterConfig.default().models.neon_xhigh)
 
-        # Env override MODEL_ROUTER_GPT_QUOTA=0.50 restores passthrough.
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_GPT_QUOTA": "0.50"}):
+        # Env override EUTECTIC_GPT_QUOTA=0.50 restores passthrough.
+        with mock.patch.dict(os.environ, {"EUTECTIC_GPT_QUOTA": "0.50"}):
             self.assertFalse(gpt_pool_exhausted(now=now))
             exp_ok = explain_swarm_route(
                 {
@@ -563,8 +563,8 @@ class TestQuotaStateMachine(RouterTestBase):
             make_swarm_models_line(t_old_step, "85%", "92%", gpt_pct="85%") + "\n",
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
-            with mock.patch("model_router.quota.time.time", return_value=t_err):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            with mock.patch("eutectic.quota.time.time", return_value=t_err):
                 decide(
                     {
                         "hookEventName": "PostToolUse",
@@ -576,7 +576,7 @@ class TestQuotaStateMachine(RouterTestBase):
                         },
                     }
                 )
-            with mock.patch("model_router.quota.time.time", return_value=t_err + 5.0):
+            with mock.patch("eutectic.quota.time.time", return_value=t_err + 5.0):
                 decide(
                     {
                         "hookEventName": "PostToolUse",
@@ -601,11 +601,11 @@ class TestQuotaStateMachine(RouterTestBase):
             + "\n",
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
             self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t_err + 10.0))
             with self.transcript_full_path.open("a", encoding="utf-8") as fh:
                 fh.write(make_swarm_models_line(t_err + 60.0, "100%", "90%", gpt_pct="100%") + "\n")
-            with mock.patch("model_router.quota.time.time", return_value=t_err + 65.0):
+            with mock.patch("eutectic.quota.time.time", return_value=t_err + 65.0):
                 decide(
                     {
                         "hookEventName": "PostToolUse",
@@ -660,12 +660,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_healthy):
             refreshed = refresh_quota_snapshot(
                 cfg=RouterConfig.default(),
                 transcript_path=str(self.transcript_path),
@@ -698,12 +698,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_healthy):
             refreshed_gpt = refresh_quota_snapshot(
                 cfg=RouterConfig.default(),
                 transcript_path=str(self.transcript_path),
@@ -745,12 +745,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_healthy):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_healthy):
             # Initial poll loads transcript (Claude 55%, GPT 0%).
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t0))
             self.assertTrue(gpt_pool_exhausted(now=t0))
@@ -758,7 +758,7 @@ class TestQuotaStateMachine(RouterTestBase):
             # Across two consecutive 30s TTL expirations, 5h LS RPC must NOT clear weekly GPT cap.
             for t_later in (t0 + 35.0, t0 + 75.0):
                 ls_tick = dict(ls_healthy, ts=t_later)
-                with mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_tick):
+                with mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_tick):
                     self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_later))
                     self.assertTrue(gpt_pool_exhausted(now=t_later))
                     cached = json.loads(self.cache_path.read_text(encoding="utf-8"))
@@ -767,7 +767,7 @@ class TestQuotaStateMachine(RouterTestBase):
 
             # Once now >= t_reset, LS refresh clears GPT exhaustion cleanly.
             ls_after = dict(ls_healthy, ts=t_reset + 10.0)
-            with mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_after):
+            with mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_after):
                 self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_reset + 10.0))
                 self.assertFalse(gpt_pool_exhausted(now=t_reset + 10.0))
                 cached_after = json.loads(self.cache_path.read_text(encoding="utf-8"))
@@ -775,7 +775,7 @@ class TestQuotaStateMachine(RouterTestBase):
 
         # Stage 7 on gpt-oss-120b-medium respects simulated gemini_quota_override=0.01 (no failover when
         # Gemini is below fallback floor) vs healthy Gemini headroom (fails over).
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_GPT_QUOTA": "0.0"}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_GPT_QUOTA": "0.0"}):
             exp_low_gem = explain_swarm_route(
                 {
                     "action": "add",
@@ -878,7 +878,7 @@ class TestQuotaStateMachine(RouterTestBase):
             ),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_GEMINI_QUOTA": "", "AGY_ROUTER_GEMINI_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_GEMINI_QUOTA": "", "AGY_ROUTER_GEMINI_QUOTA": ""}):
             self.assertAlmostEqual(gemini_remaining_fraction(cache_file=self.cache_path, now=t0), 1.0)
             self.assertAlmostEqual(
                 gemini_remaining_fraction(cache_file=self.cache_path, now=t0 - 100.0), 0.08
@@ -908,8 +908,8 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_GEMINI_QUOTA": "0.25",
-                "MODEL_ROUTER_GEMINI_RESET_TS": "",
+                "EUTECTIC_GEMINI_QUOTA": "0.25",
+                "EUTECTIC_GEMINI_RESET_TS": "",
                 "AGY_ROUTER_GEMINI_RESET_TS": "",
             },
         ):
@@ -957,12 +957,12 @@ class TestQuotaStateMachine(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
-                "MODEL_ROUTER_CLAUDE_QUOTA": "",
+                "EUTECTIC_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
                 "ANTIGRAVITY_CSRF_TOKEN": "tok",
             },
-        ), mock.patch("model_router.quota.poll_ls_for_quota", return_value=ls_snap):
+        ), mock.patch("eutectic.quota.poll_ls_for_quota", return_value=ls_snap):
             refreshed = refresh_quota_snapshot(cfg=cfg, transcript_path=str(self.transcript_path), now=t0)
         self.assertAlmostEqual(refreshed["snapshot"]["gemini_window_seconds"], rolling)
 

@@ -15,7 +15,7 @@ from unittest import mock
 from tests.helpers import HOOK_PATH, REPO_ROOT, RouterTestBase, iso_utc, swarm_payload
 
 # isort: split
-from model_router import (
+from eutectic import (
     DOC_EXTENSIONS,
     RouterConfig,
     __version__,
@@ -109,7 +109,7 @@ class TestGuardsAndCli(RouterTestBase):
         )
         self.assertEqual(allowed_tool_only, {"decision": "allow"})
 
-        for flag in ("[allow-gemini]", "[allow-inline]", "[bypass-router]"):
+        for flag in ("[allow-gemini]", "[allow-inline]", "[bypass-eutectic]", "[bypass-router]"):
             with self.subTest(flag=flag):
                 allowed_escape = decide(
                     {
@@ -161,7 +161,7 @@ class TestGuardsAndCli(RouterTestBase):
         # Denied PreToolUse attempts must not inflate persisted count or trigger redundant disk writes.
         lean_state = json.loads(self.edit_state_path.read_text(encoding="utf-8"))
         self.assertEqual(max(v["count"] for v in lean_state.values()), 5)
-        with mock.patch("model_router.guards.atomic_write_json") as mock_write:
+        with mock.patch("eutectic.guards.atomic_write_json") as mock_write:
             seventh = decide(
                 {
                     "hookEventName": "PreToolUse",
@@ -301,7 +301,7 @@ class TestGuardsAndCli(RouterTestBase):
                 {"decision": "allow"},
             )
 
-        with mock.patch("model_router.guards.atomic_write_json") as mock_write:
+        with mock.patch("eutectic.guards.atomic_write_json") as mock_write:
             eleventh_doc = decide(
                 {
                     "hookEventName": "PreToolUse",
@@ -451,7 +451,7 @@ class TestGuardsAndCli(RouterTestBase):
             self.assertEqual(res, {"decision": "allow"})
 
         # Generic role markers (including [builder-high]/[neon-high] and [cross-audit]/[triad-audit])
-        # exempt workers without SYSTEM_MESSAGE.
+        # exempt workers via marker fallback when step_index != 0.
         for marker in (
             "[builder]",
             "[builder-xhigh]",
@@ -464,16 +464,33 @@ class TestGuardsAndCli(RouterTestBase):
         ):
             with self.subTest(marker=marker):
                 self.transcript_path.write_text(
-                    json.dumps({"step_index": 1, "type": "USER_INPUT", "content": f"@worker {marker}\nTask"}) + "\n",
+                    json.dumps(
+                        {"step_index": 1, "type": "SYSTEM_MESSAGE", "content": f"@worker {marker}\nTask"}
+                    )
+                    + "\n",
                     encoding="utf-8",
                 )
+                is_readonly_marker = marker in ("[cross-audit]", "[triad-audit]")
+                if is_readonly_marker:
+                    blocked = decide(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "modelName": "gemini-4-neon-xhigh",
+                            "conversationId": f"worker-{marker}",
+                            "lastUserInput": "",
+                            "transcriptPath": str(self.transcript_path),
+                            "toolCall": {"name": "edit_file", "args": {"Path": "/repo/g_0.py"}},
+                        }
+                    )
+                    self.assertEqual(blocked["decision"], "deny")
+                    self.assertIn("[worker.readonly_pola_denied]", blocked["reason"])
                 for i in range(6):
                     res = decide(
                         {
                             "hookEventName": "PreToolUse",
                             "modelName": "gemini-4-neon-xhigh",
                             "conversationId": f"worker-{marker}",
-                            "lastUserInput": "",
+                            "lastUserInput": "[allow-worker-edit]" if is_readonly_marker else "",
                             "transcriptPath": str(self.transcript_path),
                             "toolCall": {"name": "edit_file", "args": {"Path": f"/repo/g_{i}.py"}},
                         }
@@ -481,11 +498,15 @@ class TestGuardsAndCli(RouterTestBase):
                     self.assertEqual(res, {"decision": "allow"})
 
     def test_cross_platform_state_paths_respect_plugin_data_and_env_overrides(self) -> None:
-        self.assertEqual(__version__, "0.2.4")
+        self.assertEqual(__version__, "0.3.0")
         plugin_dir = self.tmp_dir / "plugin_data"
         with mock.patch.dict(
             os.environ,
             {
+                "EUTECTIC_QUOTA_CACHE_PATH": "",
+                "EUTECTIC_EDIT_STATE_PATH": "",
+                "EUTECTIC_PROSE_STATE_PATH": "",
+                "EUTECTIC_ROSTER_STATE_PATH": "",
                 "MODEL_ROUTER_QUOTA_CACHE_PATH": "",
                 "MODEL_ROUTER_EDIT_STATE_PATH": "",
                 "MODEL_ROUTER_PROSE_STATE_PATH": "",
@@ -624,7 +645,7 @@ class TestGuardsAndCli(RouterTestBase):
         # Config threshold max_worker_test_failures=0 disables trajectory edit gating.
         cfg_file = self.tmp_dir / "disable_traj.json"
         cfg_file.write_text(json.dumps({"thresholds": {"max_worker_test_failures": 0}}), encoding="utf-8")
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(cfg_file)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(cfg_file)}):
             cfg_off = load_config()
         self.assertEqual(cfg_off.thresholds.max_worker_test_failures, 0)
         res_off = decide(
@@ -695,6 +716,7 @@ class TestGuardsAndCli(RouterTestBase):
             json.dumps(
                 {
                     "type": "user",
+                    "isSidechain": True,
                     "message": {"role": "user", "content": "@grunt-fix [grunt]\nFix failing tests."},
                 }
             ),
@@ -901,6 +923,7 @@ class TestGuardsAndCli(RouterTestBase):
             json.dumps(
                 {
                     "type": "user",
+                    "isSidechain": True,
                     "message": {"role": "user", "content": "@grunt-fix [grunt]\nFix failing tests."},
                 }
             ),
@@ -1040,15 +1063,14 @@ class TestGuardsAndCli(RouterTestBase):
         )
         clean_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "MODEL_ROUTER_QUOTA_CACHE_PATH": str(self.cache_path),
-            "MODEL_ROUTER_EDIT_STATE_PATH": str(self.edit_state_path),
-            "MODEL_ROUTER_PROSE_STATE_PATH": str(self.prose_rounds_path),
-            "MODEL_ROUTER_ROSTER_STATE_PATH": str(self.roster_state_path),
-            "MODEL_ROUTER_BRAIN_DIR": str(self.brain_dir),
-            "MODEL_ROUTER_CLAUDE_QUOTA": "0.55",
-            "MODEL_ROUTER_GEMINI_QUOTA": "0.93",
-            "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
-            "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
+            "EUTECTIC_QUOTA_CACHE_PATH": str(self.cache_path),
+            "EUTECTIC_EDIT_STATE_PATH": str(self.edit_state_path),
+            "EUTECTIC_PROSE_STATE_PATH": str(self.prose_rounds_path),
+            "EUTECTIC_ROSTER_STATE_PATH": str(self.roster_state_path),
+            "EUTECTIC_BRAIN_DIR": str(self.brain_dir),
+            "EUTECTIC_CLAUDE_QUOTA": "0.55",
+            "EUTECTIC_GEMINI_QUOTA": "0.93",
+            "EUTECTIC_DISABLE_GLOBAL_CONFIG": "1",
         }
         for win_key in ("SYSTEMROOT", "SystemRoot", "COMSPEC", "WINDIR", "TEMP", "TMP"):
             if win_key in os.environ:
@@ -1078,24 +1100,24 @@ class TestGuardsAndCli(RouterTestBase):
         }
         plugin_manifest = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertTrue(set(plugin_manifest.keys()).issubset(allowed_plugin_keys))
-        self.assertEqual(plugin_manifest["name"], "model-router")
+        self.assertEqual(plugin_manifest["name"], "eutectic")
         self.assertEqual(plugin_manifest["author"]["name"], "Zac de Lusignan")
         self.assertEqual(len(plugin_manifest["suggestedPrompts"]), 3)
         self.assertTrue((REPO_ROOT / plugin_manifest["logo"]).is_file())
 
         hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
-        self.assertEqual(list(hooks_cfg.keys()), ["model-router"])
-        hook_spec = hooks_cfg["model-router"]
+        self.assertEqual(list(hooks_cfg.keys()), ["eutectic"])
+        hook_spec = hooks_cfg["eutectic"]
         self.assertIn("PreToolUse", hook_spec)
         self.assertIn("PostToolUse", hook_spec)
         for ev in ("PreToolUse", "PostToolUse"):
             entry = hook_spec[ev][0]
             self.assertIn("matcher", entry)
-            self.assertEqual(entry["hooks"][0]["command"], "python3 ./hooks/model_stack_router.py")
+            self.assertEqual(entry["hooks"][0]["command"], "python3 ./hooks/eutectic_hook.py")
             self.assertEqual(entry["hooks"][0]["timeout"], 10)
 
-        ws_example = REPO_ROOT / "examples" / "workspace-model-router.example.json"
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(ws_example)}):
+        ws_example = REPO_ROOT / "examples" / "workspace-eutectic.example.json"
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(ws_example)}):
             loaded_ws = load_config()
         self.assertIn("pricing_engine.py", loaded_ws.core_code_build_keywords)
         self.assertIn(str(ws_example), loaded_ws.sources)
@@ -1109,7 +1131,7 @@ class TestGuardsAndCli(RouterTestBase):
         self.assertAlmostEqual(loaded_ws.thresholds.gemini_neon_xhigh_floor, 0.02)
 
         mp_example = REPO_ROOT / "examples" / "multi-provider.example.json"
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(mp_example)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(mp_example)}):
             loaded_mp = load_config()
         self.assertEqual(loaded_mp.preset, "multi-provider")
         self.assertEqual(loaded_mp.models.architect, "o3")
@@ -1128,18 +1150,25 @@ class TestGuardsAndCli(RouterTestBase):
             r"/(?:Users|home)/[A-Za-z0-9._-]+/",
             r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\",
         ]
-        extra_file = Path(
-            os.environ.get(
-                "MODEL_ROUTER_HYGIENE_PATTERNS_FILE",
-                str(Path.home() / ".config" / "model-router" / "private-hygiene-patterns.txt"),
-            )
+        extra_env = (
+            os.environ.get("EUTECTIC_HYGIENE_PATTERNS_FILE", "").strip()
+            or os.environ.get("MODEL_ROUTER_HYGIENE_PATTERNS_FILE", "").strip()
         )
-        if extra_file.is_file():
-            patterns.extend(
-                line.strip()
-                for line in extra_file.read_text(encoding="utf-8").splitlines()
-                if line.strip() and not line.strip().startswith("#")
-            )
+        extra_files: list[Path] = (
+            [Path(extra_env).expanduser()]
+            if extra_env
+            else [
+                Path.home() / ".config" / "eutectic" / "private-hygiene-patterns.txt",
+                Path.home() / ".config" / "model-router" / "private-hygiene-patterns.txt",
+            ]
+        )
+        for extra_file in extra_files:
+            if extra_file.is_file():
+                patterns.extend(
+                    line.strip()
+                    for line in extra_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and not line.strip().startswith("#")
+                )
         checker = re.compile("|".join(patterns), re.IGNORECASE)
         hits: list[str] = []
         for path in REPO_ROOT.rglob("*"):
@@ -1160,12 +1189,12 @@ class TestGuardsAndCli(RouterTestBase):
                 hits.append(f"{rel}: matched '{m.group(0)}'")
         self.assertEqual(hits, [], f"Repository hygiene check failed: {hits}")
 
-        # Enforce zero U+2014 em-dash characters across README.md, docs/, rules/, skills/, src/, tests/, and hooks/.
-        em_dash_targets: list[Path] = []
+        # Enforce zero U+2014/U+2013 dashes across README.md, docs/, rules/, skills/, src/, tests/, hooks/, benchmarks/, and examples/.
+        dash_targets: list[Path] = []
         readme_path = REPO_ROOT / "README.md"
         if readme_path.is_file():
-            em_dash_targets.append(readme_path)
-        for subdir in ("docs", "rules", "skills", "src", "tests", "hooks"):
+            dash_targets.append(readme_path)
+        for subdir in ("docs", "rules", "skills", "src", "tests", "hooks", "benchmarks", "examples"):
             sub_root = REPO_ROOT / subdir
             if not sub_root.is_dir():
                 continue
@@ -1176,16 +1205,16 @@ class TestGuardsAndCli(RouterTestBase):
                     or not p.is_file()
                 ):
                     continue
-                em_dash_targets.append(p)
-        em_dash_hits: list[str] = []
-        for p in em_dash_targets:
+                dash_targets.append(p)
+        dash_hits: list[str] = []
+        for p in dash_targets:
             try:
                 content = p.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
-            if "\u2014" in content:
-                em_dash_hits.append(str(p.relative_to(REPO_ROOT)))
-        self.assertEqual(em_dash_hits, [], f"Found forbidden U+2014 em-dash characters in: {em_dash_hits}")
+            if "\u2014" in content or "\u2013" in content:
+                dash_hits.append(str(p.relative_to(REPO_ROOT)))
+        self.assertEqual(dash_hits, [], f"Found forbidden U+2014/U+2013 dash characters in: {dash_hits}")
 
         # Enforce zero <text> elements in SVG assets (GitHub Camo web-font safety).
         for svg_path in sorted((REPO_ROOT / "assets").glob("*.svg")):

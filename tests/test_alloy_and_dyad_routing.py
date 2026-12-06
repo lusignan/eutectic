@@ -12,7 +12,7 @@ from unittest import mock
 from tests.helpers import RouterTestBase, swarm_payload
 
 # isort: split
-from model_router import (
+from eutectic import (
     AlloyConfig,
     RouterConfig,
     decide,
@@ -54,7 +54,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                     {"decision": "allow", "overwrite": {"model": self.models.sonnet_high}},
                 )
                 with mock.patch.dict(
-                    os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "0.0", "AGY_ROUTER_CLAUDE_QUOTA": "0.0"}
+                    os.environ, {"EUTECTIC_CLAUDE_QUOTA": "0.0"}
                 ):
                     self.assertEqual(
                         decide(swarm_payload(w_name, summary_brief, model="")),
@@ -226,7 +226,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                     self.assertEqual(res, {"decision": "allow", "overwrite": {"model": self.models.neon_high}})
 
                 with mock.patch.dict(
-                    os.environ, {"MODEL_ROUTER_GEMINI_QUOTA": "0.03", "AGY_ROUTER_GEMINI_QUOTA": "0.03"}
+                    os.environ, {"EUTECTIC_GEMINI_QUOTA": "0.03"}
                 ):
                     res_low = decide(
                         swarm_payload(
@@ -319,6 +319,16 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         workspace_router.write_text(
             json.dumps(
                 {
+                    "core_code_build_keywords": ["legacy_engine.py"],
+                    "thresholds": {"max_inline_edits_heavy": 4},
+                }
+            ),
+            encoding="utf-8",
+        )
+        workspace_eutectic = repo_dir / ".agents" / "eutectic.json"
+        workspace_eutectic.write_text(
+            json.dumps(
+                {
                     "core_code_build_keywords": ["pricing_engine.py"],
                     "carbon_code_loop_markers": ["modify pricing_engine.py"],
                     "thresholds": {"max_inline_edits_heavy": 2},
@@ -327,13 +337,14 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             encoding="utf-8",
         )
 
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(global_cfg)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(global_cfg)}):
             cfg = load_config(cwd=str(nested_dir))
 
         self.assertIn("custom_release_log.md", cfg.plumbing_grunt_keywords)
+        self.assertIn("legacy_engine.py", cfg.core_code_build_keywords)
         self.assertIn("pricing_engine.py", cfg.core_code_build_keywords)
         self.assertEqual(cfg.thresholds.max_inline_edits_heavy, 2)
-        self.assertEqual(len(cfg.sources), 4)
+        self.assertEqual(len(cfg.sources), 5)
 
         res = decide(
             swarm_payload(
@@ -347,7 +358,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
         bad_cfg = self.tmp_dir / "broken.json"
         bad_cfg.write_text("{not valid json", encoding="utf-8")
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(bad_cfg)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(bad_cfg)}):
             fallback_cfg = load_config()
         self.assertEqual(fallback_cfg.sources, ("defaults",))
 
@@ -430,7 +441,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             with self.subTest(exclusivity=raw_val):
                 cfg_file = self.tmp_dir / f"excl_{idx}.json"
                 cfg_file.write_text(json.dumps({"exclusivity": raw_val}), encoding="utf-8")
-                with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(cfg_file)}):
+                with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(cfg_file)}):
                     cfg = load_config()
                 self.assertEqual(cfg.exclusivity, "architect-builder-only")
                 self.assertEqual(cfg.config_warnings, ())
@@ -483,10 +494,10 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 repo = self.tmp_dir / f"repo_off_{idx}"
                 (repo / ".git").mkdir(parents=True, exist_ok=True)
                 (repo / ".agents").mkdir(parents=True, exist_ok=True)
-                (repo / ".agents" / "model-router.json").write_text(
+                (repo / ".agents" / "eutectic.json").write_text(
                     json.dumps({"exclusivity": off_val}), encoding="utf-8"
                 )
-                with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(global_on)}):
+                with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(global_on)}):
                     cfg_off = load_config(cwd=str(repo))
                 self.assertEqual(cfg_off.exclusivity, "")
                 self.assertEqual(cfg_off.config_warnings, ())
@@ -495,7 +506,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         repo = self.tmp_dir / "warn_repo"
         (repo / ".git").mkdir(parents=True)
         (repo / ".agents").mkdir(parents=True)
-        (repo / ".agents" / "model-router.json").write_text(
+        (repo / ".agents" / "eutectic.json").write_text(
             json.dumps(
                 {
                     "preset": "nonexistent-preset",
@@ -544,7 +555,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         wt_gitdir.mkdir(parents=True)
         (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
         (main_repo / ".agents").mkdir(parents=True)
-        (main_repo / ".agents" / "model-router.json").write_text(
+        (main_repo / ".agents" / "eutectic.json").write_text(
             json.dumps(
                 {
                     "exclusivity": "architect-builder-only",
@@ -566,9 +577,9 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         self.assertIn("main_kernel.py", cfg_inherited.core_code_build_keywords)
         self.assertEqual(cfg_inherited.thresholds.max_inline_doc_edits, 12)
 
-        # Worktree's own .agents/model-router.json overrides main repo base layer while preserving unioned keywords.
+        # Worktree's own .agents/eutectic.json overrides main repo base layer while preserving unioned keywords.
         (wt_dir / ".agents").mkdir(parents=True)
-        (wt_dir / ".agents" / "model-router.json").write_text(
+        (wt_dir / ".agents" / "eutectic.json").write_text(
             json.dumps(
                 {
                     "exclusivity": "none",
@@ -705,7 +716,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         # JSON thresholds.max_prose_audit_rounds override works (cap=1 redirects on 2nd consecutive audit).
         cfg_file = self.tmp_dir / "prose_cap_1.json"
         cfg_file.write_text(json.dumps({"thresholds": {"max_prose_audit_rounds": 1}}), encoding="utf-8")
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(cfg_file)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(cfg_file)}):
             cfg1 = load_config()
         self.assertEqual(cfg1.thresholds.max_prose_audit_rounds, 1)
         conv_cap1 = "conv-prose-cap1"
@@ -939,7 +950,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             json.dumps({"core_code_build_keywords": ["pricing_engine.py"]}),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(custom_cfg_file)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(custom_cfg_file)}):
             custom_cfg = load_config()
         exp_custom = explain_swarm_route(
             {
@@ -1068,7 +1079,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 self.assertEqual(exp_omitted.overwrite_model, cfg.models.architect)
 
                 # Exhausted @astra-audit (model=gpt-oss-120b-medium, gate audit prose) fails over to Architect
-                # via both Stage 6 (claude_quota=0.0) and Stage 7 (MODEL_ROUTER_GPT_QUOTA=0.0).
+                # via both Stage 6 (claude_quota=0.0) and Stage 7 (EUTECTIC_GPT_QUOTA=0.0).
                 exp_astra_s6 = explain_swarm_route(
                     {
                         "action": "add",
@@ -1083,7 +1094,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                 self.assertEqual(exp_astra_s6.rule_id, "claude.exhausted_failover")
                 self.assertEqual(exp_astra_s6.overwrite_model, cfg.models.architect)
 
-                with mock.patch.dict(os.environ, {"MODEL_ROUTER_GPT_QUOTA": "0.0"}):
+                with mock.patch.dict(os.environ, {"EUTECTIC_GPT_QUOTA": "0.0"}):
                     exp_astra_s7 = explain_swarm_route(
                         {
                             "action": "add",
@@ -1127,7 +1138,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
                 # 3rd consecutive exhausted @astra-audit is capped via max_prose_audit_rounds -> Builder XHigh.
                 conv_gpt = f"conv-astra-gpt-{preset}"
-                with mock.patch.dict(os.environ, {"MODEL_ROUTER_GPT_QUOTA": "0.0"}):
+                with mock.patch.dict(os.environ, {"EUTECTIC_GPT_QUOTA": "0.0"}):
                     for idx in (1, 2):
                         exp_r = explain_swarm_route(
                             {
@@ -1602,7 +1613,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             ),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_GEMINI_QUOTA": "", "AGY_ROUTER_GEMINI_QUOTA": ""}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_GEMINI_QUOTA": ""}):
             exp_replenished = explain_swarm_route(
                 {"action": "add", "name": "service-dev", "brief": tier_b_brief},
                 claude_quota_override=0.60,
@@ -1670,7 +1681,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                         "brief": brief,
                         "fork": fork_src,
                     },
-                    last_input="[bypass-router] direct override",
+                    last_input="[bypass-eutectic] direct override",
                 )
                 self.assertEqual(exp_bypass.decision, "allow")
 

@@ -14,7 +14,7 @@ from unittest import mock
 from tests.helpers import HOOK_PATH, SRC_DIR, RouterTestBase, iso_utc, swarm_payload
 
 # isort: split
-from model_router import (
+from eutectic import (
     SPEC_AUDIT_OVERRIDE_FLAGS,
     AuditPacket,
     RouterConfig,
@@ -145,7 +145,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
             + "\n",
             encoding="utf-8",
         )
-        with mock.patch("model_router.guards.atomic_write_json") as mock_write:
+        with mock.patch("eutectic.guards.atomic_write_json") as mock_write:
             for i in range(15):
                 res = decide(
                     {
@@ -195,7 +195,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
             self.assertEqual(res, {"decision": "allow"})
 
         # 13th read denied with parent.scout_offload_required and zero disk writes.
-        with mock.patch("model_router.guards.atomic_write_json") as mock_write:
+        with mock.patch("eutectic.guards.atomic_write_json") as mock_write:
             res_13 = decide(
                 {
                     "hookEventName": "PreToolUse",
@@ -213,7 +213,13 @@ class TestParetoEfficiencyGuards(RouterTestBase):
             mock_write.assert_not_called()
 
         # Config/internal paths and [allow-parent-reads] override are exempt.
-        for exempt_path in ("/repo/.gemini/rules.md", "/tmp/brain/conv/spec.md", "/repo/.agents/model-router.json"):
+        for exempt_path in (
+            "/repo/.gemini/rules.md",
+            "/tmp/brain/conv/spec.md",
+            "/repo/.agents/eutectic.json",
+            "/repo/.agents/model-router.json",
+            "/repo/.agents/alloy.json",
+        ):
             self.assertEqual(
                 decide(
                     {
@@ -679,7 +685,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
             )
             self.assertEqual(res, {"decision": "allow"})
 
-        with mock.patch("model_router.guards.atomic_write_json") as mock_write:
+        with mock.patch("eutectic.guards.atomic_write_json") as mock_write:
             res_9 = decide(
                 {
                     "hookEventName": "PreToolUse",
@@ -1217,8 +1223,8 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         (replay_dir / "worker.jsonl").write_text("\n".join(worker_rows) + "\n", encoding="utf-8")
 
         with (
-            mock.patch("model_router.quota.read_quota_cache", side_effect=AssertionError("disk read")),
-            mock.patch("model_router.quota.atomic_write_json", side_effect=AssertionError("disk write")),
+            mock.patch("eutectic.quota.read_quota_cache", side_effect=AssertionError("disk read")),
+            mock.patch("eutectic.quota.atomic_write_json", side_effect=AssertionError("disk write")),
         ):
             summary = replay_transcripts(replay_dir)
 
@@ -1242,13 +1248,13 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         env["PYTHONPATH"] = str(SRC_DIR)
         probe_cli = (
             "import json, sys; "
-            "from model_router.cli import decide; "
+            "from eutectic.cli import decide; "
             "decide({'hookEventName':'PreToolUse','modelName':'orchestrator (carbon)',"
             "'toolCall':{'name':'swarm','args':{'action':'add','name':'commit-crew','brief':'git commit'}}}); "
-            "loaded = sorted(m for m in sys.modules if m in ('model_router.audit_packet', 'model_router.replay')); "
-            "import model_router; "
-            "has_lazy = callable(model_router.build_audit_packet) and callable(model_router.replay_transcripts); "
-            "loaded_after = sorted(m for m in sys.modules if m in ('model_router.audit_packet', 'model_router.replay')); "
+            "loaded = sorted(m for m in sys.modules if m in ('eutectic.audit_packet', 'eutectic.replay')); "
+            "import eutectic; "
+            "has_lazy = callable(eutectic.build_audit_packet) and callable(eutectic.replay_transcripts); "
+            "loaded_after = sorted(m for m in sys.modules if m in ('eutectic.audit_packet', 'eutectic.replay')); "
             "print(json.dumps({'before': loaded, 'has_lazy': has_lazy, 'after': loaded_after}))"
         )
         proc = subprocess.run(
@@ -1261,14 +1267,14 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         data = json.loads(proc.stdout.strip())
         self.assertEqual(data["before"], [])
         self.assertTrue(data["has_lazy"])
-        self.assertEqual(data["after"], ["model_router.audit_packet", "model_router.replay"])
+        self.assertEqual(data["after"], ["eutectic.audit_packet", "eutectic.replay"])
 
         probe_hook = (
             "import importlib.util, json, sys; "
             f"spec = importlib.util.spec_from_file_location('hook_mod', {str(HOOK_PATH)!r}); "
             "mod = importlib.util.module_from_spec(spec); "
             "spec.loader.exec_module(mod); "
-            "loaded = sorted(m for m in sys.modules if m in ('model_router.audit_packet', 'model_router.replay')); "
+            "loaded = sorted(m for m in sys.modules if m in ('eutectic.audit_packet', 'eutectic.replay')); "
             "has_lazy = callable(mod.build_audit_packet) and callable(mod.replay_transcripts); "
             "print(json.dumps({'before': loaded, 'has_lazy': has_lazy}))"
         )
@@ -1507,7 +1513,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
                 # Round 3 DENIED with audit.spec_audit_loop_denied and ZERO state mutation on deny!
                 before_prose = self.prose_rounds_path.read_text(encoding="utf-8")
                 before_roster = self.roster_state_path.read_text(encoding="utf-8")
-                with mock.patch("model_router.alloy.atomic_write_json") as mock_write:
+                with mock.patch("eutectic.alloy.atomic_write_json") as mock_write:
                     exp3 = explain_swarm_route(
                         {
                             "action": "add",
@@ -1624,7 +1630,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         # 4. JSON thresholds.max_spec_audit_rounds override (cap=1 denies on 2nd; cap=0 disables).
         cfg_file_1 = self.tmp_dir / "spec_cap_1.json"
         cfg_file_1.write_text(json.dumps({"thresholds": {"max_spec_audit_rounds": 1}}), encoding="utf-8")
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CONFIG_PATH": str(cfg_file_1)}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CONFIG_PATH": str(cfg_file_1)}):
             cfg1 = load_config()
         self.assertEqual(cfg1.thresholds.max_spec_audit_rounds, 1)
         self.assertEqual(cfg1.config_warnings, ())
@@ -1660,19 +1666,19 @@ class TestParetoEfficiencyGuards(RouterTestBase):
             (
                 "builder-neg-fixtures",
                 "@builder-neg-fixtures [builder-xhigh]\n"
-                "Implement classifier updates in src/model_router/alloy.py. Do not modify tests/fixtures.",
+                "Implement classifier updates in src/eutectic/alloy.py. Do not modify tests/fixtures.",
                 {"[builder-xhigh]"},
             ),
             (
                 "builder-neg-configs",
                 "@builder-neg-configs [builder-xhigh]\n"
-                "Fix routing behavior in src/model_router/alloy.py; do not change configs/.",
+                "Fix routing behavior in src/eutectic/alloy.py; do not change configs/.",
                 {"[builder-xhigh]"},
             ),
             (
                 "builder-neg-legacy",
                 "@builder-neg-legacy [builder-xhigh]\n"
-                "Patch helper in src/model_router/alloy.py and tests/test_pareto_efficiency_guards.py; "
+                "Patch helper in src/eutectic/alloy.py and tests/test_pareto_efficiency_guards.py; "
                 "never touch src/legacy/.",
                 {"[builder-xhigh]"},
             ),
@@ -1781,14 +1787,14 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         cfg = RouterConfig.default()
         impl_brief = (
             "[cross-audit] Audit the implementation of locked_spec.md "
-            "in src/model_router/alloy.py (tests green)."
+            "in src/eutectic/alloy.py (tests green)."
         )
         post_build_cases = (
             ("stage4-impl-audit", impl_brief, {"[cross-audit]"}, self.models.forensic.lower()),
             ("spec-cross-audit", impl_brief, {"[cross-audit]"}, self.models.forensic.lower()),
             (
                 "reviewer",
-                "[cross-audit] Audit src/model_router/alloy.py against docs/locked_spec.md.",
+                "[cross-audit] Audit src/eutectic/alloy.py against docs/locked_spec.md.",
                 {"[cross-audit]"},
                 self.models.forensic.lower(),
             ),
@@ -2019,8 +2025,8 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         replay_file.write_text("\n".join(replay_rows) + "\n", encoding="utf-8")
 
         with (
-            mock.patch("model_router.quota.read_quota_cache", side_effect=AssertionError("disk read")),
-            mock.patch("model_router.quota.atomic_write_json", side_effect=AssertionError("disk write")),
+            mock.patch("eutectic.quota.read_quota_cache", side_effect=AssertionError("disk read")),
+            mock.patch("eutectic.quota.atomic_write_json", side_effect=AssertionError("disk write")),
         ):
             summary = replay_transcripts(replay_file)
 
@@ -2057,7 +2063,7 @@ class TestParetoEfficiencyGuards(RouterTestBase):
                 "-W",
                 "error::RuntimeWarning",
                 "-m",
-                "model_router.cli",
+                "eutectic.cli",
                 "--replay",
                 str(replay_file),
                 "--json",
@@ -2508,8 +2514,8 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         ]
         replay_wt.write_text("\n".join(replay_wt_rows) + "\n", encoding="utf-8")
         with (
-            mock.patch("model_router.quota.read_quota_cache", side_effect=AssertionError("disk read")),
-            mock.patch("model_router.quota.atomic_write_json", side_effect=AssertionError("disk write")),
+            mock.patch("eutectic.quota.read_quota_cache", side_effect=AssertionError("disk read")),
+            mock.patch("eutectic.quota.atomic_write_json", side_effect=AssertionError("disk write")),
         ):
             summary = replay_transcripts(replay_wt)
         self.assertEqual(summary.rule_counts["worker.context_horizon_exceeded"], 2)

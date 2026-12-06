@@ -8,7 +8,7 @@ from unittest import mock
 from tests.helpers import RouterTestBase, swarm_payload
 
 # isort: split
-from model_router import (
+from eutectic import (
     BYPASS_TURN_FLAGS,
     INLINE_EDIT_TURN_FLAGS,
     RouterConfig,
@@ -45,7 +45,7 @@ class TestTagAndNegationSafety(RouterTestBase):
             decide(swarm_payload("grunt-alloy-sync", brief, model="")),
             {"decision": "allow", "overwrite": {"model": self.models.sonnet_high}},
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "0.0", "AGY_ROUTER_CLAUDE_QUOTA": "0.0"}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "0.0"}):
             self.assertEqual(
                 decide(swarm_payload("grunt-alloy-sync", brief, model=self.models.sonnet_high)),
                 {"decision": "allow", "overwrite": {"model": self.models.hydrogen_high}},
@@ -61,7 +61,7 @@ class TestTagAndNegationSafety(RouterTestBase):
             decide(swarm_payload("commit-crew", brief, model=self.models.sonnet_high)),
             {"decision": "allow", "overwrite": {"model": self.models.sonnet_low}},
         )
-        with mock.patch.dict(os.environ, {"MODEL_ROUTER_CLAUDE_QUOTA": "0.0", "AGY_ROUTER_CLAUDE_QUOTA": "0.0"}):
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "0.0"}):
             self.assertEqual(
                 decide(swarm_payload("commit-crew", brief, model="")),
                 {"decision": "allow", "overwrite": {"model": self.models.hydrogen_low}},
@@ -128,18 +128,19 @@ class TestTagAndNegationSafety(RouterTestBase):
             ),
             {"decision": "allow", "overwrite": {"model": self.models.neon_xhigh}},
         )
-        # Only [bypass-router] bypasses swarm routing globally.
-        self.assertEqual(
-            decide(
-                swarm_payload(
-                    "core-patches",
-                    "Refactor solver.",
-                    model=self.models.carbon,
-                    last_input="[bypass-router] run direct",
-                )
-            ),
-            {"decision": "allow"},
-        )
+        # Only [bypass-eutectic] / [bypass-router] bypasses swarm routing globally.
+        for bypass_flag in ("[bypass-eutectic]", "[bypass-router]"):
+            self.assertEqual(
+                decide(
+                    swarm_payload(
+                        "core-patches",
+                        "Refactor solver.",
+                        model=self.models.carbon,
+                        last_input=f"{bypass_flag} run direct",
+                    )
+                ),
+                {"decision": "allow"},
+            )
 
     def test_negated_edit_file_and_audit_patch_phrases_preserve_carbon(self) -> None:
         brief = "@carbon-audit [carbon]\nAudit patch 2 in filter.py; do NOT call edit_file."
@@ -214,62 +215,64 @@ class TestTagAndNegationSafety(RouterTestBase):
         self.assertEqual(res, {"decision": "allow", "overwrite": {"model": self.models.sonnet_high}})
 
     def test_generic_turn_flags_and_exclusivity_aliases(self) -> None:
-        self.assertEqual(BYPASS_TURN_FLAGS, frozenset({"[bypass-router]"}))
+        self.assertEqual(BYPASS_TURN_FLAGS, frozenset({"[bypass-eutectic]", "[bypass-router]"}))
         self.assertEqual(
             INLINE_EDIT_TURN_FLAGS,
             frozenset({"[allow-inline]", "[allow-gemini]", "[inline-gemini]"}),
         )
 
-        # [bypass-router] skips router overrides across harnesses.
-        exp = explain_swarm_route(
-            {
-                "action": "add",
-                "name": "core-patches",
-                "model": self.models.carbon,
-                "brief": "Apply patch 1 and call edit_file on solver.py.",
-            },
-            last_input="[bypass-router] run direct patch",
-        )
-        self.assertEqual(exp.rule_id, "turn_flag.allow_gemini")
-        self.assertIsNone(exp.overwrite_model)
-        self.assertEqual(exp.turn_flags, ("[bypass-router]",))
-        self.assertEqual(
-            decide(
-                swarm_payload(
-                    "core-patches",
-                    "Apply patch 1 and call edit_file on solver.py.",
-                    model=self.models.carbon,
-                    last_input="[bypass-router] run direct patch",
+        # [bypass-eutectic] and legacy [bypass-router] skip router overrides across harnesses.
+        for bypass_flag in ("[bypass-eutectic]", "[bypass-router]"):
+            with self.subTest(bypass_flag=bypass_flag):
+                exp = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "core-patches",
+                        "model": self.models.carbon,
+                        "brief": "Apply patch 1 and call edit_file on solver.py.",
+                    },
+                    last_input=f"{bypass_flag} run direct patch",
                 )
-            ),
-            {"decision": "allow"},
-        )
-        # Backticked [bypass-router] must NOT trigger bypass.
-        self.assertEqual(
-            decide(
-                swarm_payload(
-                    "core-patches",
-                    "Apply patch 1 and call edit_file on solver.py.",
-                    model=self.models.carbon,
-                    last_input="Document `[bypass-router]` in README.",
+                self.assertEqual(exp.rule_id, "turn_flag.allow_gemini")
+                self.assertIsNone(exp.overwrite_model)
+                self.assertEqual(exp.turn_flags, (bypass_flag,))
+                self.assertEqual(
+                    decide(
+                        swarm_payload(
+                            "core-patches",
+                            "Apply patch 1 and call edit_file on solver.py.",
+                            model=self.models.carbon,
+                            last_input=f"{bypass_flag} run direct patch",
+                        )
+                    ),
+                    {"decision": "allow"},
                 )
-            ),
-            {"decision": "allow", "overwrite": {"model": self.models.neon_xhigh}},
-        )
-        # Claude Code Task bypass returns {} under [bypass-router].
-        cc_bypass = decide(
-            {
-                "hook_event_name": "PreToolUse",
-                "last_user_input": "[bypass-router] keep requested model",
-                "tool_name": "Task",
-                "tool_input": {
-                    "description": "commit-crew",
-                    "model": "opus",
-                    "prompt": "@commit-crew [grunt-low]\nStage and git commit.",
-                },
-            }
-        )
-        self.assertEqual(cc_bypass, {})
+                # Backticked bypass flags must NOT trigger bypass.
+                self.assertEqual(
+                    decide(
+                        swarm_payload(
+                            "core-patches",
+                            "Apply patch 1 and call edit_file on solver.py.",
+                            model=self.models.carbon,
+                            last_input=f"Document `{bypass_flag}` in README.",
+                        )
+                    ),
+                    {"decision": "allow", "overwrite": {"model": self.models.neon_xhigh}},
+                )
+                # Claude Code Task bypass returns {} under active bypass flag.
+                cc_bypass = decide(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "last_user_input": f"{bypass_flag} keep requested model",
+                        "tool_name": "Task",
+                        "tool_input": {
+                            "description": "commit-crew",
+                            "model": "opus",
+                            "prompt": "@commit-crew [grunt-low]\nStage and git commit.",
+                        },
+                    }
+                )
+                self.assertEqual(cc_bypass, {})
 
         # Inline edit flags ([allow-inline], [allow-gemini], [inline-gemini]) are surfaced in turn_flags
         # and bypass inline edits only, never swarm or Claude Code Task routing.
@@ -307,7 +310,7 @@ class TestTagAndNegationSafety(RouterTestBase):
                 )
 
                 # Direct handle_edit() honors inline flags without mutating turn_edits.json.
-                with mock.patch("model_router.guards.atomic_write_json") as mock_write:
+                with mock.patch("eutectic.guards.atomic_write_json") as mock_write:
                     direct_res = handle_edit(
                         {"Path": "/repo/mod.py"},
                         model_name="orchestrator (carbon)",

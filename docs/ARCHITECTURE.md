@@ -1,69 +1,87 @@
-# Model Router Architecture
+# Eutectic Architecture
 
-This document specifies the internal architecture of `model-router`: its cross-harness hook adapter (**Google Antigravity** and **Claude Code**), its core **Model Alloy** (`model_router.alloy`) 8-stage routing policy, negation-safe text extraction, dual-window quota state machine, inline edit-budget guard, and cross-platform persistence contract.
+This document specifies the internal architecture of `eutectic` (`v0.3.0`): its tri-harness hook adapter (**Google Antigravity**, **Claude Code**, and **Gemini CLI**), its core **Alloy** (`eutectic.alloy`) 8-stage routing policy, negation-safe text extraction, dual-window quota state machine with pace-deficit convexity, Layer-3 POLA and context-hygiene guards, AST-enriched clean-room audit packets, and cross-platform persistence contract.
 
 ---
 
 ## 1. Module Topology
 
-`model-router` ships zero third-party runtime dependencies (pure Python 3.9+ stdlib, `mypy --strict` clean) and separates control-plane mechanics from routing policy across nine modules under `src/model_router/`:
+`eutectic` ships zero third-party runtime dependencies (pure Python 3.9+ stdlib, `mypy --strict` clean) and separates control-plane mechanics from routing policy across nine modules under `src/eutectic/`:
 
 | Module | Layer | Responsibility |
 |---|---|---|
-| `adapters.py` | Control Plane | Auto-detects hook schema (`antigravity` camelCase vs. `claude-code` snake_case), infers active session model from transcript tail when omitted (`infer_transcript_model`), translates Claude Code `Task`/`Agent`/`*swarm*` rewrites into `hookSpecificOutput.updatedInput`, enforces worker 50-turn horizon caps (`worker.context_horizon_exceeded`) and failure-streak guards on `CLAUDE_CODE_EDIT_TOOLS`, enforces heavy Architect parent read offload (`CLAUDE_CODE_READ_TOOLS`: `Read`/`Grep`/`Glob` -> `parent.scout_offload_required`), gates Architect inline edits, and forwards `PostToolUse` `tool_response` 429 errors. |
-| `config.py` | Control Plane | Immutable `RouterConfig` (`AlloyConfig` alias), `ModelPool` with semantic role-slot properties, named presets (`antigravity`, `claude-code`, `multi-provider`), `Thresholds` (including `0.02` Builder floors, `max_prose_audit_rounds=2`, `max_spec_audit_rounds=2`, `max_worker_test_failures=1`, `max_worker_turns=50`, `scout_offload_transcript_bytes=250_000`, `max_parent_reads_heavy=12`, `max_parent_read_batches_heavy=2`, `max_executor_ops_heavy=8`, `max_executor_ops_batches_heavy=3`, `allow_polling_monitors=0`), first-class `"exclusivity"` and `config_warnings`, layered JSON discovery with git worktree `.git`-file inheritance, and cross-platform state paths. |
-| `text.py` | Control Plane | Offset-preserving Markdown code-span masking (`mask_code_spans`, `strip_code_spans`), header-bounded worker tag extraction (`extract_worker_tags` including `[scout]`, `[swarm-monitor]`, `[allow-monitor]`, `[allow-long-worker]`, `[allow-red-audit]`, `[allow-spec-audit]`), split turn-flag sets (`BYPASS_TURN_FLAGS`, `INLINE_EDIT_TURN_FLAGS`, `SCOUT_TAGS`, `MONITOR_OVERRIDE_FLAGS`, `SCHEDULE_OVERRIDE_FLAGS`, `LONG_WORKER_OVERRIDE_FLAGS`, `PARENT_READ_OVERRIDE_FLAGS`, `RED_AUDIT_OVERRIDE_FLAGS`, `SPEC_AUDIT_OVERRIDE_FLAGS`, `CLEAN_ROOM_OVERRIDE_FLAGS`), exclusivity detection, and negation/audit-noun scrubbing. |
-| `quota.py` | Control Plane | Dual-window `resetTime`-aware quota state machine: reverse-seek `transcript_full.jsonl` scanning (7-day horizon, up to 8 recent transcripts) for `swarm(models)` snapshots and `<SYSTEM_MESSAGE>` third-party 429 alerts (`until <ISO>` and `Resets in <duration>`), transcript-first reconciliation with lazy `urllib.request` Language Server `GetCascadeModelConfigData` 5h polling, `claude-*` and `gpt-*` third-party pool tracking (`gpt_pool_exhausted`), expired `gemini_reset_ts` replenishment, remaining-horizon hazard floors (`effective_builder_xhigh_floors`), and `PostToolUse` flush-race invalidation. |
-| `guards.py` | Control Plane | `PreToolUse` guards: unmanaged `invoke_subagent` and `run_workflow` blockers, lean/heavy inline Architect code edit caps plus separate doc edit budget (`DOC_EXTENSIONS`), heavy parent read offload (`handle_read_or_executor_op` -> `parent.scout_offload_required`), heavy Executor drift cap (`is_parent_executor` -> `executor.parent_drift_denied`), one-shot polling schedule blocker (`handle_schedule` -> `executor.polling_schedule_denied`), worker 50-turn context horizon cap (`check_worker_context_horizon` -> `worker.context_horizon_exceeded`), and closed-loop worker failure-streak breaker (`check_worker_edit_trajectory` -> `trajectory.escalate_to_xhigh`). |
-| `alloy.py` | Policy Engine | **The Model Alloy component**: 8-stage cognitive-asymmetry & Research & Audit Dyad classifier (including standing polling monitor blocking `swarm.polling_monitor_denied`, clean-room Stage 4 audit `fork`/`resume`, rationale, and red-build guards `audit.unverified_red_build_denied`, pre-build specification-audit convergence cap `max_spec_audit_rounds=2` -> `audit.spec_audit_loop_denied` with doc-only/scout Builder non-reset `is_doc_only_revision_dispatch`, `[scout]` Tier C `builder_high` routing `scout.tag_high`, config-driven Stage 0 exclusivity, remaining-horizon elasticity-tiered Builder routing, shared `apply_route_state_update` & stateful `swarm(action="model")` escalation/step-down, bidirectional `Builder != Auditor` anti-self-grading, and `max_prose_audit_rounds` overflow) returning structured `RouteExplanation` records. |
-| `audit_packet.py` | Verification | Zero-dependency Clean-Room Stage 4 Audit Packet builder (`AuditPacket`, `build_audit_packet`, `format_audit_packet`): extracts changed & untracked files, line-exact AST-resolved Python symbols, bounded diff excerpts, locked spec excerpts, and optional deterministic verification outputs with zero Builder narrative rationale. |
-| `replay.py` | Analytics | Strictly read-only streaming replay engine (`discover_transcripts`, `replay_transcripts`, `ReplaySummary`, `format_replay_report`) for historical Antigravity and Claude Code JSONL transcripts: simulates routing, inline quota failovers, clean-room/red-build/polling-monitor/polling-schedule blocks, parent edit/read/Executor-drift caps, worker 50-turn horizon caps, and worker failure-streak escalations purely in-memory without touching live state files. |
-| `cli.py` / `__main__.py` | Control Plane | Harness-aware `decide()` (routing `swarm`, `invoke_subagent`, `run_workflow`, `schedule`, `EDIT_TOOLS`, and `EXECUTOR_OP_TOOLS`), `--explain`, lazy-imported `--replay`, `--audit-packet [--base] [--spec] [--max-chars] [--verify-cmd] [--cwd] [--json]`, and `--refresh-quota`. Fails open cleanly on malformed stdin. |
+| `adapters.py` | Control Plane | Auto-detects tri-harness hook schema (`antigravity` camelCase, `claude-code` snake_case, `gemini-cli` `BeforeTool`/`AfterTool`/`BeforeToolSelection` via `handle_gemini_cli_payload`), infers active session model from transcript tail (`infer_transcript_model`), translates Claude Code `Task`/`Agent`/`*swarm*` rewrites into `hookSpecificOutput.updatedInput`, enforces role-calibrated worker horizons (across edits, shell, and `READ_TOOLS`), Layer-3 POLA (`worker.readonly_pola_denied`), test locks (`worker.test_lock_denied`), unchanged duplicate reads (`read.unchanged_duplicate_denied`), `[allow-inline]` isolation, `manage_task` poll caps, heavy parent read offload, Architect inline edit caps, and `PostToolUse`/`AfterTool` 429 error capture. |
+| `config.py` | Control Plane | Immutable `RouterConfig` (`AlloyConfig` alias), `ModelPool` with semantic role-slot properties, named presets (`antigravity`, `claude-code`, `multi-provider`), `Thresholds` (including `0.02` Builder floors, `pace_deficit_gamma=0.35`, `max_prose_audit_rounds=2`, `max_spec_audit_rounds=2`, `max_worker_test_failures=1`, role-calibrated horizons `max_scout_worker_turns=20` / `max_auditor_worker_turns=24` / `max_grunt_worker_turns=25` / `max_worker_turns=50`, `cache_hysteresis_transcript_bytes=64_000`, `min_duplicate_read_bytes=8_192`, `duplicate_read_window_turns=20`, `max_narrow_read_lines=160`, `max_status_read_lines=120`, `max_consecutive_task_polls=2`, `scout_offload_transcript_bytes=250_000`, `max_parent_reads_heavy=12`, `max_parent_read_batches_heavy=2`, `max_executor_ops_heavy=8`, `max_executor_ops_batches_heavy=3`, `allow_polling_monitors=0`), validated `"exclusivity"` (`"architect-builder-only"` / `"architect-builder-code"`) and `config_warnings`, layered JSON discovery with git worktree `.git`-file inheritance, and cross-platform state paths. |
+| `text.py` | Control Plane | Offset-preserving Markdown code-span masking (`mask_code_spans`, `strip_code_spans`), header-bounded worker tag extraction (`extract_worker_tags` including `[scout]`, `[q-scout]`/`[scout-low]`, `[locked-tests]`/`[ratchet]`, `[swarm-monitor]`, and all scoped override flags), split turn-flag sets (`BYPASS_TURN_FLAGS`, `INLINE_EDIT_TURN_FLAGS`, `SCOUT_TAGS`, `QUARANTINED_SCOUT_TAGS`, `CODE_EXCLUSIVITY_FLAGS`, `TEST_LOCK_TAGS`, `STEPDOWN_OVERRIDE_FLAGS`, `REREAD_OVERRIDE_FLAGS`, `WORKER_EDIT_OVERRIDE_FLAGS`, `TEST_EDIT_OVERRIDE_FLAGS`, `MONITOR_OVERRIDE_FLAGS`, `SCHEDULE_OVERRIDE_FLAGS`, `LONG_WORKER_OVERRIDE_FLAGS`, `PARENT_READ_OVERRIDE_FLAGS`, `RED_AUDIT_OVERRIDE_FLAGS`, `SPEC_AUDIT_OVERRIDE_FLAGS`, `CLEAN_ROOM_OVERRIDE_FLAGS`), exclusivity helpers (`is_carbon_neon_exclusive`, `is_code_scoped_exclusive`), and negation/audit-noun scrubbing. |
+| `quota.py` | Control Plane | Dual-window `resetTime`-aware quota state machine: reverse-seek `transcript_full.jsonl` scanning (7-day horizon, up to 8 recent transcripts) for `swarm(models)` snapshots, live `[quota]` warnings (`<pct>% remaining, resets at <ISO>`), `Swarm Worker (<name>)` HTTP 429 crashes resolved against `worker_roster.json`, and `<SYSTEM_MESSAGE>` third-party 429 alerts (`until <ISO>` / `resets at <ISO>` / `Resets in <duration>`), transcript-first reconciliation with lazy `urllib.request` Language Server `GetCascadeModelConfigData` 5h polling, `claude-*` and `gpt-*` third-party pool tracking (`gpt_pool_exhausted`), expired `gemini_reset_ts` replenishment, pace-deficit convex horizon floors (`effective_builder_xhigh_floors`), and `PostToolUse` flush-race invalidation. |
+| `guards.py` | Control Plane | `PreToolUse` guards: `resolve_transcript_path()` (explicit priority + path-traversal-safe `conversationId`/`session_id` fallback into `EUTECTIC_BRAIN_DIR` / `MODEL_ROUTER_BRAIN_DIR`), `USER_INPUT`/`USER_EXPLICIT` root-parent protection in `is_swarm_or_kernel_transcript()`, unmanaged `invoke_subagent` and `run_workflow` blockers, lean/heavy inline Architect code edit caps plus separate doc edit budget (`DOC_EXTENSIONS`), heavy parent read offload (`parent.scout_offload_required` with bounded `<= 120`-line status/log exemptions) and Executor drift cap (`executor.parent_drift_denied`), one-shot polling schedule blocker (`executor.polling_schedule_denied`), `manage_task` consecutive status-poll cap (`handle_manage_task` -> `executor.task_status_poll_denied`), zero-write unchanged duplicate-read dedup (`check_unchanged_duplicate_read` -> `read.unchanged_duplicate_denied`), role-calibrated worker horizons across edits/shell/`READ_TOOLS` (`check_worker_context_horizon` -> `worker.context_horizon_exceeded`), Layer-3 POLA read-only locks (`check_worker_readonly_pola` -> `worker.readonly_pola_denied`), `[locked-tests]`/`[ratchet]` test-file write locks (`check_worker_test_lock` -> `worker.test_lock_denied`), and closed-loop worker failure-streak breaker (`check_worker_edit_trajectory` -> `trajectory.escalate_to_xhigh`). |
+| `alloy.py` | Policy Engine | **The Model Alloy component**: 8-stage cognitive-asymmetry & Research & Audit Dyad classifier including warm-cache step-down hysteresis veto (`swarm.cache_hysteresis_veto`), Pareto-dominated `hydrogen-xhigh` rewrite (`hydrogen.xhigh_pareto_rewrite`), quarantined `[q-scout]`/`[scout-low]` routing (`scout.tag_quarantined_low` -> `failover_grunt_low`), code-scoped `"architect-builder-code"` exclusivity (`grunt.code_exclusivity_light_offload`), standing polling monitor blocking (`swarm.polling_monitor_denied`), clean-room Stage 4 audit `fork`/`resume`, rationale, and red-build guards (`audit.unverified_red_build_denied`), pre-build specification-audit convergence cap (`max_spec_audit_rounds=2` -> `audit.spec_audit_loop_denied` with `is_doc_only_revision_dispatch` non-reset), `[scout]` Tier C `builder_high` routing (`scout.tag_high`), pace-deficit elasticity-tiered Builder routing, stateful `swarm(action="model")` escalation/step-down, bidirectional `Builder != Auditor` anti-self-grading, and `max_prose_audit_rounds` overflow, returning structured `RouteExplanation` records. |
+| `audit_packet.py` | Verification | Zero-dependency Clean-Room Stage 4 Audit Packet builder (`AuditPacket`, `resolve_audit_base_ref`, `build_audit_packet`, `format_audit_packet`): resolves `--base auto` (branch merge-base / `HEAD~1` / `HEAD`), extracts changed & untracked files, line-exact AST-resolved Python symbols and bounded enclosing symbol bodies (`changed_symbol_bodies`), runs anti-Goodhart static exploit detection (`exploit_warnings`), and packages bounded diffs, locked spec excerpts, and optional verification output with zero Builder narrative rationale. |
+| `replay.py` | Analytics | Strictly read-only streaming replay engine (`discover_transcripts`, `replay_transcripts`, `ReplaySummary` with `max_slot_share`, `format_replay_report`) for historical Antigravity and Claude Code JSONL transcripts: simulates routing, inline `[quota]` and `Swarm Worker` 429 quota failovers, clean-room/red-build/polling-monitor/polling-schedule/`manage_task` poll blocks, warm cache-hysteresis vetoes, Layer-3 POLA blocks, test-lock blocks, parent edit/read/Executor-drift caps, role-calibrated worker horizons, and failure-streak escalations purely in-memory without touching live state files. |
+| `cli.py` / `__main__.py` | Control Plane | Tri-harness `decide()` (routing `swarm`, `invoke_subagent`, `run_workflow`, `schedule`, `manage_task`, `EDIT_TOOLS`, and `EXECUTOR_OP_TOOLS` with `resolve_transcript_path()`), `--explain --harness {auto,antigravity,claude-code,gemini-cli}`, lazy-imported `--replay`, `--audit-packet [--base auto|REF] [--spec] [--max-chars] [--verify-cmd] [--cwd] [--json]`, and `--refresh-quota`. Fails open cleanly on malformed stdin. |
 
-The executable hook shim `hooks/model_stack_router.py` prepends `src/` to `sys.path`, re-exports the public API, and invokes `cli.main()`.
+The executable hook shim `hooks/eutectic_hook.py` prepends `src/` to `sys.path`, re-exports the public API, and invokes `cli.main()`. For multi-plugin deployments, `hooks/suite_dispatch.py` (see [`examples/claude-code-suite-settings.example.json`](../examples/claude-code-suite-settings.example.json)) reads stdin JSON once and evaluates all installed sibling plugins in-process in a single Python interpreter in deterministic safety order (`git_ledger_rotate` -> `ast_merge_gate` -> `execution_governor` -> `epistemic_hooks` -> `eutectic`, configurable via `EUTECTIC_SUITE_ROOTS` with `MODEL_ROUTER_SUITE_ROOTS` fallback and legacy `model_router` override-key support), short-circuiting on the first deny/block decision and composing Antigravity `overwrite`, Gemini CLI `tool_input`, and Claude Code `updatedInput` mutations across stages.
+
+### Backward-Compatibility Shims
+
+To avoid breaking existing hooks, scripts, or workspace configs during migration from `model-router` to `eutectic`, the repository preserves full compatibility layers:
+- **Python package shim (`src/model_router/`):** Thin typed re-export modules (`py.typed` included) delegating to `eutectic.*` while preserving lazy `__getattr__` loading for `audit_packet` and `replay`.
+- **Hook & CLI aliases:** `hooks/model_stack_router.py` delegates to `eutectic`, and `pyproject.toml` exposes both `eutectic` and `model-router` console scripts (plus `python3 -m model_router`).
+- **Config & environment fallbacks:** Directory config discovery merges in ascending precedence (`alloy.json` < `model-router.json` < `eutectic.json`, across `.agents/`, `$PLUGIN_DATA`, `~/.config/{model-router,eutectic}`, and `~/.gemini/config/`). Every `EUTECTIC_*` environment variable falls back to `MODEL_ROUTER_*` and then `AGY_ROUTER_*`, and `[bypass-router]` remains accepted alongside `[bypass-eutectic]`.
 
 ---
 
-## 2. Multi-Harness Hook Adapter & `default_preset` Auto-Selection (`adapters.py`, `cli.py`, `config.py`)
+## 2. Tri-Harness Hook Adapter, `resolve_transcript_path()` & `default_preset` (`adapters.py`, `guards.py`, `cli.py`)
 
 `detect_harness(payload, harness_override="auto")` inspects top-level keys in constant time:
+- `hook_event_name` or `event` in `("BeforeTool", "AfterTool", "BeforeToolSelection")` -> `"gemini-cli"`
 - `"toolCall"` or `"hookEventName"` -> `"antigravity"`
 - `"tool_name"` or `"hook_event_name"` or `"tool_input"` -> `"claude-code"`
 
-| Capability | Antigravity Hook Contract | Claude Code Hook Contract |
-|---|---|---|
-| **Worker dispatch tool** | `toolCall.name` matching `*swarm*` (`args.name`, `args.brief`, `args.model`) | `tool_name` in `("Task", "Agent")` (`tool_input.description`, `tool_input.prompt`, `tool_input.model`) or `*swarm*` |
-| **Model rewrite response** | `{"decision": "allow", "overwrite": {"model": "<target>"}}` | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "permissionDecisionReason": "...", "updatedInput": {...tool_input, "model": "<target>"}}}` |
-| **Pass-through allow** | `{"decision": "allow"}` | `{}` |
-| **Inline Architect edit cap** | `edit_file` / `write_file` / `replace_file_content` / `multi_replace_file_content` / `write_to_file` on Gemini parent | `Edit` / `MultiEdit` / `Write` / `NotebookEdit` when `payload.model` or `CLAUDE_MODEL` matches Architect tier (`opus`, `carbon`, `orchestrator`, `o3*`, or `cfg.models.architect`) |
-| **PostToolUse 429 capture** | `payload.error` + `transcriptPath` | `payload.error`, `payload.tool_response.error`, or string `payload.tool_response` matching quota markers |
+| Capability | Antigravity Hook Contract | Claude Code Hook Contract | Gemini CLI Hook Contract |
+|---|---|---|---|
+| **Event names** | `PreToolUse` / `PostToolUse` | `PreToolUse` / `PostToolUse` | `BeforeTool` / `AfterTool` / `BeforeToolSelection` |
+| **Worker dispatch tool** | `toolCall.name` matching `*swarm*` (`args.name`, `args.brief`, `args.model`) | `tool_name` in `("Task", "Agent")` (`tool_input.description`, `tool_input.prompt`, `tool_input.model`) or `*swarm*` | `tool_name` matching `*swarm*` (deny or pass-through `{}`) |
+| **Model rewrite / deny response** | `{"decision": "allow", "overwrite": {"model": "<target>"}}` / `{"decision": "deny", "reason": "..."}` | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow|deny", "permissionDecisionReason": "...", "updatedInput": {...}}}` | `{"decision": "deny", "reason": "..."}` / `{}` |
+| **Pass-through allow** | `{"decision": "allow"}` | `{}` | `{}` |
+| **Edit / Read / Shell guards** | `EDIT_TOOLS`, `READ_TOOLS`, `run_command`, `schedule`, `manage_task` | `CLAUDE_CODE_EDIT_TOOLS`, `CLAUDE_CODE_READ_TOOLS`, `CLAUDE_CODE_SHELL_TOOLS` (`Bash`) | `write_file`/`replace`/`edit_file`, `read_file`/`read_many_files`/`grep_search`/`glob`, `run_shell_command`, `schedule`, `manage_task` |
+| **Post-tool 429 capture** | `payload.error` + `resolve_transcript_path()` | `payload.error`, `payload.tool_response.error`, or string `tool_response` matching quota markers | `AfterTool` `payload.error` or `tool_response` matching quota markers |
+
+### `resolve_transcript_path()` & Root-Parent Safety
+
+`resolve_transcript_path(payload)` resolves the active JSONL transcript consistently across all three harnesses:
+1. Checks explicit fields in strict priority order: `agentTranscriptPath` > `transcriptPath` > `transcript_path` > `agent_transcript_path`.
+2. When no explicit path is supplied, resolves `conversationId` or `session_id` under `EUTECTIC_BRAIN_DIR` (falling back to `MODEL_ROUTER_BRAIN_DIR` / `AGY_ROUTER_BRAIN_DIR`, default `~/.gemini/antigravity/brain/<id>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}`), rejecting empty IDs and any path-traversal characters (`/`, `\`, `..`).
+
+`is_swarm_or_kernel_transcript(transcript_path)` protects root parent conversations from false worker classification: Antigravity transcripts whose first step is `type == "USER_INPUT"` or `source == "USER_EXPLICIT"` (and non-sidechain Claude Code parent user prompts) always return `False`, even when the user's message quotes worker tags like `[builder-research]` or `[scout]`. Positive worker classification requires `/subagents/`, `isSidechain: true`, `step_index == 0` with `type == "SYSTEM_MESSAGE"`, or `<swarm_worker>` framing.
 
 ### Harness-Aware `default_preset` Resolution
 
-`decide()` resolves the active harness before loading configuration and passes `default_preset="claude-code"` for Claude Code payloads (or `"antigravity"` for Antigravity payloads) into `load_config(cwd=..., workspace_paths=..., preset_override=..., default_preset=...)`:
-
-1. If `--preset` (`preset_override`) is provided, that preset wins unconditionally.
-2. Otherwise, `load_config()` starts from `RouterConfig.default(default_preset)` so unconfigured Claude Code hooks emit `opus`/`sonnet`/`haiku` decisions out of the box without requiring `.agents/model-router.json`.
-3. Any explicit `"preset"` in global or workspace JSON overrides (such as `.agents/model-router.json`) still overrides `default_preset`.
-4. On the CLI, `model-router --explain --harness claude-code` follows the same rule and defaults to `preset="claude-code"` whenever `--preset` is omitted.
+`decide()` resolves the active harness before loading configuration and passes `default_preset="claude-code"` for Claude Code payloads (or `"antigravity"` for Antigravity and Gemini CLI payloads) into `load_config()`:
+1. `--preset` (`preset_override`) wins unconditionally when supplied.
+2. Otherwise `load_config()` starts from `RouterConfig.default(default_preset)` so unconfigured Claude Code hooks emit `opus`/`sonnet`/`haiku` decisions out of the box.
+3. Explicit `"preset"` in global or workspace `.agents/eutectic.json` (or legacy `.agents/model-router.json` / `.agents/alloy.json`) overrides `default_preset`.
 
 ---
 
-## 3. Deterministic 8-Stage Model Alloy Precedence (`alloy.py`)
+## 3. Deterministic 8-Stage Eutectic Alloy Precedence (`alloy.py`)
 
 Every worker dispatch passes through `explain_swarm_route()` in strict top-down precedence so explicit user intent and safety invariants can never be overridden by body prose:
 
 ```mermaid
 flowchart TD
-    In["Normalized Worker Dispatch\n(Antigravity swarm / Claude Code Task)"] --> TF{"Turn flag\n[bypass-router]?"}
+    In["Normalized Worker Dispatch\n(Antigravity swarm / Claude Code Task / Gemini CLI)"] --> TF{"Turn flag\n[bypass-eutectic] / [bypass-router]?"}
     TF -- "Yes" --> R_TF["ALLOW\nrule: turn_flag.allow_gemini"]
-    TF -- "No" --> EX{"Stage 0: [architect-builder-only],\n[carbon-neon], or config exclusivity?"}
+    TF -- "No" --> EX{"Stage 0: [architect-builder-only],\n[architect-builder-code], or config exclusivity?"}
+    EX -- "Code-excl + light [grunt-low]" --> R_CL["Grunt Low Offload\nrule: grunt.code_exclusivity_light_offload"]
     EX -- "Yes + Authorized Architect" --> R_EC["Architect\nrule: exclusivity.carbon"]
     EX -- "Yes + Non-Architect" --> R_EN["Builder XHigh / High\nrule: exclusivity.neon"]
-    EX -- "No" --> S1{"Stage 1: Header\n[grunt] / [grunt-low]?"}
-    S1 -- "Yes" --> R_G1["Grunt <-> Failover\nrule: grunt.explicit_tag"]
-    S1 -- "No" --> S2{"Stage 2: Superseded\nlegacy model ID?"}
-    S2 -- "Yes" --> R_ARG["Alloy Classify\nrule: argon.superseded"]
+    EX -- "No" --> S1{"Stage 1: Header\n[grunt] / [grunt-low] / [q-scout]?"}
+    S1 -- "[q-scout] / [scout-low]" --> R_QS["Failover Grunt Low\nrule: scout.tag_quarantined_low"]
+    S1 -- "[grunt*]" --> R_G1["Grunt <-> Failover\nrule: grunt.explicit_tag"]
+    S1 -- "No" --> S2{"Stage 2: Superseded Argon\nor Pareto-dominated Hydrogen XHigh?"}
+    S2 -- "Argon" --> R_ARG["Alloy Classify\nrule: argon.superseded"]
+    S2 -- "Hydrogen XHigh" --> R_HX["Alloy Rewrite\nrule: hydrogen.xhigh_pareto_rewrite"]
     S2 -- "No" --> S3{"Stage 3: Untagged\nGrunt Task?"}
     S3 -- "Yes" --> R_G3["Grunt <-> Failover\nrule: grunt.heuristic"]
     S3 -- "No" --> S4{"Stage 4: [cross-audit]/[triad-audit],\nExplicit Architect, or [architect*]/[carbon*]?"}
@@ -73,9 +91,9 @@ flowchart TD
     S4 -- "Authorized & Headroom OK (under cap)" --> R_C4["Architect\nrule: carbon.explicit_authorized / tag_authorized"]
     S4 -- "Prose-audit cap reached" --> R_CAP["Forensic (healthy) / Builder\nrule: carbon.prose_audit_cap_redirect"]
     S4 -- "Coding Loop Detected" --> R_CR["Builder XHigh\nrule: carbon.coding_loop_redirect"]
-    S4 -- "No" --> S5{"Stage 5: Explicit Builder or\n[builder*]/[neon*]/[dyad]?"}
+    S4 -- "No" --> S5{"Stage 5: Explicit Builder or\n[builder*]/[neon*]/[scout]/[dyad]?"}
     S5 -- "Builder High + dyad/research/kernel" --> R_NU["Builder XHigh\nrule: neon.dyad_or_kernel_upgrade"]
-    S5 -- "Explicit Builder / Tag" --> R_N5["Builder XHigh / High\nrule: neon.explicit_* / tag_xhigh / tag_high*"]
+    S5 -- "Explicit Builder / Tag" --> R_N5["Builder XHigh / High\nrule: neon.explicit_* / tag_xhigh / scout.tag_high"]
     S5 -- "No" --> S6{"Stage 6: Primary Grunt Exhausted\n([primary-exhausted] / quota <= 2%)?"}
     S6 -- "Yes" --> R_EXH["Architect (auditors) / Builder / Failover\nrule: claude.exhausted_failover"]
     S6 -- "No" --> S7{"Stage 7: Explicit\n[forensic]/Opus / Sonnet / GPT?"}
@@ -85,50 +103,40 @@ flowchart TD
     S7 -- "No (Stage 8: Omitted)" --> R_DEF["Alloy Classify\nrule: default.alloy_classify"]
 ```
 
-> **Preset role separation:** **Multi-provider presets** (`antigravity`, `multi-provider`, and custom cross-vendor configs) route build and adversarial/forensic review across different model families so no model grades its own work and **blind spots are less correlated**. The **single-provider `claude-code` preset** tiers roles cleanly across `opus`, `sonnet`, and `haiku` within Anthropic's family; both `architect` and `forensic` map to `opus` unless paired with an external reviewer in `.agents/model-router.json`.
+### 3-Tier Builder Policy, Pace-Deficit Convexity & Cache Hysteresis
 
-### 3-Tier Elasticity, Hazard Floors & Oracle Builder Policy (`builder_xhigh` vs. `builder_high`)
+`alloy.py` and `quota.py` partition Builder work across three elasticity tiers in both normal mode and exclusivity:
 
-To spend `builder_xhigh` where deeper search compounds multiplicatively while keeping disposable structural reconnaissance and plumbing on `builder_high`, `alloy.py` partitions Builder work across three tiers in both normal mode and Stage 0 exclusivity (with default `0.02` floors in `v0.2.3` so healthy quota harvests full `builder_xhigh` capacity, while remaining dynamically modulated by `effective_builder_xhigh_floors()` whenever custom conservative floors are configured):
+- **Pace-Deficit Convex Horizon Floors (`effective_builder_xhigh_floors`):** Even under default `0.02` floors (`base_sub == f_min == 0.02`), when `gemini_reset_ts` is active (`now < gemini_reset_ts`), remaining window fraction $u = \mathrm{clamp}((\text{reset\_ts} - \text{now}) / W, 0, 1) \ge 0.25$, and remaining quota $q_{\text{rem}} < 0.50 u$, `effective_builder_xhigh_floors()` raises Tier B's threshold smoothly via `pace_deficit_gamma` ($\gamma = 0.35$):
+  $$\text{pace\_sub} = \min\!\big(0.35,\; f_{\min} + \gamma \cdot (0.50 u - q_{\text{rem}})\big), \qquad \text{dyn\_sub} = \max(\text{horizon\_sub},\; \text{pace\_sub})$$
+  This demotes routine Tier B builds to `builder_high` early during severe quota burn while keeping Tier A specialist/dyad work on `builder_xhigh` down to `0.02` and preserving monotonicity when custom conservative floors (`base_sub > f_min`) are configured alongside remaining-horizon relaxation toward `f_min` near window expiry. Once `now >= gemini_reset_ts`, `_cached_effective_gemini_rem()` replenishes cached Builder quota to `1.0`.
+- **Tier A (Specialist / Dyad / Numerical Kernels):** `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]`, `[neon-kernel]`, `[neon-research]`, `[neon-dyad]`, `[dyad]`, or `neon_xhigh_keywords` (`is_neon_xhigh_task()`). Runs on `builder_xhigh` down to `spec_floor` (`0.02`).
+- **Tier B (Substantive Code Builds):** `[builder]`, `[neon]`, or untagged substantive briefs (`is_substantive_builder_task()`). Runs on `builder_xhigh` at `>= dyn_sub` and steps down to `builder_high` below `dyn_sub`.
+- **Tier C (`[scout]`, Light Tweaks, Explicit High & Exclusivity Plumbing):** `[scout]` (`scout.tag_high` -> `builder_high`), explicit `[builder-high]`/`[neon-high]`, small untagged tweaks, and full-exclusivity plumbing. Quarantined `[q-scout]`/`[scout-low]` routes to `failover_grunt_low` (`scout.tag_quarantined_low`), and Pareto-dominated `gemini-4-hydrogen-xhigh` rewrites via `hydrogen.xhigh_pareto_rewrite`.
+- **Warm-Cache Hysteresis Veto (`swarm.cache_hysteresis_veto`):** On `swarm(action="model")`, switching a warm worker (`transcript >= cache_hysteresis_transcript_bytes`, default `64 KB`) **downward** (for example `builder_xhigh` -> `builder_high` or `grunt_*`) is vetoed so hosts do not cold-rebuild KV caches mid-trajectory (override `[allow-stepdown]`; spawn a fresh worker instead). Cold (`< 64 KB`) step-downs (`swarm.model_stepdown`) and upward escalations (`swarm.model_escalation`, e.g. `builder_high` -> `builder_xhigh`) remain allowed, while in-place Builder/Grunt -> Auditor switches stay blocked (`audit.model_switch_self_grade_denied`).
 
-- **Remaining-Horizon `resetTime` Hazard Floors (`effective_builder_xhigh_floors` & expired `gemini_reset_ts` replenishment):** When `gemini_reset_ts` is known and active (`now < gemini_reset_ts`) and `base_sub > f_min`, `effective_builder_xhigh_floors()` computes remaining horizon `u = clamp((gemini_reset_ts - now) / window_s, 0, 1)` across `quota_rolling_window_seconds` (`18000s` / 5h) or `quota_weekly_window_seconds` (`604800s` / 7d), relaxing `dyn_sub` smoothly toward `gemini_min_fallback_quota` near window expiry and tightening up to `f_cap` early in the window while preserving `f_min <= spec_floor <= sub_floor`. Once `now >= gemini_reset_ts`, `_cached_effective_gemini_rem()` replenishes cached Builder quota to `1.0`.
-- **Tier A (Specialist / Dyad / Numerical Kernels):** `[builder-xhigh]`, `[builder-research]`, `[builder-dyad]`, `[neon-kernel]`, `[neon-research]`, `[neon-dyad]`, `[dyad]`, or `neon_xhigh_keywords` (`is_neon_xhigh_task()`). Runs on `builder_xhigh` down to `spec_floor` (`0.02` default) and steps down to `builder_high` below `spec_floor`.
-- **Tier B (Substantive Code Builds):** `[builder]`, `[neon]`, or untagged substantive briefs matching `core_code_build_keywords`, `carbon_code_loop_markers`, or `carbon_spec_research_audit_keywords` (`is_substantive_builder_task()`). Runs on `builder_xhigh` at `>= sub_floor` (`0.02` default, horizon-modulated when `sub_floor > f_min`) and steps down to `builder_high` below `sub_floor`.
-- **Tier C (`[scout]`, Light Tweaks, Explicit High & Exclusivity Plumbing):** explicit `[scout]` (`scout.tag_high` -> `builder_high` for disposable `1M`-context structural digests), explicit `[builder-high]` / `[neon-high]` (`neon.tag_high`), untagged trivial tweaks without substantive build keywords, and plumbing/verification workers under `[architect-builder-only]` / `[carbon-neon]` exclusivity. Always targets `builder_high`.
+### Layer-3 POLA, Context Hygiene, Clean-Room Audits & Role-Calibrated Horizons
 
-### Clean-Room Stage 4 Isolation, Pareto Efficiency Guards & `action="model"` Routing
-
-To keep Stage 4 audits independent, eliminate polling burn, prevent parent context drift, and bound worker context horizons:
-
-- **Clean-Room Stage 4 Audit Isolation & Pre-Build Spec-Audit Convergence (`is_clean_room_audit_dispatch()`, `is_spec_only_audit_dispatch()`, `is_doc_only_revision_dispatch()` & `audit_packet.py`):** Before Stage 0/4 routing on `swarm(action="add")` (and Claude Code `Task`/`Agent`), Stage 4 audit/review dispatches must start in a fresh context without `fork`/`resume` (`audit.clean_room_fork_denied`, unless `[allow-fork]`), without embedded Builder narrative rationales (`audit.clean_room_rationale_denied`, unless `[allow-rationale]`), and on a passing/green build (`audit.unverified_red_build_denied`, unless `[allow-red-audit]`). Pre-build specification-only audits (`is_spec_only_audit_dispatch`, excluding Stage 4 `git diff` and `--audit-packet` dispatches) are bounded at `max_spec_audit_rounds` (default `2` -> `audit.spec_audit_loop_denied`, override `[allow-spec-audit]`), backfilled from `worker_roster.json` when `"spec_count"` is absent. Doc-only spec revisions, `[scout]`, and read-only research/dyad dispatches (`is_doc_only_revision_dispatch`) never reset `count` or `spec_count`; only an intervening code-mutating Builder wave resets both counters. Use `model-router --audit-packet` to generate compact clean-room Stage 4 packets (diff + AST symbols + spec + verification output).
-- **Standing Polling Monitor & Schedule Blockers (`swarm.polling_monitor_denied` & `executor.polling_schedule_denied`):** Standing timer-polling monitor workers (`monitor*`, `swarm-monitor*`, `board-monitor*`, `[swarm-monitor]`) and one-shot polling `schedule(DurationSeconds=...)` calls are denied by default so swarms rely on reactive `swarm_wait` and `NotificationTimeoutSeconds` (overridable via `[allow-monitor]` / `allow_polling_monitors=1` and `[allow-schedule]` / daemon/cron / explicit user timer requests).
-- **Heavy Parent Scout Offload & Executor Drift Cap (`handle_read_or_executor_op`):** Once a parent transcript reaches `scout_offload_transcript_bytes` (`250 KB`), Architect/Gemini parents are capped at `12` reads across `<= 2` batches (`parent.scout_offload_required` -> dispatch `[scout]`), and lightweight Executor parents (`is_parent_executor`) are capped at `8` local read/shell ops (`READ_TOOLS | {"run_command"}`, exempting swarm coordination `read_board`) across `<= 3` batches (`executor.parent_drift_denied`).
-- **Worker 50-Turn Horizon Cap & Closed-Loop Trajectory Breaker (`guards.py`):** Spawned workers across Antigravity and Claude Code (including `builder_xhigh`) are capped at `max_worker_turns` (`50`) turns before editing (`worker.context_horizon_exceeded`) so they post a compact `<= 4 KB` checkpoint for a fresh wave (unless `[allow-long-worker]`). Lower-tier workers (`builder_high`, `grunt_*`) hitting `max_worker_test_failures` (default `1`) consecutive verification/build failures are halted (`trajectory.escalate_to_xhigh`) for in-place escalation via stateful `swarm(action="model")` (`worker_roster.json`).
-
-### Bidirectional `Builder != Auditor` Anti-Self-Grading & Prose-Audit Cap
-
-To prevent a Builder model from auditing its own code under both healthy and quota-exhausted regimes, `alloy.py` enforces bidirectional `Builder != Auditor` separation across Stages 0, 2, 4, 6, and 7:
-
-- **`[cross-audit]` / `[triad-audit]` (Stage 4 & Stage 0):** Authorized review briefs carrying `[cross-audit]` or `[triad-audit]` route to the third-family `forensic` reviewer (`cross_audit.forensic`) whenever primary/third-party quota is healthy, fall back to `architect` (`cross_audit.dyad_fallback`) when exhausted and Architect headroom is healthy, lock to `architect` (`exclusivity.carbon`) under `[architect-builder-only]` / `[carbon-neon]` exclusivity, and redirect coding loops or plumbing-only names to `builder_*` (`carbon.coding_loop_redirect`).
-- **Exhausted Third-Party Auditor Failover (Stages 6 & 7):** When primary/third-party quota (`claude-*` or `gpt-*`) is exhausted, `[forensic]` / `[opus]` workers (including omitted-model root-cause workers) and untagged audit/review briefs requesting `opus`, `forensic`, or `gpt-*` fail over to `architect` (`claude.exhausted_failover`) whenever Architect headroom is healthy (`>= gemini_healthy_specialist_quota`, default `2%`), while coding briefs (`solver-dev`) still fail over to `builder_*`.
-- **Prose-Audit Round Cap Overflow (`max_prose_audit_rounds`, default `2`):** Consecutive non-build Architect dispatches across `exclusivity.carbon`, `carbon.explicit_authorized`, `carbon.tag_authorized`, `cross_audit.forensic`, `cross_audit.dyad_fallback`, `opus.gated`, `claude.exhausted_failover`, `argon.superseded`, and `default.alloy_classify` (always gated on `effective_model == architect`, so distinct multi-provider `forensic` spawns never increment the counter) increment the per-conversation counter. Once the cap is reached, `_prose_cap_overflow_model()` overflows to `forensic` (`carbon.prose_audit_cap_redirect`) whenever normal mode is healthy and `forensic != architect` (`antigravity` and `multi-provider`), and falls back to `builder_*` only under third-party exhaustion, `[architect-builder-only]` exclusivity, or single-provider presets where `architect == forensic` (`claude-code`). Non-Builder, Grunt (`grunt.explicit_tag`, `grunt.heuristic`), and doc-only/scout/research dispatches (`is_doc_only_revision_dispatch`) never reset `count` or `spec_count`; only an intervening code-mutating Builder wave resets both counters to `0`.
+- **Layer-3 POLA Read-Only Locks (`check_worker_readonly_pola` -> `worker.readonly_pola_denied`):** Workers tagged `[scout]`, `[q-scout]`/`[scout-low]`, `[cross-audit]`, `[triad-audit]`, or clean-room `[architect]` audits are blocked at `PreToolUse` from editing workspace files and from running mutating shell commands (`git commit`/`reset`/`merge`/`checkout`, `rm`, `mv`, `sed -i`, `perl -i`, `tee`, or file redirections outside `/dev/null` and `/tmp/`). Artifact and `/brain/` writes remain allowed; override via `[allow-worker-edit]`.
+- **Test & Harness Write Locks (`check_worker_test_lock` -> `worker.test_lock_denied`):** Workers tagged `[locked-tests]` or `[ratchet]` are blocked from modifying test suites and evaluation harnesses (`tests/`, `test_*.py`, `*_test.py`, `conftest.py`, `prepare.py`, `autoresearch.sh`, `autoresearch.checks.sh`, `benchmarks/`) while implementation files under `src/` remain editable (override `[allow-test-edit]`).
+- **Role-Calibrated Worker Horizons + `READ_TOOLS` Gating (`check_worker_context_horizon` -> `worker.context_horizon_exceeded`):** Workers are capped across edit, shell, and `READ_TOOLS` calls by role header: `20` turns for `[scout]`/`[q-scout]`/`[scout-low]`, `24` turns for auditors/`[forensic]`, `25` turns for `[grunt*]`, and `50` turns for builders/dyad (exempting internal `/brain/` and non-worktree `/.gemini/` reads; override `[allow-long-worker]`). `[allow-inline]`/`[allow-gemini]`/`[inline-gemini]` bypasses parent inline edit caps **only** and never bypasses worker horizons, POLA, test locks, or trajectory failure-streak guards.
+- **Unchanged Duplicate-Read Dedup (`check_unchanged_duplicate_read` -> `read.unchanged_duplicate_denied`):** Purely read-only (zero disk writes) transcript scan denying `> 160`-line (`max_narrow_read_lines`) re-reads of unchanged `>= 8 KB` (`min_duplicate_read_bytes`) files within `20` planner turns (`duplicate_read_window_turns`), reset immediately by intervening edits, shell commands referencing the basename, or newer file `mtime` (override `[allow-reread]`). On heavy (`>= 250 KB`) Architect parents (not Executors), governance/status files (`STATUS.md`, `DECISIONS.md`, `ROADMAP.md`, `CHANGELOG.md`, `REPORT.md`) and bounded `<= 120`-line (`max_status_read_lines`) slices on `.log`/`.txt`/`.json`/`.md` remain exempt from `parent.scout_offload_required`.
+- **Anti-Polling (`swarm.polling_monitor_denied`, `executor.polling_schedule_denied`, `executor.task_status_poll_denied`):** Standing polling monitors, one-shot polling `schedule` timers, and `> 2` consecutive `manage_task(Action="status")` calls on the same `TaskId` without an intervening non-`manage_task` tool call, `SYSTEM_MESSAGE`, or `USER_INPUT` are denied (override `[allow-monitor]` / `[allow-schedule]`).
+- **Clean-Room Stage 4 Isolation & `--audit-packet --base auto` (`audit_packet.py`, `alloy.py`):** Stage 4 audits enforce `Builder != Auditor`, fresh context (`audit.clean_room_fork_denied`, `audit.clean_room_rationale_denied`), passing builds (`audit.unverified_red_build_denied`), and pre-build spec-audit convergence (`max_spec_audit_rounds = 2` -> `audit.spec_audit_loop_denied`, never reset by `is_doc_only_revision_dispatch`). `resolve_audit_base_ref(work_dir, "auto")` picks branch merge-base against `origin/main`/`origin/master`/`main`/`master` (up to `32` commits ahead), `HEAD~1` on a clean trunk, or `HEAD` on a dirty working tree. `build_audit_packet()` embeds bounded AST enclosing symbol bodies (`changed_symbol_bodies`, up to `100` lines/symbol and `10,000` chars) and scans tracked Python diffs and untracked Python files for anti-Goodhart static exploit signals (`exploit_warnings`: `sys.exit(0)`/`os._exit(0)`, trivial `def __eq__` returning `True`, `@pytest.mark.skip`/`xfail`/`unittest.skip`, and relaxed `atol >= 0.01` / `rtol >= 0.1`).
 
 ### Vendor-Neutral Tags & Turn Flags (with Legacy Aliases)
 
-All routing tags and parent turn flags accept vendor-neutral names alongside legacy Antigravity aliases, and every stable `rule_id` (such as `argon.superseded`, `carbon.coding_loop_redirect`, and `turn_flag.allow_gemini`) remains unchanged for backward compatibility:
-
 | Scope | Vendor-Neutral Token(s) | Legacy Alias(es) | Behavior |
 |---|---|---|---|
-| **Turn Flag (Full Bypass)** | `[bypass-router]` | *(none)* | Bypass all router overrides, subagent/workflow guards, and inline edit caps for the current user turn. |
-| **Turn Flag (Inline Edits Only)** | `[allow-inline]` | `[allow-gemini]`, `[inline-gemini]` | Bypass inline edit caps and `run_workflow` script checks for the current turn while keeping worker routing (`swarm`/`Task`) active. |
-| **Turn Flag** | `[primary-exhausted]` | `[claude-exhausted]` | Force primary Verifier/Grunt failover to `failover_grunt_*` for the current turn. |
-| **Turn Flag / Header / Config** | `[architect-builder-only]` (`"exclusivity"`) | `[carbon-neon]` | Lock all dispatches strictly to `architect` and `builder_*` with zero Grunt/Failover overflow. |
-| **Worker Tag** | `[architect]`, `[architect-dyad]`, `[architect-build]` | `[carbon]`, `[carbon-dyad]`, `[carbon-build]` | Route authorized architecture, dyad research, review, or explicit Architect build to `architect`. |
-| **Worker Tag** | `[builder]`, `[builder-xhigh]`, `[builder-high]`, `[builder-research]`, `[builder-dyad]`, `[scout]` | `[neon]`, `[neon-kernel]`, `[neon-high]`, `[neon-research]`, `[neon-dyad]` | Route core implementation, empirical X-ray, dyad partner, disposable `[scout]` digests (`scout.tag_high`), or explicit light-tier work across the 3-tier `builder_xhigh` / `builder_high` policy (default `0.02` floors in `v0.2.3`; custom conservative floors such as `0.15`/`0.35` configurable via `.agents/model-router.json`). |
-| **Worker Tag** | `[grunt]`, `[grunt-low]` | `[grunt]`, `[grunt-low]` | Route verification, docs/exports, linting, and commits to `grunt_high` / `grunt_low` (with automatic failover). |
-| **Worker Tag** | `[cross-audit]`, `[triad-audit]` | *(none)* | Route authorized reviews to third-family `forensic` when healthy (`cross_audit.forensic`), fall back to `architect` on exhaustion (`cross_audit.dyad_fallback`) or exclusivity (`exclusivity.carbon`), and redirect coding loops to `builder_*`. |
-| **Worker Tag** | `[forensic]` | `[opus]` | Authorize gated unspec'd root-cause debugging on `forensic` when healthy, failing over to `architect` (when non-coding and headroom OK) on third-party exhaustion. |
-| **Audit Guard Override** | `[allow-fork]`, `[allow-rationale]`, `[allow-red-audit]`, `[allow-spec-audit]` | *(none)* | Explicitly permit `fork`/`resume` (`[allow-fork]`), embedded Builder rationale (`[allow-rationale]`), red-build audits (`[allow-red-audit]`), or additional pre-build spec-audit rounds (`[allow-spec-audit]`) on an otherwise clean-room audit dispatch (`audit.clean_room_fork_denied`, `audit.clean_room_rationale_denied`, `audit.unverified_red_build_denied`, `audit.spec_audit_loop_denied`). |
+| **Turn Flag (Full Bypass)** | `[bypass-eutectic]` | `[bypass-router]` | Bypass all router overrides, subagent/workflow guards, and edit/worker caps for the turn. |
+| **Turn Flag (Parent Inline Edits)** | `[allow-inline]` | `[allow-gemini]`, `[inline-gemini]` | Bypass parent inline edit caps and `run_workflow` script checks only; worker routing, horizons, POLA, test locks, and trajectory guards remain enforced. |
+| **Turn Flag** | `[primary-exhausted]` | `[claude-exhausted]` | Force primary Verifier/Grunt failover to `failover_grunt_*`. |
+| **Exclusivity (Full)** | `[architect-builder-only]` (`"exclusivity": "architect-builder-only"`) | `[carbon-neon]` | Lock all dispatches strictly to `architect` and `builder_*` with zero Grunt/Failover overflow. |
+| **Exclusivity (Code-Scoped)** | `[architect-builder-code]` (`"exclusivity": "architect-builder-code"`) | `[carbon-neon-code]` | Lock core builds/reviews to `architect` / `builder_*` while offloading light `[grunt-low]` tasks (`grunt.code_exclusivity_light_offload`). |
+| **Worker Tag (Architect)** | `[architect]`, `[architect-dyad]`, `[architect-build]` | `[carbon*]`, `[carbon-dyad]`, `[carbon-build]` | Route authorized architecture, dyad research, review, or explicit Architect build to `architect`. |
+| **Worker Tag (Builder / Scout)** | `[builder]`, `[builder-xhigh]`, `[builder-high]`, `[builder-research]`, `[builder-dyad]`, `[scout]`, `[q-scout]`/`[scout-low]` | `[neon*]`, `[dyad]` | Route core implementation, empirical X-ray, disposable `[scout]` digests (`builder_high`), or quarantined `[q-scout]` extraction (`failover_grunt_low`). |
+| **Worker Tag (Grunt / Audit / Lock)** | `[grunt]`, `[grunt-low]`, `[cross-audit]`, `[triad-audit]`, `[forensic]`, `[locked-tests]`, `[ratchet]` | `[opus]` | Route verification/commits, third-family cross-audit, gated forensic debugging, and test-locked refinement loops. |
+| **Scoped Guard Overrides** | `[allow-stepdown]`, `[allow-reread]`, `[allow-worker-edit]`, `[allow-test-edit]`, `[allow-spec-audit]`, `[allow-red-audit]`, `[allow-fork]`, `[allow-rationale]`, `[allow-long-worker]`, `[allow-monitor]`, `[allow-schedule]`, `[allow-parent-reads]` | *(none)* | Targeted single-guard overrides without disabling the rest of the control plane. |
 
 ---
 
@@ -136,28 +144,23 @@ All routing tags and parent turn flags accept vendor-neutral names alongside leg
 
 Naive substring classifiers suffer from three chronic false positives on engineering briefs:
 
-1. **Quoted tags inside docs/sync briefs:** A `[grunt]` worker updating docs that quote `` `[builder]` `` or `` `[neon]` ``, or fenced blocks containing `[architect]` / `[carbon]`, would be misclassified as Architect/Builder.
-   - **Fix:** `mask_code_spans()` blanks inline (`` `...` ``) and fenced (` ```...``` `) spans while preserving byte and line offsets. `extract_worker_tags()` inspects strictly `worker_name` plus the first non-empty line and first `240` masked characters of `brief`, and never reads worker role tags from `lastUserInput`.
-2. **Untagged plumbing workers referencing modeling nouns:** Workers such as `sync-status` summarizing `kalman` and `cholesky` results stay on Grunt, while `sync-engine` implementing `kalman` routes to `builder_xhigh`.
-   - **Fix:** `is_plumbing_grunt()` balances `plumbing_name_tokens` against `core_code_build_keywords`.
-3. **Negated prohibitions & audit noun phrases in Architect briefs:** Briefs stating `"Audit patch 2 in filter.py; do NOT call edit_file"` or `"Review the patches; never invoke edit_file or write_file"` previously tripped `carbon_code_loop_markers`.
-   - **Fix:** `scrub_negated_coding_markers()` strips negated tool/patch prohibitions (including conjunctions) and audit/review noun phrases matching `patch(?:es)?\b` before checking coding-loop markers, while leaving positive directives (`"Apply patch 2 and call edit_file"`) intact.
+1. **Quoted tags inside docs/sync briefs:** A `[grunt]` worker updating docs that quote `` `[builder]` `` or fenced `[architect]` blocks would be misclassified. `mask_code_spans()` blanks inline and fenced spans while preserving byte/line offsets; `extract_worker_tags()` inspects strictly `worker_name` plus the first non-empty line and first `240` masked characters of `brief`, and never reads worker role tags from `lastUserInput`.
+2. **Untagged plumbing workers referencing modeling nouns:** `is_plumbing_grunt()` balances `plumbing_name_tokens` against `core_code_build_keywords` so `sync-status` summarizing `kalman` results stays on Grunt while `sync-engine` implementing `kalman` routes to `builder_xhigh`.
+3. **Negated prohibitions & audit noun phrases in Architect briefs:** `scrub_negated_coding_markers()` strips negated tool/patch prohibitions (`do NOT call edit_file`) and audit noun phrases (`Audit patch 2`) before checking coding-loop markers while leaving positive directives intact.
 
 ---
 
 ## 5. Dual-Window Quota State Machine & `PostToolUse` Flush-Race Resolution (`quota.py`)
-
-### State Transitions
 
 ```mermaid
 stateDiagram-v2
     [*] --> CacheCheck: "claude_pool_exhausted()"
     CacheCheck --> ReturnCached: "age <= 30s AND NOT (exhausted AND now >= claude_reset_ts)"
     CacheCheck --> PollTranscriptFirst: "cache miss / expired / ts == 0.0 / reset passed"
-    PollTranscriptFirst --> ReconcileWithLS: "found newer swarm(models) or SYSTEM_MESSAGE 429 (7-day horizon)"
+    PollTranscriptFirst --> ReconcileWithLS: "found newer swarm(models), [quota] warning, or SYSTEM_MESSAGE/Worker 429"
     PollTranscriptFirst --> PollLSOnly: "no newer transcript evidence (LS env present)"
     PollTranscriptFirst --> FallbackCache: "no newer transcript evidence (no LS env)"
-    ReconcileWithLS --> WriteCache: "merge LS gemini_rem & 5h exhaustion, preserve active error_ts until claude_reset_ts"
+    ReconcileWithLS --> WriteCache: "merge LS gemini_rem & 5h exhaustion, preserve active error_ts until reset_ts"
     PollLSOnly --> PreserveWeekly: "LS healthy (5h) BUT cached weekly exhaustion still valid (now < claude_reset_ts)"
     PreserveWeekly --> WriteCache: "keep exhausted=true, update gemini_rem"
     PollLSOnly --> WriteCache: "otherwise write LS snapshot (preserve step_ts & error_ts)"
@@ -167,15 +170,17 @@ stateDiagram-v2
     KeepExhausted --> WriteCache: "refresh ts=now, return true"
 ```
 
-### Resolving the `PostToolUse` JSONL Disk-Flush Race & `<SYSTEM_MESSAGE>` 429s
+In addition to `swarm(action="models")` weekly snapshots and `PostToolUse`/`AfterTool` HTTP 429 errors, `poll_transcripts_for_quota()` parses two live `SYSTEM_MESSAGE` signals in `transcript_full.jsonl` (ignoring `USER_INPUT`/`PLANNER_RESPONSE` prose):
+1. **Live `[quota]` low-quota warnings:** extracts remaining fraction and `resets at <ISO>` timestamps (updating `gemini_rem` and `gemini_reset_ts` for pace-deficit convexity without waiting for a manual `models` poll).
+2. **`Swarm Worker (<name>)` HTTP 429 crashes:** resolves `<name>` against `worker_roster.json` (`<conv_id>:<name>`) to attribute the 429 to the worker's exact model pool (`claude-*`, `gpt-*`, or `gemini-*`) and persist its `reset_ts`.
 
-In Antigravity, `PostToolUse` for `swarm(action="models")` can execute ~100-300 ms **before** the host flushes the newly completed `TOOL_RESULT` line (`created_at = t_step2 < t_post`) to `transcript_full.jsonl`. Separating **cache freshness (`ts`)** from **transcript watermarks (`step_ts`, `error_ts`)** and polling transcripts **before** 5h Language Server RPC prevents stale TTL locks and LS-vs-transcript preemption:
+Separating **cache freshness (`ts`)** from **transcript watermarks (`step_ts`, `error_ts`)** and polling transcripts **before** 5h Language Server RPC defeats the `PostToolUse` 100-300 ms JSONL disk-flush race:
 
 ```mermaid
 sequenceDiagram
     participant Host as Agent Host
     participant Disk as transcript_full.jsonl
-    participant Hook as Model Router Hook
+    participant Hook as Eutectic Hook
     participant Cache as quota_cache.json
 
     Note over Disk,Cache: Prior state: Step 1 (t_step1, Claude 55%), cache step_ts = t_step1
@@ -193,24 +198,26 @@ sequenceDiagram
     Hook-->>Host: Overwrite grunt worker -> failover_grunt_high
 ```
 
-When `PostToolUse` carries a quota/429 error (on Antigravity or Claude Code `tool_response`), or when `poll_transcripts_for_quota()` detects a genuine `type == "SYSTEM_MESSAGE"` (`source in ("SYSTEM", "", None)`) third-party quota alert in `transcript_full.jsonl` (ignoring `USER_INPUT`/`PLANNER_RESPONSE` prose), `parse_reset_timestamp()` extracts either `until <ISO-8601>` or `Resets in <duration>` (for example `Resets in 98h45m24s`) and persists `error_ts`, `claude_reset_ts`, and `gpt_reset_ts` so older snapshots or 5h LS RPCs never mask an active weekly cap before reset.
-
 ---
 
-## 6. Inline Edit Budget & Cross-Platform Persistence
+## 6. Inline Edit Budget, Replay Telemetry & Cross-Platform Persistence
 
 ### Architect Inline Edit Guard (`guards.py`)
 
 - **Lean threads (`< 1 MB`):** up to `5` code file edits across up to `2` `PLANNER_RESPONSE` batches per user turn.
-- **Heavy threads (`>= 1 MB`):** `1` parallel surgical batch of up to `4` code files; any 2nd planner batch is denied so multi-turn build loops move to an isolated Builder worker (`5-10x+` reduction in frontier rebilling).
-- **Separate documentation / governance budget (`DOC_EXTENSIONS`: `.md`, `.mdx`, `.rst`, `.txt`):** tracked independently via `doc_count` / `doc_batches` (`<= 10` doc files across `<= 2` planner batches on both lean and heavy threads, configurable via `thresholds.max_inline_doc_edits` and `thresholds.max_inline_doc_batches`) so writing specs, docs, and status logs never consumes the code edit budget.
-- **Exemptions:** Artifact writes, `/.gemini/` or `/brain/` paths, `[allow-inline]` / `[allow-gemini]` / `[inline-gemini]` / `[bypass-router]` turn flags, non-Architect parent sessions, and spawned swarm workers (`<swarm_worker>`, worker role header markers including `[cross-audit]` / `[triad-audit]`, or `step_index == 0, SYSTEM_MESSAGE`).
+- **Heavy threads (`>= 1 MB`):** `1` parallel surgical batch of up to `4` code files; any 2nd planner batch is denied so multi-turn build loops move to an isolated Builder worker.
+- **Separate documentation / governance budget (`DOC_EXTENSIONS`: `.md`, `.mdx`, `.rst`, `.txt`):** tracked independently via `doc_count` / `doc_batches` (`<= 10` doc files across `<= 2` planner batches on both lean and heavy threads).
+- **Exemptions:** Artifact writes, `/.gemini/` or `/brain/` paths, `[allow-inline]` / `[bypass-eutectic]` (`[bypass-router]`) turn flags, non-Architect parent sessions, and verified spawned swarm workers.
+
+### Historical Transcript Replay (`replay.py`)
+
+`replay_transcripts()` streams historical Antigravity and Claude Code JSONL transcripts strictly in memory without reading or writing live state files, reporting per-rule counts, role-slot distribution, concentration metric `ReplaySummary.max_slot_share` (maximum fraction of allowed dispatches landing on any single role slot), and prevented-hazard counters (`architect_coding_loop_redirects`, `prose_audit_cap_overflows`, `clean_room_audit_blocks`, `unmanaged_subagent_blocks`, `unmanaged_workflow_blocks`, `parent_inline_edit_cap_blocks`, `worker_failure_streak_escalations`, `polling_monitor_blocks`, `parent_scout_offload_blocks`, `parent_executor_drift_blocks`, `polling_schedule_blocks`, `worker_horizon_cap_blocks`, `cache_hysteresis_vetoes`, `pola_readonly_blocks`, `test_lock_blocks`, and `task_poll_blocks`).
 
 ### Cross-Platform State File Paths (`config.py`)
 
-1. Explicit env override (`MODEL_ROUTER_QUOTA_CACHE_PATH` / `AGY_ROUTER_QUOTA_CACHE_PATH`, `MODEL_ROUTER_EDIT_STATE_PATH` / `AGY_ROUTER_EDIT_STATE_PATH`, `MODEL_ROUTER_PROSE_STATE_PATH` / `AGY_ROUTER_PROSE_STATE_PATH`, and `MODEL_ROUTER_ROSTER_STATE_PATH` / `AGY_ROUTER_ROSTER_STATE_PATH`).
-2. Plugin persistent storage (`$PLUGIN_DATA/quota_cache.json`, `$PLUGIN_DATA/turn_edits.json`, `$PLUGIN_DATA/prose_audit_rounds.json`, and `$PLUGIN_DATA/worker_roster.json`).
-3. Per-user home cache (`~/.gemini/antigravity/cache/model_router/`, mode `0o700` on POSIX when writable).
+1. Explicit env override (`EUTECTIC_QUOTA_CACHE_PATH`, `EUTECTIC_EDIT_STATE_PATH`, `EUTECTIC_PROSE_STATE_PATH`, `EUTECTIC_ROSTER_STATE_PATH`, with `MODEL_ROUTER_*` and `AGY_ROUTER_*` fallbacks).
+2. Plugin persistent storage (`$PLUGIN_DATA/{quota_cache,turn_edits,prose_audit_rounds,worker_roster}.json`).
+3. Per-user home cache (`~/.gemini/antigravity/cache/eutectic/`, mode `0o700` on POSIX when writable, using `eutectic_quota_cache`, `eutectic_turn_edits`, `eutectic_prose_rounds`, and `eutectic_worker_roster`).
 4. Cross-platform fallback (`tempfile.gettempdir()` keyed by `os.getuid()` on POSIX or `getpass.getuser()` on Windows).
 
 All state writes use sibling temporary files (`tempfile.mkstemp`) + `os.replace()`.
@@ -219,16 +226,16 @@ All state writes use sibling temporary files (`tempfile.mkstemp`) + `os.replace(
 
 ## 7. Measured Latency Profile (`benchmarks/bench_router.py`)
 
-Measured on **Python 3.14.3 (`Darwin arm64`)**. Microsecond/sub-millisecond latencies (`0.018 ms` p50 `Task` rewrite; `0.028 ms` aggregate warm p50, `1.473 ms` p95, `2.019 ms` p99 across `2,000` calls) apply to **warm in-process `model_router.decide()`** calls, whereas standalone `PreToolUse`/`PostToolUse` CLI hook latency (`308.024 ms` p50, `382.833 ms` p95, `402.622 ms` p99) is dominated by cold Python process startup rather than routing evaluation:
+Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_router.py --assert-p50-ms 5.0 --assert-p99-ms 25.0`. Sub-millisecond latencies (`0.689 ms` aggregate warm p50, `1.375 ms` p95, `1.655 ms` p99 across `2,000` calls; worst workload p50 `1.297 ms <= 5.0 ms`, worst workload p99 `7.136 ms <= 25.0 ms`) apply to **warm in-process `eutectic.decide()`** calls, whereas standalone `PreToolUse`/`PostToolUse` CLI hook latency (`393.834 ms` p50, `478.688 ms` p95, `570.283 ms` p99) is dominated by cold Python interpreter process startup rather than routing evaluation:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|
-| PreToolUse: Antigravity dyad upgrade (`[neon-dyad]`) | 286 | 0.020 | 0.031 | 0.072 | 43,530 | 0 |
-| PreToolUse: Antigravity grunt (`[grunt]` + code spans) | 286 | 0.028 | 0.031 | 0.055 | 34,189 | 0 |
-| PreToolUse: Architect coding-loop redirect | 286 | 0.031 | 0.040 | 0.061 | 30,460 | 0 |
-| PreToolUse: Claude Code `Task` -> `updatedInput` | 286 | 0.018 | 0.019 | 0.026 | 55,988 | 0 |
-| PreToolUse: inline heavy (`>=1 MB`) edit guard | 286 | 0.471 | 0.788 | 1.968 | 1,815 | 0 |
-| PreToolUse: `invoke_subagent` guard | 285 | 0.003 | 0.003 | 0.004 | 333,114 | 0 |
-| PostToolUse: `256 KB` JSONL transcript quota poll | 285 | 1.357 | 2.279 | 5.879 | 650 | 0 |
-| **Aggregate warm in-process (`decide()`)** | **2,000** | **0.028** | **1.473** | **2.019** | **3,194** | **0** |
-| Cold hook subprocess (`python3 ./hooks/model_stack_router.py`) | 20 | 308.024 | 382.833 | 402.622 | 3 | 0 |
+| PreToolUse: Antigravity dyad upgrade (`[neon-dyad]`) | 286 | 0.600 | 0.822 | 0.923 | 1,573 | 0 |
+| PreToolUse: Antigravity grunt (`[grunt]` + code spans) | 286 | 0.698 | 1.188 | 7.136 | 1,118 | 0 |
+| PreToolUse: Architect coding-loop redirect | 286 | 0.837 | 1.197 | 1.505 | 1,146 | 0 |
+| PreToolUse: Claude Code `Task` -> `updatedInput` | 286 | 0.790 | 1.068 | 1.216 | 1,225 | 0 |
+| PreToolUse: inline heavy (`>=1 MB`) edit guard | 286 | 0.421 | 0.660 | 0.952 | 2,250 | 0 |
+| PreToolUse: `invoke_subagent` guard | 285 | 0.004 | 0.005 | 0.006 | 217,332 | 0 |
+| PostToolUse: `256 KB` JSONL transcript quota poll | 285 | 1.297 | 1.642 | 1.950 | 760 | 0 |
+| **Aggregate warm in-process (`decide()`)** | **2,000** | **0.689** | **1.375** | **1.655** | **1,404** | **0** |
+| Cold hook subprocess (`python3 ./hooks/eutectic_hook.py`) | 20 | 393.834 | 478.688 | 570.283 | 2 | 0 |

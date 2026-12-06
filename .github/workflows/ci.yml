@@ -44,23 +44,28 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
 
-      - name: Verify CLI --explain --pretty (Antigravity + Claude Code)
+      - name: Verify CLI --explain --pretty (Eutectic + model_router compat shim)
         shell: bash
         env:
           PYTHONPATH: src
-          MODEL_ROUTER_DISABLE_GLOBAL_CONFIG: "1"
+          EUTECTIC_DISABLE_GLOBAL_CONFIG: "1"
         run: |
-          python -m model_router --explain --pretty \
+          python -m eutectic --explain --pretty \
             --name "neon-xray" \
             --model "gemini-4-neon-high" \
             --brief "@neon-xray [neon-dyad] Run full-repo Parquet ablation across state-space filters."
-          python -m model_router --explain --pretty \
+          python -m eutectic --explain --pretty \
+            --harness claude-code \
+            --name "commit-crew" \
+            --model "opus" \
+            --brief "@commit-crew [grunt-low] Stage and git commit."
+          python -m eutectic --explain --pretty \
+            --preset claude-code \
             --harness claude-code \
             --name "commit-crew" \
             --model "opus" \
             --brief "@commit-crew [grunt-low] Stage and git commit."
           python -m model_router --explain --pretty \
-            --preset claude-code \
             --harness claude-code \
             --name "commit-crew" \
             --model "opus" \
@@ -93,4 +98,4 @@ jobs:
 
       - name: Run mypy --strict
         run: |
-          mypy --strict src
+          mypy --strict src hooks

@@ -1,0 +1,64 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/suite_dispatch.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|Read|Grep|Glob|Bash|.*swarm.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/suite_dispatch.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|Bash|.*swarm.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/suite_dispatch.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/suite_dispatch.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/suite_dispatch.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

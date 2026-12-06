@@ -1,18 +1,18 @@
 {
-  "name": "model-router",
-  "displayName": "Model Router",
-  "version": "0.2.4",
-  "description": "Zero-dependency PreToolUse/PostToolUse subagent router, dual-window quota state machine, and parent-context edit-budget guard powered by the Model Alloy policy (0 LLM tokens, pure Python stdlib).",
+  "name": "eutectic",
+  "displayName": "Eutectic",
+  "version": "0.3.0",
+  "description": "Stateless routers fail to beat static baselines; a eutectic is the specific multi-element alloy ratio that fuses at a lower energy threshold than any single constituent alone, which is what role-separated multi-LLM execution with clean-room AST audits actually achieves (0 LLM tokens, pure Python stdlib).",
   "author": {
     "name": "Zac de Lusignan",
     "url": "https://github.com/lusignan"
   },
-  "repository": "https://github.com/lusignan/model-router",
-  "homepage": "https://github.com/lusignan/model-router",
+  "repository": "https://github.com/lusignan/eutectic",
+  "homepage": "https://github.com/lusignan/eutectic",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Explain how Model Router classifies a worker brief under Antigravity vs. Claude Code presets",
-    "Run a pre-spec Research & Audit Dyad (Architect <-> 1M Empirical Partner) to diagnose residuals and lock a spec",
-    "Execute the 4-Stage Spec -> Build -> Verify || Audit -> Deliver loop with role-separated workers"
+    "Explain how Eutectic classifies a worker brief under Antigravity vs. Claude Code presets via eutectic --explain --pretty",
+    "Run a pre-spec Research & Audit Dyad (Architect <-> 1M Empirical Partner) governed by Eutectic to diagnose residuals and lock a spec",
+    "Execute the Eutectic 4-Stage Spec -> Build -> Verify || Audit -> Deliver loop with role-separated workers and eutectic --audit-packet --base auto"
   ]
 }

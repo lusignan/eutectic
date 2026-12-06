@@ -3,14 +3,15 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "model-router"
-version = "0.2.4"
-description = "Zero-dependency PreToolUse/PostToolUse subagent router, dual-window quota state machine, and parent-context edit-budget guard for Claude Code, Google Antigravity, and multi-agent harnesses (0 LLM tokens, pure Python stdlib)."
+name = "eutectic"
+version = "0.3.0"
+description = "Stateless routers fail to beat static baselines; a eutectic is the specific multi-element alloy ratio that fuses at a lower energy threshold than any single constituent alone, which is what role-separated multi-LLM execution with clean-room AST audits actually achieves (0 LLM tokens, pure Python stdlib)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [{ name = "Zac de Lusignan" }]
 keywords = [
+    "eutectic",
     "antigravity",
     "claude-code",
     "multi-agent",
@@ -40,17 +41,19 @@ dependencies = []
 dev = ["pytest>=8.0", "mypy>=1.10", "ruff>=0.6"]
 
 [project.urls]
-Homepage = "https://github.com/lusignan/model-router"
-Repository = "https://github.com/lusignan/model-router"
-Issues = "https://github.com/lusignan/model-router/issues"
+Homepage = "https://github.com/lusignan/eutectic"
+Repository = "https://github.com/lusignan/eutectic"
+Issues = "https://github.com/lusignan/eutectic/issues"
 
 [project.scripts]
-model-router = "model_router.cli:main"
+eutectic = "eutectic.cli:main"
+model-router = "eutectic.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
+eutectic = ["py.typed"]
 model_router = ["py.typed"]
 
 [tool.mypy]

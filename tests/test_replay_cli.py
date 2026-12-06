@@ -12,6 +12,7 @@ from unittest import mock
 
 from tests.helpers import (
     HOOK_PATH,
+    LEGACY_HOOK_PATH,
     RouterTestBase,
     iso_utc,
     make_swarm_models_line,
@@ -19,7 +20,7 @@ from tests.helpers import (
 )
 
 # isort: split
-from model_router import (
+from eutectic import (
     ReplaySummary,
     RouterConfig,
     discover_transcripts,
@@ -678,7 +679,7 @@ class TestReplayAndCli(RouterTestBase):
             rc_pretty = main(["--replay", str(tr_file)])
         self.assertEqual(rc_pretty, 0)
         report = buf_pretty.getvalue()
-        self.assertTrue(report.startswith("Model Router Historical Replay Report"))
+        self.assertTrue(report.startswith("Eutectic Historical Replay Report"))
         self.assertNotIn("\u2014", report)
         self.assertIn("grunt.heuristic", report)
 
@@ -708,20 +709,30 @@ class TestReplayAndCli(RouterTestBase):
         self.assertIn("--max-files", help_txt)
         self.assertIn("--json", help_txt)
 
-        # Verify hooks/model_stack_router.py re-exports replay symbols in __all__
-        spec = importlib.util.spec_from_file_location("_test_hook_shim", HOOK_PATH)
-        self.assertIsNotNone(spec)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        for sym in ("ReplaySummary", "discover_transcripts", "format_replay_report", "replay_transcripts"):
-            self.assertIn(sym, mod.__all__)
-            self.assertTrue(hasattr(mod, sym))
+        # Verify both hooks/eutectic_hook.py and hooks/model_stack_router.py re-export replay symbols in __all__
+        for label, hook_file in (
+            ("_test_eutectic_hook", HOOK_PATH),
+            ("_test_legacy_hook_shim", LEGACY_HOOK_PATH),
+        ):
+            with self.subTest(hook=hook_file.name):
+                spec = importlib.util.spec_from_file_location(label, hook_file)
+                self.assertIsNotNone(spec)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                for sym in (
+                    "ReplaySummary",
+                    "discover_transcripts",
+                    "format_replay_report",
+                    "replay_transcripts",
+                ):
+                    self.assertIn(sym, mod.__all__)
+                    self.assertTrue(hasattr(mod, sym))
 
         # Direct format_replay_report formatting check on empty summary
         empty_summary = replay_transcripts(empty_dir)
         empty_report = format_replay_report(empty_summary)
-        self.assertTrue(empty_report.startswith("Model Router Historical Replay Report"))
+        self.assertTrue(empty_report.startswith("Eutectic Historical Replay Report"))
         self.assertIn("(none)", empty_report)
         self.assertNotIn("\u2014", empty_report)
 
@@ -791,10 +802,10 @@ class TestReplayAndCli(RouterTestBase):
             self.assertFalse(sf.exists())
 
         with (
-            mock.patch("model_router.quota.read_quota_cache", side_effect=AssertionError("disk read")),
-            mock.patch("model_router.quota.atomic_write_json", side_effect=AssertionError("disk write")),
-            mock.patch("model_router.alloy._load_prose_rounds_state", side_effect=AssertionError("disk read")),
-            mock.patch("model_router.alloy._load_worker_roster_state", side_effect=AssertionError("disk read")),
+            mock.patch("eutectic.quota.read_quota_cache", side_effect=AssertionError("disk read")),
+            mock.patch("eutectic.quota.atomic_write_json", side_effect=AssertionError("disk write")),
+            mock.patch("eutectic.alloy._load_prose_rounds_state", side_effect=AssertionError("disk read")),
+            mock.patch("eutectic.alloy._load_worker_roster_state", side_effect=AssertionError("disk read")),
         ):
             summary_clean = replay_transcripts(tr_file)
 
@@ -833,6 +844,9 @@ class TestReplayAndCli(RouterTestBase):
         with mock.patch.dict(
             os.environ,
             {
+                "EUTECTIC_CLAUDE_QUOTA": "0.0",
+                "EUTECTIC_GEMINI_QUOTA": "0.01",
+                "EUTECTIC_GPT_QUOTA": "0.0",
                 "MODEL_ROUTER_CLAUDE_QUOTA": "0.0",
                 "MODEL_ROUTER_GEMINI_QUOTA": "0.01",
                 "MODEL_ROUTER_GPT_QUOTA": "0.0",
