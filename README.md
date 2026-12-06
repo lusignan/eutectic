@@ -2,7 +2,7 @@
   <a href="#readme"><img alt="eutectic" src="assets/logo-header.svg" height="60"></a>
 </p>
 
-**Zero-dependency, deterministic `PreToolUse`/`PostToolUse` (`BeforeTool`/`AfterTool`) role-separated multi-LLM control plane, dual-window quota state machine, Layer-3 POLA enforcer, and parent-context edit-budget guard for Claude Code, Google Antigravity, and Gemini CLI (0 LLM tokens on the routing hot path).**
+**Zero-dependency, deterministic `PreToolUse`/`PostToolUse` (`BeforeTool`/`AfterTool`) role-separated multi-LLM control plane, dual-window quota state machine, Layer-3 POLA enforcer, and parent-context edit-budget guard for Claude Code, Google Antigravity, and Gemini CLI (0 LLM tokens on the hook hot path).**
 
 <p align="left">
   <a href="https://github.com/lusignan/eutectic/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/eutectic/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
 </p>
 
-Built and battle-tested in production as a native **Google Antigravity** plugin (`swarm` routing + 5h RPC/weekly transcript quota reconciliation), with built-in lifecycle hook adapters for **Claude Code** (`Task`/`Agent` `updatedInput` routing, parent edit-budget guard, HTTP 429 capture), **Gemini CLI** (`BeforeTool`/`AfterTool`/`BeforeToolSelection` guard enforcement and 429 capture), and a pure-Python API (`eutectic.decide`) for custom harnesses.
+Built and battle-tested in production as a native **Google Antigravity** plugin (`swarm` role assignment + 5h RPC/weekly transcript quota reconciliation), with built-in lifecycle hook adapters for **Claude Code** (`Task`/`Agent` `updatedInput` role assignment, parent edit-budget guard, HTTP 429 capture), **Gemini CLI** (`BeforeTool`/`AfterTool`/`BeforeToolSelection` guard enforcement and 429 capture), and a pure-Python API (`eutectic.decide`) for custom harnesses.
 
 ---
 
@@ -24,9 +24,9 @@ Stateless prompt routers fail to beat static baselines. In metallurgy, a **eutec
 
 ## How It Works (Deterministic, `0` LLM Tokens)
 
-Every hook call reads one JSON event from `stdin` and emits one deterministic JSON decision on `stdout` using pure Python stdlib: zero network round-trips and zero LLM calls on the routing path.
+Every hook call reads one JSON event from `stdin` and emits one deterministic JSON decision on `stdout` using pure Python stdlib: zero network round-trips and zero LLM calls on the hook path.
 
-### 1. Deterministic Subagent Model Routing
+### 1. Deterministic Role-Separated Model Assignment
 
 When a root orchestrator spawns an `opus` subagent just to stage files and create a git commit, `eutectic` intercepts the `PreToolUse` `Task` event and rewrites `model` to the fast tier while preserving every original `tool_input` field:
 
@@ -286,7 +286,7 @@ Ready-to-copy templates live in [`examples/`](examples/):
 
 ## Companion Workflow Protocols (`skills/`)
 
-The runbooks under `skills/` are **optional, composable workflow protocols layered on top of the deterministic hook router**. You can use `eutectic` purely as a silent hook router, or pair it with these role-separated protocols:
+The runbooks under `skills/` are **optional, composable workflow protocols layered on top of the deterministic hook control plane**. You can use `eutectic` purely as a silent control-plane hook, or pair it with these role-separated protocols:
 
 ```mermaid
 flowchart LR
@@ -363,11 +363,11 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete module topol
 
 | Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) |
 |---|---|---|
-| **[`eutectic`](https://github.com/lusignan/eutectic)** | `PreToolUse` / `PostToolUse` | 8-stage subagent role routing, Layer-3 POLA, `Builder != Auditor` AST audit packets, JSONL replay & dual-window 429 failover |
-| [`execution-governor`](https://github.com/lusignan/execution-governor) | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo CPU/RAM lease broker, live RSS process-group watchdog, SHA-256 preflight gate, Dual-ETA clock & shell-hang firewall |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `Stop` / CI | Session numeric-provenance verification, query-first absence guards & 12-check Git-preregistered experiment auditing |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / Merge CLI | Comment/docstring-invariant AST symbol diffing, `<25 ms` 1-hop reverse test index & detached `git worktree` trial-merge receipts |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches & SHA-256 frozen-shard immutability checks |
+| **[`eutectic`](https://github.com/lusignan/eutectic)** | `PreToolUse` / `PostToolUse` / `BeforeTool` | Role-separated multi-LLM alloy assignment, Layer-3 POLA & test locks, `Builder != Auditor` AST audit packets, cache hysteresis & pace-deficit quota state machine |
+| [`execution-governor`](https://github.com/lusignan/execution-governor) | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, ratchet stall circuit breaker, worktree port isolation & Dual-ETA clock |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout data vault lock, monotonic trial counter + deflated z-hurdles, session numeric-provenance verification, query-first guards & 15-check Git-preregistered auditing |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Comment/docstring-invariant AST symbol diffing, `<25 ms` 1-hop reverse test index, anti-Goodhart test-integrity gate, LOC delta budget & detached `git worktree` trial-merge receipts |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches, path-contained manifest checks & SHA-256 frozen-shard immutability guards |
 
 ---
 
