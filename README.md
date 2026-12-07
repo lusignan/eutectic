@@ -2,25 +2,191 @@
   <a href="#readme"><img alt="eutectic" src="assets/logo-header.svg" height="60"></a>
 </p>
 
-Autonomous multi-agent coding sessions fail when stateless routers break prompt prefix caches mid-task, bloated parent contexts run inline edit loops, or a single model edits tests and grades its own diff. **`eutectic`** is a zero-dependency Python 3.9+ stdlib `PreToolUse` / `PostToolUse` (`BeforeTool` / `AfterTool`) control plane that enforces asymmetric multi-model role routing (`Architect` / `Builder` / `Fast Verifier`), prompt prefix-cache preservation, capability-based least-privilege sandboxing, parent context-horizon caps with model-actionable JSON tool-error recovery, and clean-room AST audit slicing at **`0.476 ms` warm p50** and **`0` LLM tokens**.
+Autonomous multi-agent coding sessions burn quota and lose accuracy when per-turn routers break warm prompt caches mid-task, bloated parent contexts run multi-file edit loops, or one model writes code and grades its own diff. **`eutectic`** is a zero-dependency Python 3.9+ stdlib `PreToolUse` / `PostToolUse` (`BeforeTool` / `AfterTool`) control plane that enforces configurable multi-model routing (`Architect` / `Builder` / `Fast Verifier`), prompt-cache preservation, read/test sandboxes, context-size limits, and separate-model diff review at **`0.476 ms` warm p50** and **`0` LLM tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/eutectic/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/eutectic/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
-  <a href="#30-second-quickstart"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Antigravity | Gemini CLI"></a>
+  <a href="#quickstart--custom-routing"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Antigravity | Gemini CLI"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
 </p>
 
-Runs natively as a **Google Antigravity** plugin (`swarm` role routing + dual-window quota reconciliation), with built-in hook adapters for **Claude Code** (`Task` / `Agent` `updatedInput` role routing, parent context-horizon caps, HTTP 429 capture), **Gemini CLI** (`BeforeTool` / `AfterTool` / `BeforeToolSelection` enforcement and 429 capture), and a pure-Python API (`eutectic.decide`) for custom harnesses.
+Works out of the box with **Claude Code** (`Task` / `Agent` `updatedInput` role routing, parent edit caps, HTTP 429 capture), **Google Antigravity** (native plugin with `swarm` routing and dual-window quota tracking), **Gemini CLI** (`BeforeTool` / `AfterTool` / `BeforeToolSelection`), and any custom Python harness via `eutectic.decide()`.
 
 ---
 
-## How It Works (Deterministic Tool-Lifecycle Interception, `0` LLM Tokens)
+## Benchmarks & Runtime Overhead
 
-Every hook invocation reads one JSON event from `stdin` and emits one deterministic JSON decision on `stdout` using pure Python stdlib: zero network round-trips and zero LLM calls on the hook hot path.
+Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_router.py --assert-p50-ms 5.0 --assert-p99-ms 25.0` (`140` unit tests / `498` subtests, `13,008` `src/` LOC, `mypy --strict` across `22` modules, **`0` LLM tokens** on the hook path):
 
-### 1. Asymmetric Multi-Model Role Routing
+- **691x Faster Single-Interpreter Dispatch:** Warm in-process `eutectic.decide()` (and `hooks/suite_dispatch.py`) averages **`0.476 ms` p50** (`1.203 ms` p95, **`1.406 ms` p99** across `2,000` calls), versus **`328.933 ms` p50** (`350.785 ms` p99 across `20` cold runs) for standalone subprocess hooks.
+- **Zero-Token Routing & Replay Telemetry:** Routing, cache-preservation checks, sandbox enforcement, and audit slicing run deterministically in Python stdlib with zero network calls. Run `eutectic --replay <transcript-dir> --json` on your own Claude Code or Antigravity JSONL logs to measure your actual `frontier_offload_fraction`, `max_slot_share`, and prevented hazard counts (duplicate reads, cache-breaking step-downs, polling loops, edit mismatch loops).
+
+| Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| PreToolUse: Claude Code `Task` -> `updatedInput` | 286 | 0.483 | 0.697 | 0.923 | 1,900 | 0 |
+| PreToolUse: Antigravity dyad upgrade (`[neon-dyad]`) | 286 | 0.436 | 0.659 | 0.795 | 2,056 | 0 |
+| PreToolUse: Antigravity grunt (`[grunt]` + code spans) | 286 | 0.490 | 0.689 | 0.783 | 1,935 | 0 |
+| PreToolUse: Architect coding-loop redirect | 286 | 0.553 | 0.787 | 0.962 | 1,691 | 0 |
+| PreToolUse: inline heavy (`>=1 MB`) edit guard | 286 | 0.335 | 0.444 | 0.658 | 2,790 | 0 |
+| PreToolUse: `invoke_subagent` guard | 285 | 0.004 | 0.004 | 0.005 | 264,780 | 0 |
+| PostToolUse: `256 KB` JSONL transcript quota poll | 285 | 1.162 | 1.435 | 2.404 | 814 | 0 |
+| **Aggregate warm in-process (`decide()`)** | **2,000** | **0.476** | **1.203** | **1.406** | **1,886** | **0** |
+| Cold hook subprocess (`python3 ./hooks/eutectic_hook.py`) | 20 | 328.933 | 340.808 | 350.785 | 3 | 0 |
+
+---
+
+## Quickstart & Custom Routing
+
+### 1. Install (`pip` or `uv`, zero runtime dependencies)
+
+```bash
+git clone https://github.com/lusignan/eutectic.git && cd eutectic
+pip install -e .   # or: uv tool install .
+```
+
+### 2. Customizing Multi-Model Routing Rules (`.agents/eutectic.json`)
+
+You do not need to edit Python code to map task types to your preferred fast, medium, or frontier models. Drop an `.agents/eutectic.json` file at your repository root (linked git worktrees inherit it automatically) to override any role slot under `models` and map repository paths or keywords to tiers:
+
+```json
+{
+  "preset": "claude-code",
+  "models": {
+    "architect": "opus",
+    "builder_xhigh": "opus",
+    "builder_high": "sonnet",
+    "grunt_high": "sonnet",
+    "grunt_low": "haiku",
+    "failover_grunt_high": "haiku",
+    "failover_grunt_low": "haiku",
+    "forensic": "opus"
+  },
+  "light_grunt_keywords": ["changelog", "release_notes.md"],
+  "plumbing_grunt_keywords": ["scripts/export_", "crud_helpers.py"],
+  "core_code_build_keywords": ["src/engine/", "solver.py"]
+}
+```
+
+How those rules fire in practice (verified with `eutectic --explain --harness claude-code`):
+- **Routine coding & plumbing -> medium tier (`sonnet`):** Any subagent brief mentioning `scripts/export_` or `crud_helpers.py` (or tagged `[builder-high]`) is rewritten from `opus` to `sonnet` (`grunt.heuristic` / `carbon.coding_loop_redirect`), protecting frontier quota without weakening code edits.
+- **Pure mechanical & commit work -> fast tier (`haiku`):** Subagents tagged `[grunt-low]` (or matching `light_grunt_keywords` with no imperative code-building verbs) route directly to `haiku` (`grunt.explicit_tag` / `grunt.heuristic`).
+- **Core algorithms & architecture -> frontier tier (`opus`):** Briefs touching `src/engine/` or `solver.py` automatically upgrade to `models.builder_xhigh` (`default.alloy_classify`), even if a caller requested `haiku`.
+- **Cross-vendor routing:** Set `"preset": "multi-provider"` (see [`examples/multi-provider.example.json`](examples/multi-provider.example.json)) to route across `o3`, `gemini-2.5-pro`, `claude-sonnet-4-5`, `claude-haiku-4-5`, `gemini-2.5-flash`, and `claude-opus-4-6`.
+
+### 3. Verify Rules in One Line from Your Shell (No Harness Required)
+
+Test your own config or pipe raw Claude Code hook JSON directly into `stdin`:
+
+```bash
+# Dry-run any task brief against your repo's .agents/eutectic.json
+eutectic --explain --pretty \
+  --harness claude-code \
+  --cwd /path/to/repo \
+  --name "crud-worker" \
+  --model "opus" \
+  --brief "Update scripts/export_csv.py and crud_helpers.py"
+
+# Pipe raw Claude Code PreToolUse JSON (auto-selects claude-code preset, rewrites opus -> haiku)
+printf '{"hook_event_name":"PreToolUse","tool_name":"Task","tool_input":{"description":"commit-crew","prompt":"Stage tracked changes and git commit.","model":"opus"}}\n' \
+  | PYTHONPATH=src python3 -m eutectic
+```
+
+Audit historical Claude Code or Antigravity JSONL transcripts read-only (zero writes against live router state) or generate an isolated AST diff audit packet stripped of Builder chat history:
+
+```bash
+eutectic --replay ~/.claude/projects --max-files 100
+eutectic --replay ~/.gemini/antigravity/brain --preset antigravity --json
+
+eutectic --audit-packet --base auto --spec docs/spec.md \
+  --verify-cmd "python3 -m unittest discover -s tests -q"
+```
+
+### 4. Register in Claude Code, Google Antigravity & Gemini CLI
+
+**Claude Code (`.claude/settings.json`):** Register `hooks/eutectic_hook.py` (or `hooks/suite_dispatch.py` to run all five control planes in one interpreter; full templates in [`examples/`](examples/)):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|Read|Grep|Glob|Bash|.*swarm.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Task|Agent|.*swarm.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Google Antigravity:** Clone into `~/.gemini/config/plugins/eutectic`. Antigravity discovers `plugin.json`, root `hooks.json`, compact rules (`rules/AGENTS.md <= 6,500 bytes`), and `skills/` automatically:
+
+```bash
+git clone https://github.com/lusignan/eutectic.git \
+  ~/.gemini/config/plugins/eutectic
+```
+
+**Gemini CLI (`.gemini/settings.json`):** Wire `hooks/eutectic_hook.py` (or `hooks/suite_dispatch.py`) into `BeforeTool` and `AfterTool`; `detect_harness()` detects Gemini CLI payloads automatically:
+
+```json
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+> **Backward Compatibility:** Existing integrations using `model_router` Python imports, `python3 -m model_router`, `hooks/model_stack_router.py`, `.agents/model-router.json` (or `.agents/alloy.json`), `MODEL_ROUTER_*` / `AGY_ROUTER_*` environment variables, and `[bypass-router]` remain supported as compatibility aliases.
+
+---
+
+## How Hooks Work on the Wire (`0` LLM Tokens)
+
+Every hook invocation reads one JSON event from `stdin` and emits one deterministic JSON decision on `stdout` using pure Python stdlib.
+
+### 1. Rewriting Oversized Subagent Requests
 
 When a root orchestrator spawns an `opus` subagent just to stage files and create a git commit, `eutectic` intercepts the `PreToolUse` `Task` event and rewrites `model` to the fast tier while preserving every original `tool_input` field:
 
@@ -57,9 +223,9 @@ When a root orchestrator spawns an `opus` subagent just to stage files and creat
 
 > **Google Antigravity equivalent:** For a matching `swarm(action="add", ...)` hook payload under the default `antigravity` preset, `stdout` emits `{"decision": "allow", "overwrite": {"model": "claude-sonnet-5-5-low"}}`.
 
-### 2. Parent Context-Horizon Caps & Model-Actionable JSON Tool-Error Recovery
+### 2. Blocking Bloated Parent Edit Loops with Actionable Recovery
 
-Once a heavy (`>= 1 MB`) Architect parent transcript exhausts its single surgical batch (`<= 4` files), the next inline `Edit` is denied with a structured JSON `permissionDecisionReason` telling the model the exact corrective workflow (write the spec, delegate code edits to a clean `Builder` subagent, and route commits to `Fast Verifier`):
+Once a heavy (`>= 1 MB`) Architect parent transcript exhausts its single surgical batch (`<= 4` files), the next inline `Edit` is denied with a structured JSON `permissionDecisionReason` telling the model how to recover (write the spec, delegate code edits to a clean `Builder` subagent, and route commits to `Fast Verifier`):
 
 **`stdin` (Claude Code `PreToolUse` after 4 edits in the active turn):**
 ```json
@@ -86,138 +252,8 @@ Once a heavy (`>= 1 MB`) Architect parent transcript exhausts its single surgica
 
 ---
 
-## 30-Second Quickstart
-
-### 1. Install (`pip` or `uv`, zero runtime dependencies)
-
-```bash
-git clone https://github.com/lusignan/eutectic.git && cd eutectic
-pip install -e .   # or: uv tool install .
-```
-
-### 2. Verify in One Line from Your Shell (No Harness Required)
-
-Pipe raw Claude Code hook JSON directly into `stdin` (Claude Code payloads auto-select the `claude-code` preset and rewrite `opus` -> `haiku` with zero extra config):
-
-```bash
-printf '{"hook_event_name":"PreToolUse","tool_name":"Task","tool_input":{"description":"commit-crew","prompt":"Stage tracked changes and git commit.","model":"opus"}}\n' \
-  | PYTHONPATH=src python3 -m eutectic
-```
-
-Inspect a routing decision across `--harness {auto,antigravity,claude-code,gemini-cli}` with `--explain --pretty` (replace `eutectic` with `PYTHONPATH=src python3 -m eutectic` if running without `pip install -e .`):
-
-```bash
-eutectic --explain --pretty \
-  --harness claude-code \
-  --name "commit-crew" \
-  --model "opus" \
-  --brief "Stage tracked changes and git commit."
-```
-
-Run strictly read-only counterfactual session replay across historical Antigravity or Claude Code JSONL transcripts to audit routing rules, `ReplaySummary.max_slot_share`, and prevented hazards (zero writes or reads against live router state files):
-
-```bash
-eutectic --replay ~/.claude/projects --max-files 100
-eutectic --replay ~/.gemini/antigravity/brain --preset antigravity --json
-```
-
-Generate a clean-room Stage 4 audit packet with `--base auto` (auto-resolving branch merge-base / `HEAD~1` / `HEAD`, changed files, AST enclosing Python symbol bodies, static anti-Goodhart exploit warnings, bounded unified diff, locked spec excerpt, and optional verification output stripped of Builder prompt rationale):
-
-```bash
-eutectic --audit-packet --base auto --spec docs/spec.md \
-  --verify-cmd "python3 -m unittest discover -s tests -q"
-```
-
-### 3. Register in Claude Code (`.claude/settings.json` + Optional `.agents/eutectic.json`)
-
-Register the hook command in `.claude/settings.json` (complete template in [`examples/claude-code-settings.example.json`](examples/claude-code-settings.example.json); `.*swarm.*` covers optional MCP swarm servers while `swarm_wait` is ignored):
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Task|Agent|Edit|MultiEdit|Write|NotebookEdit|Read|Grep|Glob|Bash|.*swarm.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Task|Agent|.*swarm.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-Claude Code payloads auto-select `"preset": "claude-code"` by default. Add an optional `.agents/eutectic.json` at your repository root only when you want to switch presets (for example, to `"multi-provider"`), enable `"exclusivity": "architect-builder-code"`, override role-slot models, or add repository-specific keywords:
-
-```json
-{
-  "preset": "multi-provider",
-  "core_code_build_keywords": ["finite-element", "autodiff"]
-}
-```
-
-### 4. Register in Google Antigravity or Gemini CLI
-
-**Google Antigravity:** Clone into `~/.gemini/config/plugins/eutectic`. Antigravity discovers `plugin.json`, root `hooks.json`, progressive context rules (`rules/AGENTS.md <= 6,500 bytes`), and `skills/` with zero external dependencies:
-
-```bash
-git clone https://github.com/lusignan/eutectic.git \
-  ~/.gemini/config/plugins/eutectic
-```
-
-**Gemini CLI:** Wire `hooks/eutectic_hook.py` (or `hooks/suite_dispatch.py` to run all five control planes in one interpreter) into `.gemini/settings.json`; `detect_harness()` detects Gemini CLI `BeforeTool` / `AfterTool` / `BeforeToolSelection` payloads automatically:
-
-```json
-{
-  "hooks": {
-    "BeforeTool": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "AfterTool": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 /path/to/eutectic/hooks/eutectic_hook.py",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-> **Backward Compatibility:** Existing integrations using `model_router` Python imports, the `model-router` CLI (`python3 -m model_router`), `hooks/model_stack_router.py`, `.agents/model-router.json` (or `.agents/alloy.json`), `MODEL_ROUTER_*` (or `AGY_ROUTER_*`) environment variables, and the `[bypass-router]` turn flag (alongside canonical `[bypass-eutectic]`) remain supported as compatibility aliases.
 
 ---
-
 ## Asymmetric Multi-Model Role Architecture
 
 [`src/eutectic/alloy.py`](src/eutectic/alloy.py) enforces three structural invariants across presets so complementary model strengths offset single-model failure modes:
