@@ -2184,27 +2184,166 @@ def is_handoff_git_command(cmd: str) -> bool:
     return saw_git
 
 
+def _is_inflight_antigravity_planner_row(
+    rows: list[dict[str, Any]],
+    row_idx: int,
+    has_generic_rows: bool,
+) -> bool:
+    """Return True when rows[row_idx] is a trailing in-flight Antigravity PLANNER_RESPONSE."""
+    obj = rows[row_idx]
+    if str(obj.get("type") or "").strip().upper() != "PLANNER_RESPONSE":
+        return False
+    tcs = obj.get("tool_calls")
+    if not isinstance(tcs, list) or not tcs:
+        return False
+    # Synthetic unit-test fixtures omit live Antigravity metadata and GENERIC result rows.
+    is_live_schema = (
+        has_generic_rows
+        or str(obj.get("source") or "").strip().upper() == "MODEL"
+        or "status" in obj
+        or "model" in obj
+        or "thinking" in obj
+    )
+    if not is_live_schema:
+        return False
+    generic_after = 0
+    for nxt in rows[row_idx + 1 :]:
+        ntype = str(nxt.get("type") or "").strip().upper()
+        if ntype in ("PLANNER_RESPONSE", "USER_INPUT", "SYSTEM_MESSAGE"):
+            return False
+        if ntype == "GENERIC":
+            generic_after += 1
+    return generic_after < len(tcs)
+
+
+def _check_worker_edit_mismatch_loop(
+    target_path: str,
+    transcript_path: str,
+    conf: RouterConfig,
+) -> dict[str, Any] | None:
+    """Block repeated edit_file target-not-found retries on the same file until re-read."""
+    max_mismatches = conf.thresholds.max_worker_edit_mismatches
+    if max_mismatches <= 0 or not target_path or not transcript_path:
+        return None
+    p = Path(transcript_path).expanduser()
+    full_p = p.with_name("transcript_full.jsonl")
+    target = full_p if full_p.is_file() else p
+    if not target.is_file():
+        return None
+    try:
+        size = target.stat().st_size
+        if size <= 0:
+            return None
+        with target.open("rb") as fh:
+            offset = max(0, size - 131_072)
+            fh.seek(offset)
+            chunk = fh.read(size - offset).decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+
+    norm_target = _canonicalize_path(target_path)
+    target_base = Path(norm_target).name
+    mismatch_streak = 0
+    last_edit_hit_target = False
+
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        row_type_up = str(obj.get("type") or "").strip().upper()
+        if row_type_up in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            mismatch_streak = 0
+            last_edit_hit_target = False
+            continue
+        for tname, call_args in _extract_row_tool_calls(obj):
+            if tname in ("read_file", "Read") or tname.lower() == "read_file":
+                rp = _canonicalize_path(
+                    str(
+                        call_args.get("Path")
+                        or call_args.get("TargetFile")
+                        or call_args.get("file_path")
+                        or call_args.get("path")
+                        or ""
+                    )
+                )
+                if rp and (rp == norm_target or Path(rp).name == target_base):
+                    mismatch_streak = 0
+                    last_edit_hit_target = False
+            elif tname in _ALL_EDIT_TOOLS:
+                ep = _canonicalize_path(
+                    str(
+                        call_args.get("Path")
+                        or call_args.get("TargetFile")
+                        or call_args.get("file_path")
+                        or call_args.get("path")
+                        or ""
+                    )
+                )
+                last_edit_hit_target = bool(ep and (ep == norm_target or Path(ep).name == target_base))
+        if row_type_up == "GENERIC" or str(obj.get("status") or "").strip().upper() == "ERROR":
+            low_c = _flatten_content_text(obj.get("content")).lower()
+            is_mismatch = (
+                "target content not found" in low_c
+                or "no edits were applied" in low_c
+                or "old_string not found" in low_c
+            )
+            if is_mismatch and last_edit_hit_target:
+                mismatch_streak += 1
+            elif last_edit_hit_target and str(obj.get("status") or "").strip().upper() == "DONE":
+                mismatch_streak = 0
+                last_edit_hit_target = False
+
+    if mismatch_streak >= max_mismatches:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Eutectic [trajectory.edit_mismatch_loop]: {mismatch_streak} consecutive edit "
+                f"target-mismatch failures on '{target_base}' (cap: {max_mismatches}). "
+                "Call read_file on the exact target line slice (<= 160 lines) to refresh file "
+                "contents before retrying edit_file."
+            ),
+        }
+    return None
+
+
 def check_worker_edit_trajectory(
     args: dict[str, Any],
     model_name: str,
     transcript_path: str,
     cfg: RouterConfig | None = None,
 ) -> dict[str, Any] | None:
-    """Deny blind edit retries on lower-tier workers after consecutive verification/build failures."""
+    """Deny blind edit retries on edit-mismatch loops or lower-tier verification failure streaks."""
     conf = cfg or RouterConfig.default()
-    max_fails = conf.thresholds.max_worker_test_failures
-    if max_fails <= 0 or not transcript_path:
+    if not transcript_path:
         return None
 
     if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
         return None
 
-    target_path = str(args.get("Path") or args.get("TargetFile") or "")
+    target_path = str(
+        args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or ""
+    )
     normalized_target = _canonicalize_path(target_path)
     if _is_non_worktree_gemini_state_path(normalized_target):
         return None
 
     if not is_swarm_or_kernel_transcript(transcript_path):
+        return None
+
+    mismatch_deny = _check_worker_edit_mismatch_loop(target_path, transcript_path, conf)
+    if mismatch_deny is not None:
+        return mismatch_deny
+
+    max_fails = conf.thresholds.max_worker_test_failures
+    if max_fails <= 0:
         return None
 
     m_low = model_name.strip().lower()
@@ -2554,7 +2693,15 @@ def check_worker_context_horizon(
     except OSError:
         return None
 
-    if turn_count >= role_max_turns and not latest_allow_long:
+    max_bytes = conf.thresholds.max_worker_transcript_bytes
+    transcript_bytes = 0
+    try:
+        transcript_bytes = target.stat().st_size
+    except OSError:
+        transcript_bytes = 0
+
+    bytes_exceeded = max_bytes > 0 and transcript_bytes >= max_bytes
+    if (turn_count >= role_max_turns or bytes_exceeded) and not latest_allow_long:
         if is_shell_tool:
             action_note = (
                 "Stop non-handoff shell commands (only clean git status/diff/log/add/commit "
@@ -2564,13 +2711,20 @@ def check_worker_context_horizon(
             action_note = "Stop reading"
         else:
             action_note = "Stop editing"
+        if turn_count >= role_max_turns:
+            limit_desc = f"worker reached {turn_count} turns (cap: {role_max_turns})"
+        else:
+            limit_desc = (
+                f"worker transcript reached {transcript_bytes // 1024} KB "
+                f"(cap: {max_bytes // 1024} KB; {turn_count} turns)"
+            )
         return {
             "decision": "deny",
             "reason": (
-                f"Eutectic [worker.context_horizon_exceeded]: worker reached {turn_count} turns "
-                f"(cap: {role_max_turns}). {action_note}, commit any verified branch changes if needed, "
-                "send a compact <= 4 KB checkpoint via post_message explicitly addressing @coordinator "
-                "(verified files, remaining spec items, exact target file:line slice), and call "
+                f"Eutectic [worker.context_horizon_exceeded]: {limit_desc}. {action_note}, "
+                "commit any verified branch changes if needed, send a compact <= 4 KB checkpoint "
+                "via post_message explicitly addressing @coordinator (verified files, remaining "
+                "spec items, exact target file:line slice), and call "
                 "swarm_wait for a fresh clean-slate wave (or pass [allow-long-worker])."
             ),
         }
@@ -2764,7 +2918,9 @@ def check_unchanged_duplicate_read(
             return False
         if _same_path(cand_raw):
             return True
-        return Path(cand_raw.replace("\\", "/")).name == target_basename
+        norm_cand = cand_raw.replace("\\", "/").strip()
+        # Only fall back to bare basename matching when the candidate itself has no directory component.
+        return "/" not in norm_cand and norm_cand == target_basename
 
     tp = Path(transcript_path).expanduser()
     full_tp = tp.with_name("transcript_full.jsonl")
@@ -2794,9 +2950,8 @@ def check_unchanged_duplicate_read(
     if not lines:
         return None
 
-    planner_turn = 0
-    prior_reads: list[tuple[int, float | None, int | None, int | None]] = []
-
+    parsed_rows: list[dict[str, Any]] = []
+    has_generic_rows = False
     for line in lines:
         if not line.strip():
             continue
@@ -2806,7 +2961,17 @@ def check_unchanged_duplicate_read(
             continue
         if not isinstance(obj, dict):
             continue
+        if str(obj.get("type") or "").strip().upper() == "GENERIC":
+            has_generic_rows = True
+        parsed_rows.append(obj)
 
+    if not parsed_rows:
+        return None
+
+    planner_turn = 0
+    prior_reads: list[tuple[int, float | None, int | None, int | None]] = []
+
+    for row_idx, obj in enumerate(parsed_rows):
         row_type = str(obj.get("type") or "").strip()
         row_type_up = row_type.upper()
         raw_msg = obj.get("message")
@@ -2816,8 +2981,39 @@ def check_unchanged_duplicate_read(
         if row_type_up == "PLANNER_RESPONSE" or role == "assistant" or row_type == "assistant":
             planner_turn += 1
 
+        # Skip a trailing in-flight Antigravity PLANNER_RESPONSE so a tool call never matches itself
+        # or sibling parallel calls emitted before any of their results were returned to the model.
+        if _is_inflight_antigravity_planner_row(parsed_rows, row_idx, has_generic_rows):
+            continue
+
+        # For completed Antigravity PLANNER_RESPONSE rows with matched GENERIC results, ignore
+        # read_file calls whose result row errored or was denied (file content never entered context).
+        failed_call_indices: set[int] = set()
+        if row_type_up == "PLANNER_RESPONSE" and has_generic_rows:
+            tcs_raw = obj.get("tool_calls")
+            if isinstance(tcs_raw, list) and tcs_raw:
+                gen_rows: list[dict[str, Any]] = []
+                for nxt in parsed_rows[row_idx + 1 :]:
+                    ntype = str(nxt.get("type") or "").strip().upper()
+                    if ntype in ("PLANNER_RESPONSE", "USER_INPUT", "SYSTEM_MESSAGE"):
+                        break
+                    if ntype == "GENERIC":
+                        gen_rows.append(nxt)
+                if len(gen_rows) == len(tcs_raw):
+                    for g_idx, g_obj in enumerate(gen_rows):
+                        g_status = str(g_obj.get("status") or "").strip().upper()
+                        g_content = _flatten_content_text(g_obj.get("content"))
+                        if (
+                            g_status == "ERROR"
+                            or "tool call denied by pre-tool hook:" in g_content
+                            or "Encountered error in" in g_content
+                        ):
+                            failed_call_indices.add(g_idx)
+
         row_ts = parse_iso_utc(str(obj.get("created_at") or obj.get("timestamp") or ""))
-        for tname, call_args in _extract_row_tool_calls(obj):
+        for call_idx, (tname, call_args) in enumerate(_extract_row_tool_calls(obj)):
+            if call_idx in failed_call_indices:
+                continue
             if tname in ("read_file", "Read") or tname.lower() == "read_file":
                 p_path = str(
                     call_args.get("Path")
@@ -2850,7 +3046,7 @@ def check_unchanged_duplicate_read(
             continue
         if not _range_covers(p_start, p_end, cur_start, cur_end):
             continue
-        if p_ts is not None and st.st_mtime > p_ts + 1.0:
+        if p_ts is not None and st.st_mtime > p_ts:
             continue
         return {
             "decision": "deny",
@@ -2871,10 +3067,12 @@ def handle_manage_task(
     transcript_path: str,
     cfg: RouterConfig | None = None,
 ) -> dict[str, Any]:
-    """Block consecutive manage_task(Action='status') polling loops on the same TaskId."""
+    """Block consecutive or sliding-window manage_task(Action='status') polling loops on a TaskId."""
     conf = cfg or RouterConfig.default()
     max_polls = conf.thresholds.max_consecutive_task_polls
-    if max_polls <= 0 or not transcript_path:
+    max_window_polls = conf.thresholds.max_window_task_polls
+    poll_window_turns = conf.thresholds.task_poll_window_turns
+    if (max_polls <= 0 and max_window_polls <= 0) or not transcript_path:
         return ALLOW
 
     action = str(args.get("Action") or args.get("action") or "").strip().lower()
@@ -2896,7 +3094,7 @@ def handle_manage_task(
         if size <= 0:
             return ALLOW
         with target.open("rb") as fh:
-            offset = max(0, size - 65_536)
+            offset = max(0, size - 131_072)
             fh.seek(offset)
             chunk = fh.read(size - offset).decode("utf-8", errors="ignore")
     except OSError:
@@ -2906,7 +3104,8 @@ def handle_manage_task(
     if offset > 0 and lines:
         lines = lines[1:]
 
-    consecutive_polls = 0
+    parsed_rows: list[dict[str, Any]] = []
+    has_generic_rows = False
     for line in lines:
         if not line.strip():
             continue
@@ -2916,19 +3115,40 @@ def handle_manage_task(
             continue
         if not isinstance(obj, dict):
             continue
+        if str(obj.get("type") or "").strip().upper() == "GENERIC":
+            has_generic_rows = True
+        parsed_rows.append(obj)
 
+    consecutive_polls = 0
+    planner_turn = 0
+    window_poll_turns: list[int] = []
+
+    for row_idx, obj in enumerate(parsed_rows):
         row_type = str(obj.get("type") or "").strip()
         row_type_up = row_type.upper()
         raw_msg = obj.get("message")
         msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
         role = str(msg.get("role") or "").strip().lower()
 
-        if row_type_up in ("USER_INPUT", "SYSTEM_MESSAGE"):
+        if row_type_up == "PLANNER_RESPONSE" or role == "assistant" or row_type == "assistant":
+            planner_turn += 1
+
+        if _is_inflight_antigravity_planner_row(parsed_rows, row_idx, has_generic_rows):
+            continue
+
+        if row_type_up == "USER_INPUT":
             consecutive_polls = 0
+            window_poll_turns.clear()
+            continue
+        if row_type_up == "SYSTEM_MESSAGE":
+            consecutive_polls = 0
+            if task_id in _flatten_content_text(obj.get("content")):
+                window_poll_turns.clear()
             continue
         if role == "user" or row_type == "user":
             if _extract_claude_user_prompt_text(msg.get("content")) is not None:
                 consecutive_polls = 0
+                window_poll_turns.clear()
             continue
 
         for tname, parsed_a in _extract_row_tool_calls(obj):
@@ -2943,10 +3163,13 @@ def handle_manage_task(
             c_tid = str(parsed_a.get("TaskId") or parsed_a.get("task_id") or "").strip()
             if c_act == "status" and c_tid == task_id:
                 consecutive_polls += 1
+                window_poll_turns.append(planner_turn)
             else:
                 consecutive_polls = 0
+                if c_tid == task_id and c_act in ("send_input", "kill"):
+                    window_poll_turns.clear()
 
-    if consecutive_polls >= max_polls:
+    if max_polls > 0 and consecutive_polls >= max_polls:
         return {
             "decision": "deny",
             "reason": (
@@ -2956,6 +3179,20 @@ def handle_manage_task(
                 "on NotificationTimeoutSeconds instead (or pass [allow-schedule])."
             ),
         }
+
+    if max_window_polls > 0 and poll_window_turns > 0:
+        recent_polls = [t for t in window_poll_turns if (planner_turn - t) <= poll_window_turns]
+        if len(recent_polls) >= max_window_polls:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Eutectic [executor.task_status_poll_denied]: {len(recent_polls)} "
+                    f"manage_task(Action='status') polls on TaskId '{task_id}' within the last "
+                    f"{poll_window_turns} turns (window cap: {max_window_polls}). "
+                    "Interleaving reads/commands does not reset task polling limits; wait reactively "
+                    "for completion or rely on NotificationTimeoutSeconds (or pass [allow-schedule])."
+                ),
+            }
     return ALLOW
 
 

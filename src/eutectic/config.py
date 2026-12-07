@@ -286,7 +286,9 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_prose_audit_rounds",
     "max_spec_audit_rounds",
     "max_worker_test_failures",
+    "max_worker_edit_mismatches",
     "max_worker_turns",
+    "max_worker_transcript_bytes",
     "max_scout_worker_turns",
     "max_auditor_worker_turns",
     "max_grunt_worker_turns",
@@ -297,6 +299,8 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_narrow_read_lines",
     "max_status_read_lines",
     "max_consecutive_task_polls",
+    "max_window_task_polls",
+    "task_poll_window_turns",
     "max_parent_reads_heavy",
     "max_parent_read_batches_heavy",
     "max_executor_ops_heavy",
@@ -423,7 +427,9 @@ class Thresholds:
     max_prose_audit_rounds: int = 2
     max_spec_audit_rounds: int = 2
     max_worker_test_failures: int = 1
+    max_worker_edit_mismatches: int = 2
     max_worker_turns: int = 50
+    max_worker_transcript_bytes: int = 2_500_000
     max_scout_worker_turns: int = 20
     max_auditor_worker_turns: int = 24
     max_grunt_worker_turns: int = 25
@@ -434,6 +440,8 @@ class Thresholds:
     max_narrow_read_lines: int = 160
     max_status_read_lines: int = 120
     max_consecutive_task_polls: int = 2
+    max_window_task_polls: int = 4
+    task_poll_window_turns: int = 20
     max_parent_reads_heavy: int = 12
     max_parent_read_batches_heavy: int = 2
     max_executor_ops_heavy: int = 8
@@ -636,8 +644,14 @@ def _merge_override(
                 max_worker_test_failures=int_updates.get(
                     "max_worker_test_failures", thresholds.max_worker_test_failures
                 ),
+                max_worker_edit_mismatches=int_updates.get(
+                    "max_worker_edit_mismatches", thresholds.max_worker_edit_mismatches
+                ),
                 max_worker_turns=int_updates.get(
                     "max_worker_turns", thresholds.max_worker_turns
+                ),
+                max_worker_transcript_bytes=int_updates.get(
+                    "max_worker_transcript_bytes", thresholds.max_worker_transcript_bytes
                 ),
                 max_scout_worker_turns=int_updates.get(
                     "max_scout_worker_turns", thresholds.max_scout_worker_turns
@@ -668,6 +682,12 @@ def _merge_override(
                 ),
                 max_consecutive_task_polls=int_updates.get(
                     "max_consecutive_task_polls", thresholds.max_consecutive_task_polls
+                ),
+                max_window_task_polls=int_updates.get(
+                    "max_window_task_polls", thresholds.max_window_task_polls
+                ),
+                task_poll_window_turns=int_updates.get(
+                    "task_poll_window_turns", thresholds.task_poll_window_turns
                 ),
                 max_parent_reads_heavy=int_updates.get(
                     "max_parent_reads_heavy", thresholds.max_parent_reads_heavy

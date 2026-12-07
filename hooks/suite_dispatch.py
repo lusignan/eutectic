@@ -484,12 +484,57 @@ def _append_unique(items: list[str], value: Any) -> None:
             items.append(cleaned)
 
 
+def _normalize_workspace_cwd(working_payload: dict[str, Any]) -> None:
+    """Resolve repo root when invoked from a workspace ``.agents/`` hook directory."""
+    raw_cwd = working_payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        cand = Path(os.path.expanduser(raw_cwd.strip()))
+        if cand.name == ".agents" and (cand.parent / ".git").exists():
+            working_payload["cwd"] = str(cand.parent)
+        return
+    try:
+        proc_cwd = Path.cwd()
+    except OSError:
+        return
+    if proc_cwd.name == ".agents" and (proc_cwd.parent / ".git").exists():
+        working_payload["cwd"] = str(proc_cwd.parent)
+
+
+def _expand_stage_names(raw_names: Sequence[str] | frozenset[str] | set[str]) -> frozenset[str]:
+    """Normalize stage identifiers (hyphens/commas/aliases) into canonical stage names."""
+    out: set[str] = set()
+    for item in raw_names:
+        for part in str(item).split(","):
+            norm = part.strip().lower().replace("-", "_")
+            if not norm:
+                continue
+            out.add(norm)
+            out.update(_STAGE_NAME_ALIASES.get(norm, ()))
+    return frozenset(out)
+
+
+def _is_worker_session(payload: Mapping[str, Any]) -> bool:
+    """Return True when the payload originates from a swarm or subagent worker transcript."""
+    try:
+        guards_mod = importlib.import_module("eutectic.guards")
+        resolve_fn = getattr(guards_mod, "resolve_transcript_path", None)
+        is_worker_fn = getattr(guards_mod, "is_swarm_or_kernel_transcript", None)
+        if callable(resolve_fn) and callable(is_worker_fn):
+            t_path = str(resolve_fn(dict(payload)) or "")
+            return bool(is_worker_fn(t_path))
+    except Exception:
+        pass
+    return False
+
+
 def dispatch_payload(
     payload: Mapping[str, Any],
     *,
     stages: Sequence[StageSpec] = SUITE_STAGES,
     stage_callables: Mapping[str, StageCallable] | None = None,
     env_roots: str | None = None,
+    skip_stages: Sequence[str] | frozenset[str] | None = None,
+    skip_root_stages: Sequence[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate all applicable installed suite plugins in-process in deterministic safety order."""
     if stage_callables is None:
@@ -499,6 +544,25 @@ def dispatch_payload(
     event = extract_event_name(payload)
     tool_name = extract_tool_name(payload, harness)
     working_payload = _clone_working_payload(payload)
+    _normalize_workspace_cwd(working_payload)
+
+    raw_skip = (
+        [os.environ.get("EUTECTIC_SUITE_SKIP_STAGES", "")]
+        if skip_stages is None
+        else list(skip_stages)
+    )
+    raw_root_skip = (
+        [os.environ.get("EUTECTIC_SUITE_SKIP_ROOT_STAGES", "")]
+        if skip_root_stages is None
+        else list(skip_root_stages)
+    )
+    effective_skip = set(_expand_stage_names(raw_skip))
+    root_skip_set = _expand_stage_names(raw_root_skip)
+    if root_skip_set:
+        if stage_callables is not None:
+            ensure_suite_sys_path(env_roots=env_roots)
+        if not _is_worker_session(working_payload):
+            effective_skip.update(root_skip_set)
 
     accumulated_overwrite: dict[str, Any] = {}
     accumulated_tool_input: dict[str, Any] | None = None
@@ -507,6 +571,8 @@ def dispatch_payload(
     accumulated_inject_steps: list[Any] = []
 
     for stage in stages:
+        if stage.name in effective_skip:
+            continue
         if not _stage_applies(stage, event, tool_name):
             continue
 
@@ -640,14 +706,17 @@ def dispatch_payload(
 
 
 _USAGE_SUMMARY = """usage: suite_dispatch.py [-h] [--version] [--self-test]
+                         [--skip-stage STAGE] [--skip-root-stage STAGE]
 
 Single-interpreter in-process hook suite dispatcher across installed control-plane plugins.
 Reads one hook JSON event from stdin and emits one composed decision JSON on stdout.
 
 options:
-  -h, --help   show this help message and exit
-  --version    show dispatcher version and exit
-  --self-test  verify suite stage discovery and in-process dispatch without reading stdin
+  -h, --help                show this help message and exit
+  --version                 show dispatcher version and exit
+  --self-test               verify suite stage discovery and in-process dispatch without reading stdin
+  --skip-stage STAGE        skip STAGE unconditionally (repeatable or comma-separated)
+  --skip-root-stage STAGE   skip STAGE on root sessions while still running it in worker sessions
 """
 
 
@@ -697,6 +766,8 @@ def _run_self_test(env_roots: str | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """Read one hook JSON event from stdin or run diagnostic flags (-h/--help, --version, --self-test)."""
     args_list = list(sys.argv[1:] if argv is None else argv)
+    cli_skip_stages: list[str] = []
+    cli_skip_root_stages: list[str] = []
     if args_list:
         if "-h" in args_list or "--help" in args_list:
             sys.stdout.write(_USAGE_SUMMARY)
@@ -706,10 +777,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args_list == ["--self-test"]:
             return _run_self_test()
-        sys.stderr.write(
-            f"suite_dispatch.py: unrecognized arguments: {' '.join(args_list)}\n{_USAGE_SUMMARY}"
-        )
-        return 2
+        idx = 0
+        unknown: list[str] = []
+        while idx < len(args_list):
+            tok = args_list[idx]
+            if tok == "--skip-stage" and idx + 1 < len(args_list):
+                cli_skip_stages.append(args_list[idx + 1])
+                idx += 2
+            elif tok.startswith("--skip-stage="):
+                cli_skip_stages.append(tok.split("=", 1)[1])
+                idx += 1
+            elif tok == "--skip-root-stage" and idx + 1 < len(args_list):
+                cli_skip_root_stages.append(args_list[idx + 1])
+                idx += 2
+            elif tok.startswith("--skip-root-stage="):
+                cli_skip_root_stages.append(tok.split("=", 1)[1])
+                idx += 1
+            else:
+                unknown.append(tok)
+                idx += 1
+        if unknown:
+            sys.stderr.write(
+                f"suite_dispatch.py: unrecognized arguments: {' '.join(unknown)}\n{_USAGE_SUMMARY}"
+            )
+            return 2
 
     raw = ""
     try:
@@ -718,7 +809,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             out = _fail_open_for_raw(raw)
         else:
             parsed = json.loads(raw)
-            out = dispatch_payload(parsed) if isinstance(parsed, dict) else _fail_open_for_raw(raw)
+            out = (
+                dispatch_payload(
+                    parsed,
+                    skip_stages=cli_skip_stages if cli_skip_stages else None,
+                    skip_root_stages=cli_skip_root_stages if cli_skip_root_stages else None,
+                )
+                if isinstance(parsed, dict)
+                else _fail_open_for_raw(raw)
+            )
     except Exception:
         out = _fail_open_for_raw(raw)
     sys.stdout.write(json.dumps(out) + "\n")

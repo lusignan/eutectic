@@ -121,6 +121,7 @@ _HAZARD_KEYS: tuple[str, ...] = (
     "pola_readonly_blocks",
     "test_lock_blocks",
     "task_poll_blocks",
+    "edit_mismatch_blocks",
 )
 
 
@@ -796,33 +797,51 @@ def _replay_single_file(
         exec_count = 0
         exec_batches = []
 
+    task_poll_window_history: dict[str, list[int]] = {}
+    replay_turn_counter = 0
+
     def _simulate_manage_task(op_args: dict[str, Any], conf: RouterConfig) -> None:
-        nonlocal last_poll_task_id, consecutive_task_polls
+        nonlocal last_poll_task_id, consecutive_task_polls, replay_turn_counter
+        replay_turn_counter += 1
         action = str(op_args.get("Action") or op_args.get("action") or "").strip().lower()
         task_id = str(op_args.get("TaskId") or op_args.get("task_id") or "").strip()
         if action != "status" or not task_id:
             _reset_task_polls()
+            if task_id and action in ("send_input", "kill"):
+                task_poll_window_history.pop(task_id, None)
             return
         max_polls = conf.thresholds.max_consecutive_task_polls
+        max_win = conf.thresholds.max_window_task_polls
+        win_turns = conf.thresholds.task_poll_window_turns
         turn_flags = extract_turn_flags(last_user_input)
-        if max_polls <= 0 or (turn_flags & (BYPASS_TURN_FLAGS | SCHEDULE_OVERRIDE_FLAGS)):
+        hist = [
+            t
+            for t in task_poll_window_history.get(task_id, [])
+            if win_turns <= 0 or (replay_turn_counter - t) <= win_turns
+        ]
+        if (max_polls <= 0 and max_win <= 0) or (turn_flags & (BYPASS_TURN_FLAGS | SCHEDULE_OVERRIDE_FLAGS)):
             if task_id == last_poll_task_id:
                 consecutive_task_polls += 1
             else:
                 last_poll_task_id = task_id
                 consecutive_task_polls = 1
+            hist.append(replay_turn_counter)
+            task_poll_window_history[task_id] = hist
             return
-        if task_id == last_poll_task_id and consecutive_task_polls >= max_polls:
+        consec_hit = max_polls > 0 and task_id == last_poll_task_id and consecutive_task_polls >= max_polls
+        win_hit = max_win > 0 and win_turns > 0 and len(hist) >= max_win
+        if consec_hit or win_hit:
             acc.prevented_hazards["task_poll_blocks"] += 1
             acc.rule_counts["executor.task_status_poll_denied"] = (
                 acc.rule_counts.get("executor.task_status_poll_denied", 0) + 1
             )
-            consecutive_task_polls += 1
-        elif task_id == last_poll_task_id:
+        if task_id == last_poll_task_id:
             consecutive_task_polls += 1
         else:
             last_poll_task_id = task_id
             consecutive_task_polls = 1
+        hist.append(replay_turn_counter)
+        task_poll_window_history[task_id] = hist
 
     def _simulate_shell_horizon(
         op_args: dict[str, Any],

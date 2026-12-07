@@ -4785,6 +4785,263 @@ class TestLegacyBackwardCompatibility(RouterTestBase):
         ):
             self.assertTrue(gpt_pool_exhausted())
 
+    def test_duplicate_read_skips_inflight_antigravity_turn_and_failed_reads(self) -> None:
+        big_a = self.tmp_dir / "dir_a" / "README.md"
+        big_b = self.tmp_dir / "dir_b" / "README.md"
+        big_a.parent.mkdir(parents=True, exist_ok=True)
+        big_b.parent.mkdir(parents=True, exist_ok=True)
+        big_a.write_text("# A\n" + ("a = 1\n" * 2000), encoding="utf-8")
+        big_b.write_text("# B\n" + ("b = 2\n" * 2000), encoding="utf-8")
+        os.utime(big_a, (self.t0 - 10.0, self.t0 - 10.0))
+        os.utime(big_b, (self.t0 - 10.0, self.t0 - 10.0))
+
+        # Live Antigravity flushes PLANNER_RESPONSE before running PreToolUse on its tool_calls.
+        tr = self.tmp_dir / "inflight_read.jsonl"
+        inflight_rows = [
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"}),
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-4-neon-xhigh",
+                    "created_at": iso_utc(self.t0),
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": str(big_a)}},
+                        {"name": "read_file", "args": {"Path": str(big_b)}},
+                    ],
+                }
+            ),
+        ]
+        tr.write_text("\n".join(inflight_rows) + "\n", encoding="utf-8")
+
+        # Turn-1 in-flight batch must NOT self-match on first read!
+        self.assertIsNone(check_unchanged_duplicate_read({"Path": str(big_a)}, "", str(tr)))
+        self.assertIsNone(check_unchanged_duplicate_read({"Path": str(big_b)}, "", str(tr)))
+
+        # Once Turn-1 completes with ERROR for big_a and DONE for big_b, a Turn-2 retry on big_a
+        # is allowed while a Turn-2 unchanged re-read on big_b is denied.
+        completed_rows = [
+            *inflight_rows,
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "ERROR",
+                    "content": "tool call denied by pre-tool hook: test",
+                }
+            ),
+            json.dumps({"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Showing lines 1-200"}),
+            json.dumps(
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-4-neon-xhigh",
+                    "created_at": iso_utc(self.t0 + 5.0),
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": str(big_a)}},
+                        {"name": "read_file", "args": {"Path": str(big_b)}},
+                    ],
+                }
+            ),
+        ]
+        tr.write_text("\n".join(completed_rows) + "\n", encoding="utf-8")
+        self.assertIsNone(check_unchanged_duplicate_read({"Path": str(big_a)}, "", str(tr)))
+        deny_b = check_unchanged_duplicate_read({"Path": str(big_b)}, "", str(tr))
+        self.assertIsNotNone(deny_b)
+        assert deny_b is not None
+        self.assertIn("[read.unchanged_duplicate_denied]", deny_b["reason"])
+
+        # Editing big_a (same basename README.md in a different dir) must NOT clear prior read of big_b!
+        edit_a_rows = [
+            *completed_rows[:-1],
+            json.dumps(
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-4-neon-xhigh",
+                    "created_at": iso_utc(self.t0 + 6.0),
+                    "tool_calls": [{"name": "edit_file", "args": {"Path": str(big_a)}}],
+                }
+            ),
+            json.dumps({"step_index": 5, "type": "GENERIC", "status": "DONE", "content": "ok"}),
+        ]
+        tr.write_text("\n".join(edit_a_rows) + "\n", encoding="utf-8")
+        still_denied = check_unchanged_duplicate_read({"Path": str(big_b)}, "", str(tr))
+        self.assertIsNotNone(still_denied)
+
+    def test_manage_task_sliding_window_poll_cap_blocks_interleaved_polls(self) -> None:
+        tr = self.tmp_dir / "win_poll.jsonl"
+        rows: list[str] = []
+        step = 1
+        for _ in range(4):
+            rows.append(
+                json.dumps(
+                    {
+                        "step_index": step,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "manage_task", "args": {"Action": "status", "TaskId": "task-77"}}],
+                    }
+                )
+            )
+            step += 1
+            rows.append(
+                json.dumps(
+                    {
+                        "step_index": step,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "/repo/log.txt"}}],
+                    }
+                )
+            )
+            step += 1
+        tr.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        deny = handle_manage_task({"Action": "status", "TaskId": "task-77"}, "", str(tr))
+        self.assertEqual(deny["decision"], "deny")
+        self.assertIn("[executor.task_status_poll_denied]", deny["reason"])
+        self.assertIn("window cap: 4", deny["reason"])
+
+    def test_worker_context_horizon_byte_ceiling_and_edit_mismatch_loop(self) -> None:
+        from eutectic.config import RouterConfig, Thresholds
+        from eutectic.guards import check_worker_context_horizon, check_worker_edit_trajectory
+
+        # Byte ceiling triggers even below turn cap
+        tr_bytes = self.tmp_dir / "worker_big_bytes.jsonl"
+        header = json.dumps(
+            {
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "content": "@builder-1 [builder-xhigh] Implement solver.",
+            }
+        )
+        big_row = json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "content": "x" * 16_000,
+            }
+        )
+        tr_bytes.write_text(header + "\n" + big_row + "\n", encoding="utf-8")
+        tight_cfg = RouterConfig(
+            thresholds=Thresholds(max_worker_turns=50, max_worker_transcript_bytes=8_192)
+        )
+        deny_bytes = check_worker_context_horizon(
+            {"Path": "/repo/src/solver.py"}, "", str(tr_bytes), tight_cfg
+        )
+        self.assertIsNotNone(deny_bytes)
+        assert deny_bytes is not None
+        self.assertIn("[worker.context_horizon_exceeded]", deny_bytes["reason"])
+        self.assertIn("KB", deny_bytes["reason"])
+
+        # Edit mismatch loop triggers even on builder_xhigh after 2 consecutive misses without read_file
+        tr_mis = self.tmp_dir / "worker_mismatch.jsonl"
+        mis_rows = [
+            header,
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": "/repo/src/solver.py"}}]}),
+            json.dumps({"step_index": 2, "type": "GENERIC", "status": "ERROR", "content": "no edits were applied: target content not found"}),
+            json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": "/repo/src/solver.py"}}]}),
+            json.dumps({"step_index": 4, "type": "GENERIC", "status": "ERROR", "content": "no edits were applied: target content not found"}),
+        ]
+        tr_mis.write_text("\n".join(mis_rows) + "\n", encoding="utf-8")
+        deny_mis = check_worker_edit_trajectory(
+            {"Path": "/repo/src/solver.py"},
+            "gemini-4-neon-xhigh",
+            str(tr_mis),
+        )
+        self.assertIsNotNone(deny_mis)
+        assert deny_mis is not None
+        self.assertIn("[trajectory.edit_mismatch_loop]", deny_mis["reason"])
+
+        # Reading the file resets mismatch streak
+        mis_rows.append(
+            json.dumps({"step_index": 5, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": "/repo/src/solver.py"}}]})
+        )
+        tr_mis.write_text("\n".join(mis_rows) + "\n", encoding="utf-8")
+        self.assertIsNone(
+            check_worker_edit_trajectory(
+                {"Path": "/repo/src/solver.py"},
+                "gemini-4-neon-xhigh",
+                str(tr_mis),
+            )
+        )
+
+    def test_suite_dispatch_skip_root_stage_and_dot_agents_cwd_normalization(self) -> None:
+        """skip_root_stages skips named stages on root transcripts while preserving worker execution and strips trailing /.agents cwd."""
+        import tempfile
+
+        sd_path = Path(__file__).resolve().parents[1] / "hooks" / "suite_dispatch.py"
+        spec = importlib.util.spec_from_file_location("eutectic_suite_dispatch_skip_test", sd_path)
+        assert spec is not None and spec.loader is not None
+        suite_dispatch = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = suite_dispatch
+        spec.loader.exec_module(suite_dispatch)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "sample_repo"
+            (repo / ".git").mkdir(parents=True)
+            agents_dir = repo / ".agents"
+            agents_dir.mkdir(parents=True)
+
+            root_tr = root / "root_session.jsonl"
+            root_tr.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "audit repo"}) + "\n",
+                encoding="utf-8",
+            )
+            worker_tr = root / "worker_session.jsonl"
+            worker_tr.write_text(
+                json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "You are worker [builder]."}) + "\n",
+                encoding="utf-8",
+            )
+
+            called: list[tuple[str, str]] = []
+
+            def _make_stage(name: str):
+                def _fn(payload: dict[str, object]) -> dict[str, object]:
+                    called.append((name, str(payload.get("cwd") or "")))
+                    return {"decision": "allow"}
+
+                return _fn
+
+            overrides = {
+                "execution_governor": _make_stage("execution_governor"),
+                "eutectic": _make_stage("eutectic"),
+            }
+
+            # Root transcript with cwd pointing at <repo>/.agents skips eutectic and normalizes cwd -> <repo>
+            suite_dispatch.dispatch_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(agents_dir),
+                    "transcriptPath": str(root_tr),
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "a.py")}},
+                },
+                stage_callables=overrides,
+                skip_root_stages=["eutectic"],
+            )
+            self.assertEqual(called, [("execution_governor", str(repo))])
+
+            # Worker transcript runs BOTH execution_governor and eutectic
+            called.clear()
+            suite_dispatch.dispatch_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(agents_dir),
+                    "transcriptPath": str(worker_tr),
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "a.py")}},
+                },
+                stage_callables=overrides,
+                skip_root_stages=["eutectic"],
+            )
+            self.assertEqual(
+                called,
+                [("execution_governor", str(repo)), ("eutectic", str(repo))],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
