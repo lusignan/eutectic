@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -1320,8 +1321,6 @@ def _merge_override(
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
     """Read a JSON object from disk, failing open to None on OSError or invalid JSON."""
     try:
-        if not path.is_file():
-            return None
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             return loaded
@@ -1458,36 +1457,52 @@ def _workspace_config_candidates(cwd: str = "", workspace_paths: Sequence[str] =
     visited: set[Path] = set()
     while current not in visited:
         visited.add(current)
-        level_hits: list[Path] = []
-        # Merge alloy.json -> model-router.json -> eutectic.json at each directory so eutectic.json wins.
-        for filename in _CONFIG_FILENAMES:
-            candidate = current / ".agents" / filename
-            try:
-                if candidate.is_file():
-                    level_hits.append(candidate)
-            except OSError:
-                continue
-        if level_hits:
-            levels_bottom_up.append(level_hits)
+        agents_dir = current / ".agents"
+        try:
+            has_agents_dir = agents_dir.is_dir()
+        except OSError:
+            has_agents_dir = False
+        if has_agents_dir:
+            level_hits: list[Path] = []
+            # Merge alloy.json -> model-router.json -> eutectic.json at each directory so eutectic.json wins.
+            for filename in _CONFIG_FILENAMES:
+                candidate = agents_dir / filename
+                try:
+                    if candidate.is_file():
+                        level_hits.append(candidate)
+                except OSError:
+                    continue
+            if level_hits:
+                levels_bottom_up.append(level_hits)
         git_entry = current / ".git"
         try:
-            is_git_file = git_entry.is_file()
-            has_git = is_git_file or git_entry.exists()
+            git_st = os.stat(git_entry)
+            has_git = True
+            is_git_file = stat.S_ISREG(git_st.st_mode)
+        except FileNotFoundError:
+            has_git = False
+            is_git_file = False
         except OSError:
             break
         if is_git_file:
             main_repo = _resolve_worktree_main_repo(git_entry)
             if main_repo is not None:
-                main_hits: list[Path] = []
-                for filename in _CONFIG_FILENAMES:
-                    candidate = main_repo / ".agents" / filename
-                    try:
-                        if candidate.is_file():
-                            main_hits.append(candidate)
-                    except OSError:
-                        continue
-                if main_hits:
-                    levels_bottom_up.append(main_hits)
+                main_agents = main_repo / ".agents"
+                try:
+                    has_main_agents = main_agents.is_dir()
+                except OSError:
+                    has_main_agents = False
+                if has_main_agents:
+                    main_hits: list[Path] = []
+                    for filename in _CONFIG_FILENAMES:
+                        candidate = main_agents / filename
+                        try:
+                            if candidate.is_file():
+                                main_hits.append(candidate)
+                        except OSError:
+                            continue
+                    if main_hits:
+                        levels_bottom_up.append(main_hits)
         if has_git:
             break
         parent = current.parent

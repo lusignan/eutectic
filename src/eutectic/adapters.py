@@ -10,6 +10,7 @@ from .alloy import RouteExplanation, explain_swarm_route, is_swarm_control_tool
 from .config import RouterConfig
 from .guards import (
     _is_command_tool,
+    _read_small_transcript_bytes,
     check_shell_post_output_advisory,
     check_shell_pre_verbose_advisory,
     check_unchanged_duplicate_read,
@@ -101,13 +102,47 @@ def infer_transcript_model(transcript_path: str) -> str:
         return ""
     p = Path(transcript_path).expanduser()
     full_p = p.with_name("transcript_full.jsonl")
-    target = full_p if full_p.is_file() else p
-    if not target.is_file():
+
+    def _scan_lines(lines: list[str]) -> str:
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            raw_msg = obj.get("message")
+            msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
+            for candidate in (
+                msg.get("model"),
+                obj.get("model"),
+                obj.get("modelName"),
+                obj.get("model_name"),
+            ):
+                if isinstance(candidate, str):
+                    norm = candidate.strip().lower()
+                    if norm and norm != "<synthetic>":
+                        return norm
         return ""
-    try:
-        size = target.stat().st_size
-        if size <= 0:
+
+    target = p
+    is_complete = True
+    size = -1
+    cached_raw = b""
+    for cand in (full_p, p) if full_p != p else (p,):
+        c_complete, c_size, c_raw = _read_small_transcript_bytes(cand)
+        if not c_complete or c_size >= 0:
+            target = cand
+            is_complete, size, cached_raw = c_complete, c_size, c_raw
+            break
+    if is_complete:
+        if size <= 0 or not cached_raw:
             return ""
+        return _scan_lines(cached_raw.decode("utf-8", errors="ignore").splitlines())
+
+    try:
         with target.open("rb") as fh:
             for window in (32_768, 524_288):
                 offset = max(0, size - window)
@@ -116,27 +151,9 @@ def infer_transcript_model(transcript_path: str) -> str:
                 lines = chunk.splitlines()
                 if offset > 0 and lines:
                     lines = lines[1:]
-                for line in reversed(lines):
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    raw_msg = obj.get("message")
-                    msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
-                    for candidate in (
-                        msg.get("model"),
-                        obj.get("model"),
-                        obj.get("modelName"),
-                        obj.get("model_name"),
-                    ):
-                        if isinstance(candidate, str):
-                            norm = candidate.strip().lower()
-                            if norm and norm != "<synthetic>":
-                                return norm
+                found = _scan_lines(lines)
+                if found:
+                    return found
                 if offset == 0:
                     break
     except OSError:

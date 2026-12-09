@@ -36,6 +36,7 @@ from .guards import (
     check_worker_control_plane_state_tamper,
     check_worker_readonly_pola,
     check_worker_test_lock,
+    dispatch_transcript_cache,
     ensure_worker_diff_baseline,
     handle_edit,
     handle_manage_task,
@@ -212,29 +213,30 @@ def decide(
     harness: str = "auto",
 ) -> dict[str, Any]:
     """Compute PreToolUse/PostToolUse hook output for Antigravity, Claude Code, or Gemini CLI payloads."""
-    resolved_harness = detect_harness(payload, harness)
-    if cfg is None:
-        cwd = str(payload.get("cwd") or "")
-        raw_workspaces = payload.get("workspacePaths")
-        workspaces: list[str] = (
-            [str(p) for p in raw_workspaces if isinstance(p, str)]
-            if isinstance(raw_workspaces, list)
-            else []
-        )
-        default_preset = "claude-code" if resolved_harness == "claude-code" else "antigravity"
-        conf = load_config(
-            cwd=cwd,
-            workspace_paths=workspaces,
-            default_preset=default_preset,
-        )
-    else:
-        conf = cfg
+    with dispatch_transcript_cache():
+        resolved_harness = detect_harness(payload, harness)
+        if cfg is None:
+            cwd = str(payload.get("cwd") or "")
+            raw_workspaces = payload.get("workspacePaths")
+            workspaces: list[str] = (
+                [str(p) for p in raw_workspaces if isinstance(p, str)]
+                if isinstance(raw_workspaces, list)
+                else []
+            )
+            default_preset = "claude-code" if resolved_harness == "claude-code" else "antigravity"
+            conf = load_config(
+                cwd=cwd,
+                workspace_paths=workspaces,
+                default_preset=default_preset,
+            )
+        else:
+            conf = cfg
 
-    if resolved_harness == "claude-code":
-        return handle_claude_code_payload(payload, conf)
-    if resolved_harness == "gemini-cli":
-        return handle_gemini_cli_payload(payload, conf)
-    return _handle_antigravity_payload(payload, conf)
+        if resolved_harness == "claude-code":
+            return handle_claude_code_payload(payload, conf)
+        if resolved_harness == "gemini-cli":
+            return handle_gemini_cli_payload(payload, conf)
+        return _handle_antigravity_payload(payload, conf)
 
 
 def format_explanation(

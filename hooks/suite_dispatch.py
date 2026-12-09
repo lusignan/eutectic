@@ -847,6 +847,49 @@ def dispatch_payload(
         [str(p) for p in raw_ws if isinstance(p, str)] if isinstance(raw_ws, list) else []
     )
 
+    def _enter_dispatch_cache() -> contextlib.AbstractContextManager[Any]:
+        try:
+            guards_mod = importlib.import_module("eutectic.guards")
+            cache_cm = getattr(guards_mod, "dispatch_transcript_cache", None)
+            if callable(cache_cm):
+                return cache_cm()
+        except Exception:
+            pass
+        return contextlib.nullcontext()
+
+    with _enter_dispatch_cache():
+        return _dispatch_payload_inner(
+            payload=payload,
+            working_payload=working_payload,
+            harness=harness,
+            event=event,
+            tool_name=tool_name,
+            working_cwd=working_cwd,
+            working_ws=working_ws,
+            stages=stages,
+            stage_callables=stage_callables,
+            env_roots=env_roots,
+            skip_stages=skip_stages,
+            skip_root_stages=skip_root_stages,
+        )
+
+
+def _dispatch_payload_inner(
+    *,
+    payload: Mapping[str, Any],
+    working_payload: dict[str, Any],
+    harness: str,
+    event: str,
+    tool_name: str,
+    working_cwd: str,
+    working_ws: list[str],
+    stages: Sequence[StageSpec],
+    stage_callables: Mapping[str, StageCallable] | None,
+    env_roots: str | None,
+    skip_stages: Sequence[str] | frozenset[str] | None,
+    skip_root_stages: Sequence[str] | frozenset[str] | None,
+) -> dict[str, Any]:
+    del payload
     worker_flag_cache: bool | None = None
 
     def _get_is_worker() -> bool:
@@ -902,14 +945,15 @@ def dispatch_payload(
                 )
         return resp
 
+    def _resolve_fail_closed(stage_name: str) -> tuple[Path | None, bool]:
+        safety_cfg = _configured_safety_stage_config(stage_name, working_cwd, working_ws)
+        return safety_cfg, (safety_cfg is not None or _is_env_fail_closed_stage(stage_name))
+
     for stage in stages:
         if stage.name in effective_skip:
             continue
         if not _stage_applies(stage, event, tool_name):
             continue
-
-        safety_cfg = _configured_safety_stage_config(stage.name, working_cwd, working_ws)
-        fail_closed_stage = safety_cfg is not None or _is_env_fail_closed_stage(stage.name)
 
         if stage_callables is not None:
             fn = _resolve_stage_override(stage, stage_callables)
@@ -918,6 +962,7 @@ def dispatch_payload(
         else:
             fn, load_exc = _load_stage_callable_checked(stage)
             if fn is None:
+                safety_cfg, fail_closed_stage = _resolve_fail_closed(stage.name)
                 if load_exc is not None and (
                     fail_closed_stage or not isinstance(load_exc, ModuleNotFoundError)
                 ):
@@ -948,6 +993,7 @@ def dispatch_payload(
         try:
             raw_resp = fn(stage_payload)
         except Exception as exc:
+            safety_cfg, fail_closed_stage = _resolve_fail_closed(stage.name)
             _record_suite_diagnostic(
                 stage.name,
                 "runtime",

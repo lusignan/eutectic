@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
@@ -17,9 +19,9 @@ import tempfile
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .config import (
     RouterConfig,
@@ -627,6 +629,70 @@ _FORK_BOUNDARY_CACHE: dict[
     tuple[int, int, str],
 ] = {}
 _FORK_BOUNDARY_CACHE_MAX = 128
+_DISPATCH_TRANSCRIPT_CACHE_MAX_BYTES = 262_144
+_DISPATCH_TRANSCRIPT_CACHE: contextvars.ContextVar[
+    dict[str, tuple[bool, int, bytes]] | None
+] = contextvars.ContextVar("eutectic_dispatch_transcript_cache", default=None)
+_DISPATCH_WORKER_CACHE: contextvars.ContextVar[dict[tuple[str, str], bool] | None] = (
+    contextvars.ContextVar("eutectic_dispatch_worker_cache", default=None)
+)
+
+
+@contextlib.contextmanager
+def dispatch_transcript_cache() -> Iterator[None]:
+    """Scope read-only transcript bytes and worker-identity checks to one hook dispatch."""
+    if _DISPATCH_TRANSCRIPT_CACHE.get() is not None:
+        yield
+        return
+    tok_tr = _DISPATCH_TRANSCRIPT_CACHE.set({})
+    tok_wk = _DISPATCH_WORKER_CACHE.set({})
+    try:
+        yield
+    finally:
+        _DISPATCH_TRANSCRIPT_CACHE.reset(tok_tr)
+        _DISPATCH_WORKER_CACHE.reset(tok_wk)
+
+
+def _read_small_transcript_bytes(path: Path) -> tuple[bool, int, bytes]:
+    """Read a regular transcript file <= 256 KB once per dispatch."""
+    cache = _DISPATCH_TRANSCRIPT_CACHE.get()
+    key = str(path)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            res = (True, -1, b"")
+        elif st.st_size <= 0:
+            res = (True, 0, b"")
+        elif st.st_size > _DISPATCH_TRANSCRIPT_CACHE_MAX_BYTES:
+            res = (False, int(st.st_size), b"")
+        else:
+            with path.open("rb") as fh:
+                data = fh.read()
+            res = (True, len(data), data)
+    except OSError:
+        res = (True, -1, b"")
+    if cache is not None:
+        cache[key] = res
+    return res
+
+
+@contextlib.contextmanager
+def _open_transcript_rb(path: Path) -> Iterator[tuple[int, BinaryIO] | None]:
+    """Yield (file_size, binary_stream) backed by dispatch cache when <= 256 KB, else an open file."""
+    is_complete, size, cached_raw = _read_small_transcript_bytes(path)
+    if is_complete:
+        if size <= 0 or not cached_raw:
+            yield None
+            return
+        yield size, io.BytesIO(cached_raw)
+        return
+    try:
+        with path.open("rb") as fh:
+            yield size, fh
+    except OSError:
+        yield None
 
 
 def _find_forked_worker_assignment_boundary(
@@ -636,34 +702,41 @@ def _find_forked_worker_assignment_boundary(
     max_scan_bytes: int | None = 16_777_216,
 ) -> tuple[int, int, str]:
     """Return (row_index, byte_offset, line) of the fork assignment boundary, or (-1, 0, '')."""
-    try:
-        st = target.stat()
-        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+    cache_key: tuple[str, int, int, int, int, bytes, bytes, bool, int | None] | None = None
+    is_complete, file_size, cached_raw = _read_small_transcript_bytes(target)
+    if is_complete:
+        if file_size <= 0 or not cached_raw:
             return -1, 0, ""
-        cache_key: tuple[str, int, int, int, int, bytes, bytes, bool, int | None] | None = None
-        with target.open("rb") as fh:
-            if st.st_size >= 65_536:
-                head_sig = fh.read(64)
-                fh.seek(max(0, st.st_size - 64))
-                tail_sig = fh.read(64)
-                cache_key = (
-                    str(target),
-                    st.st_ino,
-                    st.st_size,
-                    st.st_mtime_ns,
-                    st.st_ctime_ns,
-                    head_sig,
-                    tail_sig,
-                    allow_worker_to_worker,
-                    max_scan_bytes,
-                )
-                cached = _FORK_BOUNDARY_CACHE.get(cache_key)
-                if cached is not None:
-                    return cached
-                fh.seek(0)
-            raw = fh.read() if max_scan_bytes is None else fh.read(max_scan_bytes)
-    except OSError:
-        return -1, 0, ""
+        raw = cached_raw if max_scan_bytes is None else cached_raw[:max_scan_bytes]
+    else:
+        try:
+            st = target.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                return -1, 0, ""
+            file_size = int(st.st_size)
+            with target.open("rb") as fh:
+                if file_size >= 65_536:
+                    head_sig = fh.read(64)
+                    fh.seek(max(0, file_size - 64))
+                    tail_sig = fh.read(64)
+                    cache_key = (
+                        str(target),
+                        st.st_ino,
+                        file_size,
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                        head_sig,
+                        tail_sig,
+                        allow_worker_to_worker,
+                        max_scan_bytes,
+                    )
+                    cached = _FORK_BOUNDARY_CACHE.get(cache_key)
+                    if cached is not None:
+                        return cached
+                    fh.seek(0)
+                raw = fh.read() if max_scan_bytes is None else fh.read(max_scan_bytes)
+        except OSError:
+            return -1, 0, ""
 
     def _store(result: tuple[int, int, str]) -> tuple[int, int, str]:
         if cache_key is not None:
@@ -672,7 +745,7 @@ def _find_forked_worker_assignment_boundary(
             _FORK_BOUNDARY_CACHE[cache_key] = result
         return result
 
-    if max_scan_bytes is not None and st.st_size > max_scan_bytes and not raw.endswith(b"\n"):
+    if max_scan_bytes is not None and file_size > max_scan_bytes and not raw.endswith(b"\n"):
         last_nl = raw.rfind(b"\n")
         raw = raw[: last_nl + 1] if last_nl >= 0 else b""
     if not raw:
@@ -776,26 +849,47 @@ def _find_forked_worker_assignment_row(target: Path) -> str:
 
 def is_swarm_or_kernel_transcript(transcript_path: str, *, cwd: str = "") -> bool:
     """Return True if transcript_path belongs to a spawned or forked swarm worker."""
+    worker_cache = _DISPATCH_WORKER_CACHE.get()
+    wk_key = (transcript_path, cwd)
+    if worker_cache is not None and wk_key in worker_cache:
+        return worker_cache[wk_key]
+
+    def _ret(val: bool) -> bool:
+        if worker_cache is not None:
+            worker_cache[wk_key] = val
+            if not val and cwd:
+                worker_cache[(transcript_path, "")] = False
+        return val
+
     if cwd and "/.gemini/antigravity/worktrees/" in _canonicalize_path(cwd).lower():
-        return True
+        return _ret(True)
     if not transcript_path:
-        return _is_known_worker_in_roster("", cwd=cwd)
+        return _ret(_is_known_worker_in_roster("", cwd=cwd))
     if "/subagents/" in _canonicalize_path(transcript_path).lower():
-        return True
+        return _ret(True)
     if _is_known_worker_in_roster(transcript_path, cwd=cwd):
-        return True
+        return _ret(True)
+    if worker_cache is not None and cwd and (transcript_path, "") in worker_cache:
+        return _ret(worker_cache[(transcript_path, "")])
     p = Path(transcript_path).expanduser()
     full_p = p.with_name("transcript_full.jsonl")
-    if not p.is_file():
-        if full_p.is_file():
+    is_complete, p_size, p_raw = _read_small_transcript_bytes(p)
+    if is_complete and p_size < 0:
+        if full_p != p:
+            is_complete, p_size, p_raw = _read_small_transcript_bytes(full_p)
+            if is_complete and p_size < 0:
+                return _ret(False)
             p = full_p
         else:
-            return False
-    try:
-        with p.open("r", encoding="utf-8", errors="ignore") as fh:
-            head = fh.read(_WORKER_HEADER_SCAN_BYTES)
-    except OSError:
-        return False
+            return _ret(False)
+    if is_complete:
+        head = p_raw[:_WORKER_HEADER_SCAN_BYTES].decode("utf-8", errors="ignore")
+    else:
+        try:
+            with p.open("r", encoding="utf-8", errors="ignore") as fh:
+                head = fh.read(_WORKER_HEADER_SCAN_BYTES)
+        except OSError:
+            return _ret(False)
     first_line = head.splitlines()[0] if head else ""
     if first_line:
         try:
@@ -804,9 +898,9 @@ def is_swarm_or_kernel_transcript(transcript_path: str, *, cwd: str = "") -> boo
             first_obj = None
         if isinstance(first_obj, dict):
             if bool(first_obj.get("isSidechain")):
-                return True
+                return _ret(True)
             if first_obj.get("step_index") == 0 and first_obj.get("type") == "SYSTEM_MESSAGE":
-                return True
+                return _ret(True)
             row_type_up = str(first_obj.get("type") or "").strip().upper()
             row_src_up = str(first_obj.get("source") or "").strip().upper()
             raw_msg = first_obj.get("message")
@@ -823,10 +917,10 @@ def is_swarm_or_kernel_transcript(transcript_path: str, *, cwd: str = "") -> boo
                 # detect them via their subsequent swarm assignment SYSTEM_MESSAGE row.
                 for cand in (full_p, p) if full_p != p else (p,):
                     if _find_forked_worker_assignment_row(cand):
-                        return True
-                return False
+                        return _ret(True)
+                return _ret(False)
     low = head.lower()
-    return any(t in low for t in _SWARM_TRANSCRIPT_MARKERS)
+    return _ret(any(t in low for t in _SWARM_TRANSCRIPT_MARKERS))
 
 
 def _read_worker_header_text(transcript_path: str) -> str:
@@ -2418,13 +2512,11 @@ def infer_claude_last_user_input(transcript_path: str) -> str:
     if not transcript_path:
         return ""
     p = Path(transcript_path).expanduser()
-    if not p.is_file():
-        return ""
     try:
-        size = p.stat().st_size
-        if size <= 0:
-            return ""
-        with p.open("rb") as fh:
+        with _open_transcript_rb(p) as opened:
+            if opened is None:
+                return ""
+            size, fh = opened
             for window in (32_768, 262_144, 2_097_152):
                 offset = max(0, size - window)
                 fh.seek(offset)
@@ -2461,16 +2553,14 @@ def latest_turn_and_batch_context(transcript_path: str) -> tuple[str, str]:
     if not transcript_path:
         return "", ""
     p = Path(transcript_path).expanduser()
-    if not p.is_file():
-        return "", ""
     user_salt = ""
     latest_planner = "init"
     saw_planner = False
     try:
-        size = p.stat().st_size
-        if size <= 0:
-            return "", ""
-        with p.open("rb") as fh:
+        with _open_transcript_rb(p) as opened:
+            if opened is None:
+                return "", ""
+            size, fh = opened
             for window in (262_144, 2_097_152):
                 offset = max(0, size - window)
                 fh.seek(offset)
@@ -2749,9 +2839,18 @@ def _collect_hmac_key_protected_paths() -> tuple[tuple[str, ...], tuple[str, ...
     return tuple(key_paths), tuple(dir_paths)
 
 
-def _is_control_plane_hmac_key_path(raw_path: str, *, cwd: str = "") -> bool:
+def _is_control_plane_hmac_key_path(
+    raw_path: str,
+    *,
+    cwd: str = "",
+    _candidates: tuple[str, ...] | None = None,
+) -> bool:
     """Return True when raw_path targets the out-of-band Eutectic HMAC signing key or its config dir."""
-    candidates = _normalize_control_plane_candidate(raw_path, cwd=cwd)
+    candidates = (
+        _candidates
+        if _candidates is not None
+        else _normalize_control_plane_candidate(raw_path, cwd=cwd)
+    )
     if not candidates:
         return False
     key_paths, dir_paths = _collect_hmac_key_protected_paths()
@@ -2823,11 +2922,11 @@ def _collect_control_plane_state_paths() -> tuple[tuple[str, ...], tuple[str, ..
 
 def _is_control_plane_state_path(raw_path: str, *, cwd: str = "") -> bool:
     """Return True when raw_path targets Eutectic cache, diff baselines, state files, or HMAC key."""
-    if _is_control_plane_hmac_key_path(raw_path, cwd=cwd):
-        return True
     candidates = _normalize_control_plane_candidate(raw_path, cwd=cwd)
     if not candidates:
         return False
+    if _is_control_plane_hmac_key_path(raw_path, cwd=cwd, _candidates=candidates):
+        return True
     dir_prefixes, exact_files = _collect_control_plane_state_paths()
     for cand in candidates:
         low = cand.lower()
@@ -2863,13 +2962,14 @@ def _is_non_worktree_gemini_state_path(normalized_target: str) -> bool:
     canon = _canonicalize_path(normalized_target)
     if not canon:
         return False
-    if _is_control_plane_state_path(canon):
+    if not (
+        "/brain/" in canon
+        or ("/.gemini/" in canon and "/.gemini/antigravity/worktrees/" not in canon)
+    ):
         return False
     if _is_brain_scratch_path(canon):
         return False
-    return "/brain/" in canon or (
-        "/.gemini/" in canon and "/.gemini/antigravity/worktrees/" not in canon
-    )
+    return not _is_control_plane_state_path(canon)
 
 
 def _split_handoff_shell_segments(cmd: str) -> list[list[str]] | None:
@@ -4506,13 +4606,11 @@ def check_unchanged_duplicate_read(
 
     lines: list[str] = []
     for cand in scan_candidates:
-        if not cand.is_file():
-            continue
         try:
-            size = cand.stat().st_size
-            if size <= 0:
-                continue
-            with cand.open("rb") as fh:
+            with _open_transcript_rb(cand) as opened:
+                if opened is None:
+                    continue
+                size, fh = opened
                 offset = max(0, size - 262_144)
                 fh.seek(offset)
                 chunk = fh.read(size - offset).decode("utf-8", errors="ignore")
@@ -4732,13 +4830,11 @@ def check_unchanged_duplicate_shell(
 
     lines: list[str] = []
     for cand in scan_candidates:
-        if not cand.is_file():
-            continue
         try:
-            size = cand.stat().st_size
-            if size <= 0:
-                continue
-            with cand.open("rb") as fh:
+            with _open_transcript_rb(cand) as opened:
+                if opened is None:
+                    continue
+                size, fh = opened
                 offset = max(0, size - 262_144)
                 fh.seek(offset)
                 chunk = fh.read(size - offset).decode("utf-8", errors="ignore")
