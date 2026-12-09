@@ -2,13 +2,21 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import RouterConfig, prose_audit_state_path, worker_roster_state_path
+from .config import (
+    RouterConfig,
+    compare_effective_task_costs,
+    effective_task_cost_usd,
+    model_family,
+    prose_audit_state_path,
+    worker_roster_state_path,
+)
 from .quota import (
     atomic_write_json,
     claude_pool_exhausted,
@@ -20,6 +28,7 @@ from .quota import (
 from .text import (
     BYPASS_TURN_FLAGS,
     EXHAUSTED_FLAGS,
+    OPUS_EXHAUSTED_FLAGS,
     QUARANTINED_SCOUT_TAGS,
     SCOUT_TAGS,
     SPEC_AUDIT_OVERRIDE_FLAGS,
@@ -255,7 +264,21 @@ _POST_BUILD_TEST_STATUS_RE = re.compile(
     re.IGNORECASE,
 )
 _POST_BUILD_IMPL_AUDIT_RE = re.compile(
-    r"\b(?:audit|review|inspect|verify|check)\b(?:\s+(?:the|this|our|new|final))?\s+implementation\b",
+    r"\b(?:re-?)?(?:audit|review|inspect|verify|verification|check)\b"
+    r"(?:\s+of)?(?:\s+(?:the|this|our|new|final|updated|modified))?\s+implementation\b",
+    re.IGNORECASE,
+)
+_POST_BUILD_STAGE4_OR_CODE_AUDIT_RE = re.compile(
+    r"(?:\bstage[-_\s]?4\b"
+    r"|\bpost[-_\s]?build\b"
+    r"|\bafter[-_\s]+(?:the\s+)?(?:build|builder|fix(?:es)?|patch(?:es)?|implement(?:ation|ing))\b"
+    r"|\bclean[-_\s]?room\b"
+    r"|\bdiff\s+(?:audit|review|check|inspection)\b"
+    r"|\b(?:uncommitted|staged|working[-_\s]?tree|modified|changed)\s+(?:changes|files|diff|code|hunks?)\b"
+    r"|\b(?:bug\s+)?fix(?:es)?\b"
+    r"|\bimplementation\b"
+    r"|\b(?:src|tests?|hooks|benchmarks|configs|lib|pkg|cmd|internal|app)/"
+    r"|(?:^|[\s`\"'(\[])[a-z0-9_./-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|c|h|cc|cpp|hpp|java|rb|sh|sql)\b)",
     re.IGNORECASE,
 )
 _SPEC_DOC_TOKEN_PATTERN = (
@@ -281,6 +304,41 @@ _DIRECT_CODE_OBJECT_AUDIT_RE = re.compile(
 _SPEC_AUDIT_NAME_RE = re.compile(
     r"(?:^|[-_])spec[-_](?:cross[-_])?(?:audit|review)[a-z0-9_-]*$"
 )
+_BRIEF_FILE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|c|h|cpp|java|rb|sh|json|yaml|yml|toml|md|txt|sql)\b"
+)
+_TRIVIAL_SHORT_TASK_MARKERS: tuple[str, ...] = (
+    "typo",
+    "rename",
+    "docstring",
+    "comment",
+    "one-line",
+    "single-line",
+    "tweak",
+    "small fix",
+    "minor fix",
+    "bump version",
+    "default value",
+    "default timeout",
+    "format string",
+    "log message",
+    "update label",
+    "update constant",
+    "unused import",
+)
+_MULTI_SCOPE_MARKERS: tuple[str, ...] = (
+    "across ",
+    "all files",
+    "multiple files",
+    "multi-file",
+    "wave ",
+    "phase ",
+    "pipeline",
+    "end-to-end",
+    "architecture",
+    "benchmark",
+    "regression suite",
+)
 
 
 @dataclass(frozen=True)
@@ -300,8 +358,11 @@ class RouteExplanation:
     gemini_quota: float = 1.0
     carbon_neon_exclusive: bool = False
     preset: str = "antigravity"
+    optimization_objective: str = "quota_arbitrage"
     config_sources: tuple[str, ...] = ("defaults",)
     config_warnings: tuple[str, ...] = ()
+    tokens_per_turn_weight: float = 1.0
+    effective_task_cost_usd: float | None = None
 
     def to_hook_response(self) -> dict[str, Any]:
         """Convert this explanation into the Antigravity PreToolUse JSON response."""
@@ -316,6 +377,11 @@ class RouteExplanation:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the full explanation payload for JSON CLI output and inspection."""
+        cost_comp = (
+            compare_effective_task_costs(self.effective_model)
+            if self.effective_model
+            else None
+        )
         return {
             "decision": self.decision,
             "rule_id": self.rule_id,
@@ -330,8 +396,12 @@ class RouteExplanation:
             "gemini_quota": self.gemini_quota,
             "carbon_neon_exclusive": self.carbon_neon_exclusive,
             "preset": self.preset,
+            "optimization_objective": self.optimization_objective,
             "config_sources": list(self.config_sources),
             "config_warnings": list(self.config_warnings),
+            "tokens_per_turn_weight": self.tokens_per_turn_weight,
+            "effective_task_cost_usd": self.effective_task_cost_usd,
+            "effective_cost_comparison": cost_comp,
             "hook_response": self.to_hook_response(),
         }
 
@@ -475,6 +545,273 @@ def is_substantive_builder_task(name: str, brief: str, cfg: RouterConfig | None 
     )
 
 
+def is_short_trivial_task(name: str, brief: str, cfg: RouterConfig | None = None) -> bool:
+    """Detect trivial single-file briefs that should step down from builder_xhigh to builder_high."""
+    conf = cfg or RouterConfig.default()
+    max_chars = conf.thresholds.short_task_max_brief_chars
+    clean_brief = (brief or "").strip()
+    if max_chars <= 0 or not clean_brief or len(clean_brief) > max_chars:
+        return False
+    tags = extract_worker_tags(name, brief)
+    if tags & (
+        _NEON_EXPLICIT_TAGS
+        | _ARCHITECT_ROLE_TAGS
+        | _ARCHITECT_BUILD_TAGS
+        | _CROSS_AUDIT_TAGS
+        | _FORENSIC_TAGS
+    ):
+        return False
+    if is_neon_xhigh_task(name, brief, conf):
+        return False
+    stripped_brief = strip_code_spans(clean_brief)
+    b_low = f"{name}\n{stripped_brief}".lower()
+    scrubbed_low = f"{name}\n{scrub_negated_coding_markers(stripped_brief)}".lower()
+    if (
+        any(k in b_low for k in conf.core_code_build_keywords)
+        or _has_substantive_loop_marker(scrubbed_low, conf)
+        or any(k in b_low for k in conf.carbon_spec_research_audit_keywords)
+        or any(m in b_low for m in _MULTI_SCOPE_MARKERS)
+    ):
+        return False
+    distinct_files = {m.group(0).lower() for m in _BRIEF_FILE_PATH_RE.finditer(clean_brief)}
+    if len(distinct_files) > 1:
+        return False
+    return bool(any(marker in b_low for marker in _TRIVIAL_SHORT_TASK_MARKERS))
+
+
+def _verbosity_adjusted_sub_floor(conf: RouterConfig, base_sub_floor: float) -> float:
+    """Adjust Tier B Builder XHigh floor upward when tokens_per_turn weights penalize builder_xhigh."""
+    if not conf.tokens_per_turn:
+        return base_sub_floor
+    xhigh_w = conf.token_weight("builder_xhigh")
+    high_w = max(0.05, conf.token_weight("builder_high"))
+    ratio = xhigh_w / high_w
+    if ratio <= 1.0:
+        return base_sub_floor
+    scaled = max(base_sub_floor * ratio, 0.15 * ratio) if base_sub_floor > 0.0 else 0.0
+    return min(0.95, scaled)
+
+
+def _pool_allows_hydrogen_xhigh(conf: RouterConfig) -> bool:
+    """Return True when any configured model slot explicitly uses a hydrogen-xhigh tier."""
+    m = conf.models
+    return any(
+        "hydrogen-xhigh" in slot.lower() or "hydrogen (xhigh)" in slot.lower()
+        for slot in (
+            m.failover_builder_xhigh,
+            m.failover_builder_high,
+            m.builder_xhigh,
+            m.builder_high,
+            m.failover_grunt_high,
+            m.failover_grunt_low,
+            m.grunt_high,
+            m.grunt_low,
+        )
+    )
+
+
+def _api_cost_scout_target(
+    conf: RouterConfig,
+    *,
+    claude_exhausted: bool,
+    gem_rem: float = 1.0,
+) -> str:
+    """Select an economy/low-tier model for [scout] under the api_cost objective."""
+    fo_high = conf.models.failover_builder_high
+    if (
+        fo_high
+        and model_family(fo_high) != "claude"
+        and (claude_exhausted or gem_rem >= conf.thresholds.gemini_min_fallback_quota)
+    ):
+        return fo_high
+    if not claude_exhausted:
+        if conf.models.grunt_high.lower() != conf.models.builder_xhigh.lower():
+            return conf.models.grunt_high
+        return conf.models.grunt_low
+    return conf.models.failover_grunt_high
+
+
+def _effective_builder_slot(
+    conf: RouterConfig,
+    *,
+    tier: str,
+    claude_exhausted: bool,
+) -> tuple[str, bool]:
+    """Return (effective_model, did_claude_failover) for builder_xhigh or builder_high."""
+    primary = conf.models.builder_xhigh if tier == "xhigh" else conf.models.builder_high
+    if claude_exhausted and model_family(primary) == "claude":
+        failover = (
+            conf.models.failover_builder_xhigh
+            if tier == "xhigh"
+            else conf.models.failover_builder_high
+        )
+        if failover and model_family(failover) != "claude":
+            return failover, True
+    return primary, False
+
+
+def _trivial_stepdown_target(conf: RouterConfig, claude_exhausted: bool = False) -> str:
+    """Return the lower-cost model for trivial single-file tasks under the active preset."""
+    if conf.models.builder_high.lower() != conf.models.builder_xhigh.lower():
+        target = conf.models.builder_high
+    elif conf.optimization_objective == "api_cost":
+        target = conf.models.failover_grunt_high if claude_exhausted else conf.models.grunt_high
+    else:
+        target = conf.models.builder_high
+    if claude_exhausted and model_family(target) == "claude":
+        failover = conf.models.failover_builder_high
+        if failover and model_family(failover) != "claude":
+            return failover
+    return target
+
+
+def _opus_specifically_exhausted(
+    worker_tags: set[str],
+    turn_flags: set[str],
+    conf: RouterConfig,
+    opus_quota_override: float | None = None,
+) -> bool:
+    """Return True when Opus specifically is exhausted (while Claude Sonnet may remain healthy)."""
+    if (worker_tags | turn_flags) & OPUS_EXHAUSTED_FLAGS:
+        return True
+    if opus_quota_override is not None:
+        return float(opus_quota_override) <= conf.thresholds.claude_exhausted_threshold
+    env_opus = os.environ.get("EUTECTIC_OPUS_QUOTA", "").strip()
+    if env_opus:
+        try:
+            return float(env_opus) <= conf.thresholds.claude_exhausted_threshold
+        except ValueError:
+            pass
+    return False
+
+
+def _select_cross_audit_target(
+    conf: RouterConfig,
+    claude_exhausted: bool,
+    opus_exhausted: bool = False,
+) -> tuple[str, str, str]:
+    """Select a symmetric cross-family [cross-audit]/[triad-audit] auditor enforcing Family(Builder) != Family(Auditor)."""
+    eff_builder_xhigh, builder_failed_over = _effective_builder_slot(
+        conf, tier="xhigh", claude_exhausted=claude_exhausted
+    )
+    eff_builder_high, _ = _effective_builder_slot(
+        conf, tier="high", claude_exhausted=claude_exhausted
+    )
+    builder_models = {
+        eff_builder_xhigh.lower(),
+        eff_builder_high.lower(),
+    }
+    builder_fam = model_family(eff_builder_xhigh)
+    arch_fam = model_family(conf.models.architect)
+    forensic_fam = model_family(conf.models.forensic)
+    grunt_high_fam = model_family(conf.models.grunt_high)
+
+    if conf.optimization_objective == "api_cost":
+        for non_frontier_auditor in ("gemini-4-neon-high", "gemini-4-neon-xhigh"):
+            if non_frontier_auditor in builder_models:
+                continue
+            aud_fam = model_family(non_frontier_auditor)
+            if claude_exhausted and aud_fam == "claude":
+                continue
+            if builder_fam != aud_fam:
+                return (
+                    non_frontier_auditor,
+                    "cross_audit.non_frontier",
+                    (
+                        f"Explicit [cross-audit]/[triad-audit] header routed to non-frontier "
+                        f"cross-family {aud_fam} reviewer ({non_frontier_auditor}) under api_cost "
+                        f"objective for {builder_fam} Builder (0% frontier audit tokens; "
+                        "Family(Builder) != Family(Auditor))."
+                    ),
+                )
+            if builder_failed_over or claude_exhausted:
+                return (
+                    non_frontier_auditor,
+                    "cross_audit.dyad_fallback",
+                    (
+                        f"Claude pool exhausted and Builder failed over to {eff_builder_xhigh}; "
+                        f"[cross-audit]/[triad-audit] routed to distinct non-frontier reviewer "
+                        f"{non_frontier_auditor} (0% frontier audit tokens; Builder != Auditor)."
+                    ),
+                )
+        if (
+            not claude_exhausted
+            and builder_fam != "claude"
+            and "claude-sonnet-5-5-high" not in builder_models
+        ):
+            return (
+                "claude-sonnet-5-5-high",
+                "cross_audit.non_frontier",
+                (
+                    "Explicit [cross-audit]/[triad-audit] header routed to non-frontier "
+                    "cross-family claude reviewer (claude-sonnet-5-5-high) under api_cost "
+                    f"objective for {builder_fam} Builder (Family(Builder) != Family(Auditor))."
+                ),
+            )
+
+    if (
+        builder_fam == "claude"
+        and arch_fam != "claude"
+        and conf.models.architect.lower() not in builder_models
+    ):
+        return (
+            conf.models.architect,
+            "cross_audit.architect",
+            (
+                f"Explicit [cross-audit]/[triad-audit] header routed to cross-family "
+                f"{arch_fam} Architect ({conf.models.architect}) for {builder_fam} Builder "
+                "(Family(Builder) != Family(Auditor))."
+            ),
+        )
+
+    if not claude_exhausted:
+        if (
+            opus_exhausted
+            and grunt_high_fam != builder_fam
+            and conf.models.grunt_high.lower() not in builder_models
+        ):
+            return (
+                conf.models.grunt_high,
+                "cross_audit.sonnet_fallback",
+                (
+                    f"Opus pool exhausted while {grunt_high_fam} pool is healthy; "
+                    f"[cross-audit]/[triad-audit] fell back to cross-family {conf.models.grunt_high} "
+                    "(Family(Builder) != Family(Auditor))."
+                ),
+            )
+        if (forensic_fam != builder_fam or arch_fam == builder_fam) and (
+            conf.models.forensic.lower() not in builder_models
+        ):
+            return (
+                conf.models.forensic,
+                "cross_audit.forensic",
+                "Explicit [cross-audit]/[triad-audit] header routed to Forensic third-family reviewer.",
+            )
+
+    if (
+        builder_failed_over
+        and conf.models.architect.lower() in builder_models
+        and arch_fam == "gemini"
+    ):
+        alt_auditor = "gemini-4-neon-xhigh"
+        if alt_auditor not in builder_models:
+            return (
+                alt_auditor,
+                "cross_audit.dyad_fallback",
+                (
+                    f"Claude pool exhausted and Builder failed over to {eff_builder_xhigh}; "
+                    f"[cross-audit]/[triad-audit] routed to distinct non-Claude reviewer "
+                    f"{alt_auditor} (Builder != Auditor)."
+                ),
+            )
+
+    return (
+        conf.models.architect,
+        "cross_audit.dyad_fallback",
+        "Primary/forensic pool exhausted; [cross-audit]/[triad-audit] failed over to Architect dyad reviewer (Builder != Auditor).",
+    )
+
+
 def _select_neon_tier(
     name: str,
     brief: str,
@@ -482,23 +819,40 @@ def _select_neon_tier(
     gem_rem: float,
     spec_floor: float | None = None,
     sub_floor: float | None = None,
+    *,
+    claude_exhausted: bool = False,
 ) -> str:
-    """Select Builder XHigh vs Builder High by task reasoning elasticity and remaining quota."""
+    """Select Builder XHigh vs Builder High by task reasoning elasticity, verbosity weight, and quota."""
     th = conf.thresholds
     eff_spec = th.gemini_healthy_specialist_quota if spec_floor is None else spec_floor
-    eff_sub = th.gemini_neon_xhigh_floor if sub_floor is None else sub_floor
+    raw_sub = th.gemini_neon_xhigh_floor if sub_floor is None else sub_floor
+    eff_sub = _verbosity_adjusted_sub_floor(conf, raw_sub)
+    eff_xhigh, _ = _effective_builder_slot(conf, tier="xhigh", claude_exhausted=claude_exhausted)
+    eff_high, _ = _effective_builder_slot(conf, tier="high", claude_exhausted=claude_exhausted)
     tags = extract_worker_tags(name, brief)
     if (
         tags & (_NEON_HIGH_TAGS | SCOUT_TAGS | QUARANTINED_SCOUT_TAGS | {"[grunt]", "[grunt-low]"})
     ) and not (tags & _NEON_UPGRADE_TAGS):
-        return conf.models.builder_high
+        if (tags & _NEON_HIGH_TAGS) and is_short_trivial_task(name, brief, conf):
+            return _trivial_stepdown_target(conf, claude_exhausted=claude_exhausted)
+        if (tags & SCOUT_TAGS) and conf.optimization_objective == "api_cost":
+            return _api_cost_scout_target(conf, claude_exhausted=claude_exhausted, gem_rem=gem_rem)
+        return eff_high
     if _is_plumbing_for_builder(name, brief, conf) and not (tags & _EXCL_NON_GRUNT_TAGS):
-        return conf.models.builder_high
-    if is_neon_xhigh_task(name, brief, conf) and gem_rem >= eff_spec:
-        return conf.models.builder_xhigh
-    if is_substantive_builder_task(name, brief, conf) and gem_rem >= eff_sub:
-        return conf.models.builder_xhigh
-    return conf.models.builder_high
+        return eff_high
+    if is_short_trivial_task(name, brief, conf):
+        return _trivial_stepdown_target(conf, claude_exhausted=claude_exhausted)
+    builder_ok_spec = gem_rem >= eff_spec or (
+        model_family(conf.models.builder_xhigh) == "claude" and not claude_exhausted
+    )
+    builder_ok_sub = gem_rem >= eff_sub or (
+        model_family(conf.models.builder_xhigh) == "claude" and not claude_exhausted
+    )
+    if is_neon_xhigh_task(name, brief, conf) and builder_ok_spec:
+        return eff_xhigh
+    if is_substantive_builder_task(name, brief, conf) and builder_ok_sub:
+        return eff_xhigh
+    return eff_high
 
 
 def neon_builder_model(
@@ -515,7 +869,11 @@ def neon_builder_model(
     conf = cfg or RouterConfig.default()
     th = conf.thresholds
     gem_rem = gemini_remaining_fraction(override=gemini_quota_override, now=now)
-    if gem_rem < th.gemini_min_fallback_quota and not claude_exhausted:
+    if (
+        model_family(conf.models.builder_xhigh) != "claude"
+        and gem_rem < th.gemini_min_fallback_quota
+        and not claude_exhausted
+    ):
         return conf.models.grunt_high
     spec_floor, sub_floor = effective_builder_xhigh_floors(
         conf,
@@ -531,6 +889,7 @@ def neon_builder_model(
         gem_rem,
         spec_floor=spec_floor,
         sub_floor=sub_floor,
+        claude_exhausted=claude_exhausted,
     )
 
 
@@ -542,6 +901,8 @@ def neon_strict_gemini_model(
     gemini_reset_ts_override: float | None = None,
     now: float | None = None,
     gemini_window_seconds_override: float | None = None,
+    *,
+    claude_exhausted: bool = False,
 ) -> str:
     """Select Builder tier without overflowing to Grunt/Failover (for [carbon-neon] exclusivity)."""
     conf = cfg or RouterConfig.default()
@@ -560,6 +921,7 @@ def neon_strict_gemini_model(
         gem_rem,
         spec_floor=spec_floor,
         sub_floor=sub_floor,
+        claude_exhausted=claude_exhausted,
     )
 
 
@@ -573,8 +935,13 @@ def _prose_cap_overflow_model(
     gemini_reset_ts_override: float | None = None,
     now: float | None = None,
     gemini_window_seconds_override: float | None = None,
+    req_lower: str = "",
 ) -> str:
     """Select overflow model when consecutive Architect prose-audit cap is reached."""
+    tags = extract_worker_tags(name, brief)
+    if _is_post_build_diff_audit(name, brief, tags, req_lower, conf):
+        # Preserve Builder != Auditor asymmetry: never overflow clean-room diff/cross audits to Builder.
+        return conf.models.architect
     if (
         not carbon_neon_only
         and not claude_exhausted
@@ -726,7 +1093,10 @@ def is_clean_room_audit_dispatch(
     if worker_tags & _CROSS_AUDIT_TAGS:
         return True
     clean_low = f"{w_name}\n{strip_code_spans(brief)}".lower()
-    has_audit_intent = any(tok in clean_low for tok in ("audit", "review", "git diff", "diff check"))
+    has_audit_intent = any(
+        tok in clean_low
+        for tok in ("audit", "review", "git diff", "diff check", "clean-room", "re-verif")
+    )
     if not has_audit_intent:
         return False
     audit_model_aliases = _carbon_aliases(conf) | {
@@ -822,6 +1192,31 @@ def is_spec_only_audit_dispatch(
     return bool(nm and _SPEC_AUDIT_NAME_RE.search(nm))
 
 
+def _is_post_build_diff_audit(
+    w_name: str,
+    brief: str,
+    worker_tags: set[str],
+    req_lower: str,
+    conf: RouterConfig,
+) -> bool:
+    """Return True for explicit [cross-audit]/[triad-audit] or Stage 4 clean-room diff/implementation audits."""
+    if (worker_tags & _CROSS_AUDIT_TAGS) and is_carbon_authorized_role(w_name, brief, conf):
+        return True
+    if not is_clean_room_audit_dispatch(w_name, brief, worker_tags, req_lower, conf):
+        return False
+    if is_spec_only_audit_dispatch(w_name, brief, worker_tags, req_lower, conf):
+        return False
+    scrubbed = f"{w_name}\n{_scrub_negated_edit_clauses(brief)}"
+    return bool(
+        _AUDIT_PACKET_FLAG_RE.search(scrubbed)
+        or _GIT_DIFF_AUDIT_RE.search(scrubbed)
+        or _POST_BUILD_TEST_STATUS_RE.search(scrubbed)
+        or _POST_BUILD_IMPL_AUDIT_RE.search(scrubbed)
+        or _DIRECT_CODE_OBJECT_AUDIT_RE.search(scrubbed)
+        or _POST_BUILD_STAGE4_OR_CODE_AUDIT_RE.search(scrubbed)
+    )
+
+
 def classify_alloy_worker(
     name: str,
     brief: str,
@@ -832,6 +1227,8 @@ def classify_alloy_worker(
     gemini_reset_ts_override: float | None = None,
     now: float | None = None,
     gemini_window_seconds_override: float | None = None,
+    *,
+    opus_exhausted: bool = False,
 ) -> str:
     """Route omitted/default workers under the Model Alloy cognitive-asymmetry stack."""
     conf = cfg or RouterConfig.default()
@@ -843,10 +1240,12 @@ def classify_alloy_worker(
     if is_grunt_task(name, brief, conf) and not (tags & _NON_GRUNT_TAGS):
         return grunt_model(name, brief, claude_exhausted, conf)
     if (tags & _CROSS_AUDIT_TAGS) and is_carbon_authorized_role(name, brief, conf):
-        if not claude_exhausted:
-            return conf.models.forensic
-        if gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override, now=now):
-            return conf.models.architect
+        cross_target, _, _ = _select_cross_audit_target(
+            conf,
+            claude_exhausted=claude_exhausted,
+            opus_exhausted=opus_exhausted or bool(tags & OPUS_EXHAUSTED_FLAGS),
+        )
+        return cross_target
     if (
         (tags & _ARCHITECT_ROLE_TAGS)
         and is_carbon_authorized_role(name, brief, conf)
@@ -887,6 +1286,8 @@ def _resolve_grunt_overwrite(
     """Return None when requested grunt model is allowed as-is, else target_grunt overwrite."""
     if req_lower == target_grunt.lower():
         return None
+    if cfg.optimization_objective == "api_cost":
+        return target_grunt
     if not strict_low:
         sonnet_family = {
             cfg.models.grunt_low.lower(),
@@ -935,14 +1336,14 @@ def _gemini_tier_rank(model_lower: str, conf: RouterConfig) -> int | None:
     if not model_lower:
         return None
     if model_lower in _carbon_aliases(conf) or "carbon" in model_lower:
-        return 4
+        return 5
     neon_xhigh_aliases = {
         conf.models.builder_xhigh.lower(),
         "gemini-4-neon-xhigh",
         "gemini 4 neon (xhigh)",
     }
     if model_lower in neon_xhigh_aliases or "neon-xhigh" in model_lower:
-        return 3
+        return 4
     neon_high_aliases = {
         conf.models.builder_high.lower(),
         "gemini-4-neon-high",
@@ -951,6 +1352,8 @@ def _gemini_tier_rank(model_lower: str, conf: RouterConfig) -> int | None:
         "gemini-pro-orchestrator-neon",
     }
     if model_lower in neon_high_aliases or "neon-high" in model_lower:
+        return 3
+    if "hydrogen-xhigh" in model_lower or "hydrogen (xhigh)" in model_lower:
         return 2
     low_targets = {
         conf.models.grunt_low.lower(),
@@ -997,6 +1400,7 @@ def _evaluate_swarm_route(
     roster_entry: dict[str, Any] | None = None,
     *,
     gpt_quota_override: float | None = None,
+    opus_quota_override: float | None = None,
     consecutive_spec_rounds: int = 0,
     gemini_window_seconds_override: float | None = None,
 ) -> RouteExplanation:
@@ -1014,15 +1418,22 @@ def _evaluate_swarm_route(
         now=now,
         roster_entry=roster_entry,
         gpt_quota_override=gpt_quota_override,
+        opus_quota_override=opus_quota_override,
         consecutive_spec_rounds=consecutive_spec_rounds,
         gemini_window_seconds_override=gemini_window_seconds_override,
     )
     action = str(args.get("action") or "").strip().lower()
     stored_role = str((roster_entry or {}).get("role_class") or "")
+    is_claude_failover_rule = (
+        exp.claude_exhausted
+        and exp.rule_id in ("builder.claude_failover_xhigh", "builder.claude_failover_high")
+        and not (set(exp.worker_tags) & (_CROSS_AUDIT_TAGS | _ARCHITECT_ROLE_TAGS))
+    )
     if (
         action == "model"
         and exp.decision == "allow"
         and exp.rule_id != "turn_flag.allow_gemini"
+        and not is_claude_failover_rule
         and stored_role in ("tier_a", "tier_b", "tier_c", "grunt")
         and not (set(exp.worker_tags) & _ARCHITECT_BUILD_TAGS)
     ):
@@ -1049,9 +1460,49 @@ def _evaluate_swarm_route(
                 gemini_quota=exp.gemini_quota,
                 carbon_neon_exclusive=exp.carbon_neon_exclusive,
                 preset=exp.preset,
+                optimization_objective=exp.optimization_objective,
                 config_sources=exp.config_sources,
                 config_warnings=exp.config_warnings,
             )
+    if (
+        action == "model"
+        and exp.decision == "allow"
+        and exp.claude_exhausted
+        and exp.requested_model
+        and model_family(exp.requested_model) != "claude"
+        and model_family(exp.effective_model) == "claude"
+    ):
+        return RouteExplanation(
+            decision="allow",
+            rule_id="swarm.model_stepdown",
+            reason=(
+                f"Claude pool exhausted; preserved non-Claude model switch to "
+                f"{exp.requested_model} instead of rewriting back to {exp.effective_model}."
+            ),
+            requested_model=exp.requested_model,
+            effective_model=exp.requested_model,
+            overwrite_model=None,
+            worker_name=exp.worker_name,
+            worker_tags=exp.worker_tags,
+            turn_flags=exp.turn_flags,
+            claude_exhausted=True,
+            gemini_quota=exp.gemini_quota,
+            carbon_neon_exclusive=exp.carbon_neon_exclusive,
+            preset=exp.preset,
+            optimization_objective=exp.optimization_objective,
+            config_sources=exp.config_sources,
+            config_warnings=exp.config_warnings,
+            tokens_per_turn_weight=conf.token_weight(exp.requested_model),
+            effective_task_cost_usd=(
+                effective_task_cost_usd(
+                    exp.requested_model,
+                    profiles=conf.efficiency_profiles_map()
+                    if conf.model_efficiency_profiles
+                    else None,
+                )
+                or None
+            ),
+        )
     return exp
 
 
@@ -1068,6 +1519,7 @@ def _evaluate_swarm_route_core(
     roster_entry: dict[str, Any] | None = None,
     *,
     gpt_quota_override: float | None = None,
+    opus_quota_override: float | None = None,
     consecutive_spec_rounds: int = 0,
     gemini_window_seconds_override: float | None = None,
 ) -> RouteExplanation:
@@ -1083,13 +1535,15 @@ def _evaluate_swarm_route_core(
     worker_tags = extract_worker_tags(w_name, brief)
     turn_flags = extract_turn_flags(last_input)
     gem_rem = gemini_remaining_fraction(override=gemini_quota_override, now=now)
-    spec_floor, sub_floor = effective_builder_xhigh_floors(
+    spec_floor, raw_sub_floor = effective_builder_xhigh_floors(
         conf,
         gemini_quota_override=gemini_quota_override,
         gemini_reset_ts_override=gemini_reset_ts_override,
         gemini_window_seconds_override=gemini_window_seconds_override,
         now=now,
     )
+    sub_floor = _verbosity_adjusted_sub_floor(conf, raw_sub_floor)
+    eff_profiles = conf.efficiency_profiles_map() if conf.model_efficiency_profiles else None
 
     def _make(
         rule_id: str,
@@ -1105,6 +1559,10 @@ def _evaluate_swarm_route_core(
             if decision != "allow" and effective_model is None
             else (effective_model if effective_model is not None else (overwrite_model or req_model))
         )
+        tpt_weight = conf.token_weight(eff) if eff else 1.0
+        eff_cost = effective_task_cost_usd(eff, profiles=eff_profiles) if eff else None
+        if eff_cost == 0.0:
+            eff_cost = None
         return RouteExplanation(
             decision=decision,
             rule_id=rule_id,
@@ -1119,8 +1577,11 @@ def _evaluate_swarm_route_core(
             gemini_quota=gem_rem,
             carbon_neon_exclusive=exclusive_state,
             preset=conf.preset,
+            optimization_objective=conf.optimization_objective,
             config_sources=conf.sources,
             config_warnings=conf.config_warnings,
+            tokens_per_turn_weight=tpt_weight,
+            effective_task_cost_usd=eff_cost,
         )
 
     if turn_flags & BYPASS_TURN_FLAGS:
@@ -1184,6 +1645,38 @@ def _evaluate_swarm_route_core(
             or bool(turn_flags & EXHAUSTED_FLAGS)
         )
         stored_brief = str((roster_entry or {}).get("brief") or "")
+        stored_eff = str((roster_entry or {}).get("effective_model") or "").strip().lower()
+        eff_sw_xhigh, sw_xhigh_failed_over = _effective_builder_slot(
+            conf, tier="xhigh", claude_exhausted=exhausted_sw
+        )
+        eff_sw_high, sw_high_failed_over = _effective_builder_slot(
+            conf, tier="high", claude_exhausted=exhausted_sw
+        )
+
+        # Emergency 429 failover switch of a Claude builder onto failover_builder_xhigh
+        eff_sw_xhigh_aliases = {eff_sw_xhigh.lower()}
+        if eff_sw_xhigh.lower() == "gemini-4-hydrogen-xhigh":
+            eff_sw_xhigh_aliases.add("gemini 4 hydrogen (xhigh)")
+        if (
+            exhausted_sw
+            and sw_xhigh_failed_over
+            and stored_role in ("tier_a", "tier_b", "tier_c", "grunt", "")
+            and (model_family(stored_eff) == "claude" or not stored_eff)
+            and req_lower in eff_sw_xhigh_aliases
+            and not (worker_tags & (_CROSS_AUDIT_TAGS | _ARCHITECT_ROLE_TAGS))
+            and not is_clean_room_audit_dispatch(w_name, brief, worker_tags, req_lower, conf)
+        ):
+            return _make(
+                "builder.claude_failover_xhigh",
+                (
+                    f"Claude pool exhausted; preserved emergency Builder XHigh failover switch "
+                    f"to {eff_sw_xhigh}."
+                ),
+                overwrite_model=None,
+                effective_model=eff_sw_xhigh,
+                exhausted_state=True,
+                exclusive_state=any_exclusivity,
+            )
 
         # Rule A: Anti-self-grading block on in-place Builder/Grunt -> Auditor switch
         if (
@@ -1234,8 +1727,65 @@ def _evaluate_swarm_route_core(
             )
             any_exclusivity = carbon_neon_only or code_scoped_only
         else:
-            # Rule C: Mid-flight escalation to builder_xhigh
-            if req_lower in neon_xhigh_aliases:
+            # Rule C: Mid-flight escalation to builder_xhigh (or failover_builder_xhigh during exhaustion)
+            if req_lower in neon_xhigh_aliases or (
+                exhausted_sw and sw_xhigh_failed_over and req_lower in eff_sw_xhigh_aliases
+            ):
+                if exhausted_sw and sw_xhigh_failed_over:
+                    if model_family(req_model) != "claude":
+                        if gem_rem >= spec_floor:
+                            return _make(
+                                "swarm.model_escalation",
+                                (
+                                    f"Claude pool exhausted; preserved explicit non-Claude switch "
+                                    f"to {req_model} (gem_rem={gem_rem:.2f} >= {spec_floor:.2f})."
+                                ),
+                                overwrite_model=None,
+                                effective_model=req_model,
+                                exhausted_state=True,
+                                exclusive_state=any_exclusivity,
+                            )
+                        if gem_rem >= conf.thresholds.gemini_min_fallback_quota:
+                            overwrite = (
+                                None
+                                if req_lower == eff_sw_high.lower()
+                                else eff_sw_high
+                            )
+                            return _make(
+                                "builder.claude_failover_high",
+                                (
+                                    f"Claude pool exhausted; stepped down mid-flight Builder XHigh "
+                                    f"switch to {eff_sw_high} under low specialist headroom."
+                                ),
+                                overwrite_model=overwrite,
+                                effective_model=eff_sw_high,
+                                exhausted_state=True,
+                                exclusive_state=any_exclusivity,
+                            )
+                    elif gem_rem >= spec_floor:
+                        return _make(
+                            "builder.claude_failover_xhigh",
+                            (
+                                f"Claude pool exhausted; failed over Builder XHigh switch from "
+                                f"{req_model} to {eff_sw_xhigh}."
+                            ),
+                            overwrite_model=eff_sw_xhigh,
+                            effective_model=eff_sw_xhigh,
+                            exhausted_state=True,
+                            exclusive_state=any_exclusivity,
+                        )
+                    elif gem_rem >= conf.thresholds.gemini_min_fallback_quota:
+                        return _make(
+                            "builder.claude_failover_high",
+                            (
+                                f"Claude pool exhausted; failed over Builder XHigh switch from "
+                                f"{req_model} to {eff_sw_high} under low specialist headroom."
+                            ),
+                            overwrite_model=eff_sw_high,
+                            effective_model=eff_sw_high,
+                            exhausted_state=True,
+                            exclusive_state=any_exclusivity,
+                        )
                 if gem_rem >= spec_floor:
                     overwrite = (
                         None
@@ -1281,7 +1831,6 @@ def _evaluate_swarm_route_core(
                     )
 
             # Warm prefix-cache hysteresis veto on downward Gemini 4 model switches
-            stored_eff = str((roster_entry or {}).get("effective_model") or "").strip().lower()
             hyst_bytes = conf.thresholds.cache_hysteresis_transcript_bytes
             if (
                 hyst_bytes > 0
@@ -1313,6 +1862,30 @@ def _evaluate_swarm_route_core(
                 or any_exclusivity
                 or exhausted_sw
             ):
+                if exhausted_sw and sw_high_failed_over:
+                    if model_family(req_model) != "claude":
+                        return _make(
+                            "swarm.model_stepdown",
+                            (
+                                f"Claude pool exhausted; preserved explicit non-Claude switch "
+                                f"to {req_model} instead of rewriting to {conf.models.builder_high}."
+                            ),
+                            overwrite_model=None,
+                            effective_model=req_model,
+                            exhausted_state=True,
+                            exclusive_state=any_exclusivity,
+                        )
+                    return _make(
+                        "builder.claude_failover_high",
+                        (
+                            f"Claude pool exhausted; failed over Builder High switch from "
+                            f"{req_model} to {eff_sw_high}."
+                        ),
+                        overwrite_model=eff_sw_high,
+                        effective_model=eff_sw_high,
+                        exhausted_state=True,
+                        exclusive_state=any_exclusivity,
+                    )
                 overwrite = (
                     None
                     if req_lower == conf.models.builder_high.lower()
@@ -1474,6 +2047,7 @@ def _evaluate_swarm_route_core(
     prose_cap = conf.thresholds.max_prose_audit_rounds
     prose_cap_reached = prose_cap > 0 and consecutive_prose_rounds >= prose_cap
     is_build_override = bool(worker_tags & _ARCHITECT_BUILD_TAGS)
+    is_cross_audit = bool(worker_tags & _CROSS_AUDIT_TAGS)
     is_quarantined_scout = bool(worker_tags & QUARANTINED_SCOUT_TAGS) and not bool(
         worker_tags & _NEON_UPGRADE_TAGS
     )
@@ -1515,6 +2089,77 @@ def _evaluate_swarm_route_core(
         )
 
     if any_exclusivity:
+        excl_builder_is_claude = (
+            model_family(conf.models.builder_xhigh) == "claude"
+            or model_family(conf.models.builder_high) == "claude"
+        )
+        exhausted_excl = excl_builder_is_claude and (
+            claude_pool_exhausted(
+                transcript_path=transcript_path,
+                now=now,
+                cfg=conf,
+                claude_quota_override=claude_quota_override,
+            )
+            or bool(worker_tags & EXHAUSTED_FLAGS)
+            or bool(turn_flags & EXHAUSTED_FLAGS)
+        )
+        eff_excl_xhigh, excl_xhigh_fo = _effective_builder_slot(
+            conf, tier="xhigh", claude_exhausted=exhausted_excl
+        )
+        eff_excl_high, excl_high_fo = _effective_builder_slot(
+            conf, tier="high", claude_exhausted=exhausted_excl
+        )
+        if is_cross_audit and not is_quarantined_scout and is_carbon_authorized_role(w_name, brief, conf):
+            if conf.optimization_objective == "api_cost":
+                cross_target_ex, cross_rule_ex, cross_reason_ex = _select_cross_audit_target(
+                    conf,
+                    claude_exhausted=exhausted_excl,
+                )
+                overwrite = None if req_lower == cross_target_ex.lower() else cross_target_ex
+                return _make(
+                    cross_rule_ex,
+                    cross_reason_ex,
+                    overwrite_model=overwrite,
+                    effective_model=cross_target_ex,
+                    exhausted_state=exhausted_excl,
+                    exclusive_state=True,
+                )
+            if (
+                excl_xhigh_fo
+                and conf.models.architect.lower() in {eff_excl_xhigh.lower(), eff_excl_high.lower()}
+                and model_family(conf.models.architect) == "gemini"
+            ):
+                alt_ca = "gemini-4-neon-xhigh"
+                overwrite = None if req_lower == alt_ca else alt_ca
+                return _make(
+                    "cross_audit.dyad_fallback",
+                    (
+                        f"[carbon-neon] exclusivity with exhausted Claude Builder ({eff_excl_xhigh}): "
+                        f"[cross-audit]/[triad-audit] routed to {alt_ca} to preserve Builder != Auditor."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=alt_ca,
+                    exhausted_state=True,
+                    exclusive_state=True,
+                )
+            overwrite = None if is_explicit_carbon else conf.models.architect
+            return _make(
+                "exclusivity.carbon",
+                "[carbon-neon] exclusivity: [cross-audit]/[triad-audit] locked to Architect to preserve Builder != Auditor.",
+                overwrite_model=overwrite,
+                effective_model=conf.models.architect,
+                exhausted_state=exhausted_excl,
+                exclusive_state=True,
+            )
+        is_forensic_clean_audit = (
+            not is_quarantined_scout
+            and (
+                ("opus" in req_lower)
+                or (req_lower == conf.models.forensic.lower())
+                or bool(worker_tags & _FORENSIC_TAGS)
+            )
+            and is_clean_room_audit_dispatch(w_name, brief, worker_tags, req_lower, conf)
+        )
         wants_carbon = not is_quarantined_scout and (
             is_build_override
             or (is_explicit_carbon and is_carbon_authorized_role(w_name, brief, conf))
@@ -1522,14 +2167,18 @@ def _evaluate_swarm_route_core(
                 bool(worker_tags & (_ARCHITECT_ROLE_TAGS | _CROSS_AUDIT_TAGS))
                 and is_carbon_authorized_role(w_name, brief, conf)
             )
+            or is_forensic_clean_audit
         )
-        if wants_carbon and gemini_headroom_ok(
-            conf,
-            conf.thresholds.gemini_min_fallback_quota,
-            gemini_quota_override=gemini_quota_override,
-            now=now,
+        if wants_carbon and (
+            gemini_headroom_ok(
+                conf,
+                conf.thresholds.gemini_min_fallback_quota,
+                gemini_quota_override=gemini_quota_override,
+                now=now,
+            )
+            or _is_post_build_diff_audit(w_name, brief, worker_tags, req_lower, conf)
         ):
-            if prose_cap_reached and not is_build_override:
+            if prose_cap_reached and not is_build_override and not is_cross_audit:
                 target_overflow = _prose_cap_overflow_model(
                     w_name,
                     brief,
@@ -1540,18 +2189,20 @@ def _evaluate_swarm_route_core(
                     gemini_reset_ts_override=gemini_reset_ts_override,
                     now=now,
                     gemini_window_seconds_override=gemini_window_seconds_override,
+                    req_lower=req_lower,
                 )
-                overwrite = None if req_lower == target_overflow.lower() else target_overflow
-                return _make(
-                    "carbon.prose_audit_cap_redirect",
-                    (
-                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                        f"without an intervening Builder spawn; redirected to {target_overflow}."
-                    ),
-                    overwrite_model=overwrite,
-                    effective_model=target_overflow,
-                    exclusive_state=True,
-                )
+                if target_overflow.lower() != conf.models.architect.lower():
+                    overwrite = None if req_lower == target_overflow.lower() else target_overflow
+                    return _make(
+                        "carbon.prose_audit_cap_redirect",
+                        (
+                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                            f"without an intervening Builder spawn; redirected to {target_overflow}."
+                        ),
+                        overwrite_model=overwrite,
+                        effective_model=target_overflow,
+                        exclusive_state=True,
+                    )
             if is_explicit_carbon:
                 return _make(
                     "exclusivity.carbon",
@@ -1575,6 +2226,7 @@ def _evaluate_swarm_route_core(
             gemini_reset_ts_override=gemini_reset_ts_override,
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
+            claude_exhausted=exhausted_excl,
         )
         demoted_to_high = (
             bool(
@@ -1586,6 +2238,33 @@ def _evaluate_swarm_route_core(
             _is_plumbing_for_builder(w_name, brief, conf)
             and not bool(worker_tags & _EXCL_NON_GRUNT_TAGS)
         )
+        if excl_xhigh_fo or excl_high_fo:
+            if not demoted_to_high and (
+                req_lower in neon_xhigh_aliases or target_neon.lower() == eff_excl_xhigh.lower()
+            ) and gem_rem >= spec_floor:
+                overwrite = None if req_lower == eff_excl_xhigh.lower() else eff_excl_xhigh
+                return _make(
+                    "builder.claude_failover_xhigh",
+                    f"Claude pool exhausted; Builder XHigh failed over to {eff_excl_xhigh}.",
+                    overwrite_model=overwrite,
+                    effective_model=eff_excl_xhigh,
+                    exhausted_state=True,
+                    exclusive_state=True,
+                )
+            overwrite = None if req_lower == target_neon.lower() else target_neon
+            fo_rule = (
+                "builder.claude_failover_xhigh"
+                if target_neon.lower() == eff_excl_xhigh.lower() and excl_xhigh_fo
+                else "builder.claude_failover_high"
+            )
+            return _make(
+                fo_rule,
+                f"Claude pool exhausted; Builder failed over to {target_neon}.",
+                overwrite_model=overwrite,
+                effective_model=target_neon,
+                exhausted_state=True,
+                exclusive_state=True,
+            )
         if req_lower in neon_xhigh_aliases and not demoted_to_high and gem_rem >= spec_floor:
             return _make(
                 "exclusivity.neon",
@@ -1618,6 +2297,24 @@ def _evaluate_swarm_route_core(
         )
         or bool(worker_tags & EXHAUSTED_FLAGS)
         or bool(turn_flags & EXHAUSTED_FLAGS)
+    )
+    opus_exhausted = _opus_specifically_exhausted(
+        worker_tags,
+        turn_flags,
+        conf,
+        opus_quota_override=opus_quota_override,
+    )
+    builder_is_claude = model_family(conf.models.builder_xhigh) == "claude"
+    eff_builder_xhigh, xhigh_failed_over = _effective_builder_slot(
+        conf, tier="xhigh", claude_exhausted=exhausted
+    )
+    eff_builder_high, high_failed_over = _effective_builder_slot(
+        conf, tier="high", claude_exhausted=exhausted
+    )
+    builder_ok_spec = gem_rem >= spec_floor or (builder_is_claude and not exhausted)
+    builder_ok_sub = gem_rem >= sub_floor or (builder_is_claude and not exhausted)
+    builder_ok_min = gem_rem >= conf.thresholds.gemini_min_fallback_quota or (
+        builder_is_claude and not exhausted
     )
 
     # Stage 1: Explicit header [grunt] / [grunt-low] and quarantined [q-scout] / [scout-low]
@@ -1658,13 +2355,24 @@ def _evaluate_swarm_route_core(
             gemini_reset_ts_override=gemini_reset_ts_override,
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
+            opus_exhausted=opus_exhausted,
+        )
+        is_failover_builder_target = (
+            exhausted
+            and xhigh_failed_over
+            and target.lower() == eff_builder_xhigh.lower()
+            and not ((worker_tags & _ARCHITECT_ROLE_TAGS) and is_carbon_authorized_role(w_name, brief, conf))
+            and not ((worker_tags & _FORENSIC_TAGS) and opus_authorized(w_name, brief, conf))
+            and not is_cross_audit
         )
         if (
             prose_cap_reached
             and not is_build_override
+            and not is_cross_audit
+            and not is_failover_builder_target
             and target.lower() == conf.models.architect.lower()
         ):
-            target = _prose_cap_overflow_model(
+            overflow = _prose_cap_overflow_model(
                 w_name,
                 brief,
                 conf,
@@ -1674,18 +2382,20 @@ def _evaluate_swarm_route_core(
                 gemini_reset_ts_override=gemini_reset_ts_override,
                 now=now,
                 gemini_window_seconds_override=gemini_window_seconds_override,
+                req_lower=req_lower,
             )
-            overwrite = None if req_lower == target.lower() else target
-            return _make(
-                "carbon.prose_audit_cap_redirect",
-                (
-                    f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                    f"without an intervening Builder spawn; redirected to {target}."
-                ),
-                overwrite_model=overwrite,
-                effective_model=target,
-                exhausted_state=exhausted,
-            )
+            if overflow.lower() != conf.models.architect.lower():
+                overwrite = None if req_lower == overflow.lower() else overflow
+                return _make(
+                    "carbon.prose_audit_cap_redirect",
+                    (
+                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                        f"without an intervening Builder spawn; redirected to {overflow}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=overflow,
+                    exhausted_state=exhausted,
+                )
         overwrite = None if req_lower == target.lower() else target
         return _make(
             rule_id,
@@ -1700,7 +2410,9 @@ def _evaluate_swarm_route_core(
             "argon.superseded",
             "Superseded legacy model ID rewritten to Alloy target",
         )
-    if "hydrogen-xhigh" in req_lower or "hydrogen (xhigh)" in req_lower:
+    if (
+        "hydrogen-xhigh" in req_lower or "hydrogen (xhigh)" in req_lower
+    ) and not _pool_allows_hydrogen_xhigh(conf):
         return _rewrite_via_alloy(
             "hydrogen.xhigh_pareto_rewrite",
             "Pareto-dominated Hydrogen XHigh request rewritten to Alloy target",
@@ -1722,74 +2434,19 @@ def _evaluate_swarm_route_core(
     # Stage 4: Explicit [cross-audit]/[triad-audit], Architect requests & Architect role headers
     if worker_tags & _CROSS_AUDIT_TAGS:
         if is_carbon_authorized_role(w_name, brief, conf):
-            if not exhausted:
-                if (
-                    prose_cap_reached
-                    and not is_build_override
-                    and conf.models.forensic.lower() == conf.models.architect.lower()
-                ):
-                    target = _prose_cap_overflow_model(
-                        w_name,
-                        brief,
-                        conf,
-                        claude_exhausted=False,
-                        carbon_neon_only=False,
-                        gemini_quota_override=gemini_quota_override,
-                        gemini_reset_ts_override=gemini_reset_ts_override,
-                        now=now,
-                        gemini_window_seconds_override=gemini_window_seconds_override,
-                    )
-                    overwrite = None if req_lower == target.lower() else target
-                    return _make(
-                        "carbon.prose_audit_cap_redirect",
-                        (
-                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                            f"without an intervening Builder spawn; redirected to {target}."
-                        ),
-                        overwrite_model=overwrite,
-                        effective_model=target,
-                        exhausted_state=False,
-                    )
-                overwrite = None if req_lower == conf.models.forensic.lower() else conf.models.forensic
-                return _make(
-                    "cross_audit.forensic",
-                    "Explicit [cross-audit]/[triad-audit] header routed to Forensic third-family reviewer.",
-                    overwrite_model=overwrite,
-                    effective_model=conf.models.forensic,
-                    exhausted_state=False,
-                )
-            if gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override, now=now):
-                if prose_cap_reached and not is_build_override:
-                    target = _prose_cap_overflow_model(
-                        w_name,
-                        brief,
-                        conf,
-                        claude_exhausted=True,
-                        carbon_neon_only=False,
-                        gemini_quota_override=gemini_quota_override,
-                        gemini_reset_ts_override=gemini_reset_ts_override,
-                        now=now,
-                        gemini_window_seconds_override=gemini_window_seconds_override,
-                    )
-                    overwrite = None if req_lower == target.lower() else target
-                    return _make(
-                        "carbon.prose_audit_cap_redirect",
-                        (
-                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                            f"without an intervening Builder spawn; redirected to {target}."
-                        ),
-                        overwrite_model=overwrite,
-                        effective_model=target,
-                        exhausted_state=True,
-                    )
-                overwrite = None if req_lower == conf.models.architect.lower() else conf.models.architect
-                return _make(
-                    "cross_audit.dyad_fallback",
-                    "Primary/forensic pool exhausted; [cross-audit]/[triad-audit] failed over to Architect dyad reviewer.",
-                    overwrite_model=overwrite,
-                    effective_model=conf.models.architect,
-                    exhausted_state=True,
-                )
+            cross_target, cross_rule, cross_reason = _select_cross_audit_target(
+                conf,
+                claude_exhausted=exhausted,
+                opus_exhausted=opus_exhausted,
+            )
+            overwrite = None if req_lower == cross_target.lower() else cross_target
+            return _make(
+                cross_rule,
+                cross_reason,
+                overwrite_model=overwrite,
+                effective_model=cross_target,
+                exhausted_state=exhausted,
+            )
         else:
             target = neon_builder_model(
                 w_name,
@@ -1827,18 +2484,20 @@ def _evaluate_swarm_route_core(
                     gemini_reset_ts_override=gemini_reset_ts_override,
                     now=now,
                     gemini_window_seconds_override=gemini_window_seconds_override,
+                    req_lower=req_lower,
                 )
-                overwrite = None if req_lower == target.lower() else target
-                return _make(
-                    "carbon.prose_audit_cap_redirect",
-                    (
-                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                        f"without an intervening Builder spawn; redirected to {target}."
-                    ),
-                    overwrite_model=overwrite,
-                    effective_model=target,
-                    exhausted_state=False,
-                )
+                if target.lower() != conf.models.architect.lower():
+                    overwrite = None if req_lower == target.lower() else target
+                    return _make(
+                        "carbon.prose_audit_cap_redirect",
+                        (
+                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                            f"without an intervening Builder spawn; redirected to {target}."
+                        ),
+                        overwrite_model=overwrite,
+                        effective_model=target,
+                        exhausted_state=False,
+                    )
             return _make(
                 "opus.gated",
                 "Opus request authorized via [opus]/[forensic] tag or short forensic root-cause brief.",
@@ -1861,18 +2520,20 @@ def _evaluate_swarm_route_core(
                     gemini_reset_ts_override=gemini_reset_ts_override,
                     now=now,
                     gemini_window_seconds_override=gemini_window_seconds_override,
+                    req_lower=req_lower,
                 )
-                overwrite = None if req_lower == target.lower() else target
-                return _make(
-                    "carbon.prose_audit_cap_redirect",
-                    (
-                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                        f"without an intervening Builder spawn; redirected to {target}."
-                    ),
-                    overwrite_model=overwrite,
-                    effective_model=target,
-                    exhausted_state=exhausted,
-                )
+                if target.lower() != conf.models.architect.lower():
+                    overwrite = None if req_lower == target.lower() else target
+                    return _make(
+                        "carbon.prose_audit_cap_redirect",
+                        (
+                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                            f"without an intervening Builder spawn; redirected to {target}."
+                        ),
+                        overwrite_model=overwrite,
+                        effective_model=target,
+                        exhausted_state=exhausted,
+                    )
             return _make(
                 "carbon.explicit_authorized",
                 "Explicit Architect request authorized for spec/research/dyad/audit role.",
@@ -1890,10 +2551,12 @@ def _evaluate_swarm_route_core(
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
         )
+        overwrite = None if req_lower == target.lower() else target
         return _make(
             "carbon.coding_loop_redirect",
             f"Architect coding/rebuild loop redirected to {target} to protect frontier reasoning quota.",
-            overwrite_model=target,
+            overwrite_model=overwrite,
+            effective_model=target,
             exhausted_state=exhausted,
         )
 
@@ -1913,18 +2576,20 @@ def _evaluate_swarm_route_core(
                 gemini_reset_ts_override=gemini_reset_ts_override,
                 now=now,
                 gemini_window_seconds_override=gemini_window_seconds_override,
+                req_lower=req_lower,
             )
-            overwrite = None if req_lower == target.lower() else target
-            return _make(
-                "carbon.prose_audit_cap_redirect",
-                (
-                    f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                    f"without an intervening Builder spawn; redirected to {target}."
-                ),
-                overwrite_model=overwrite,
-                effective_model=target,
-                exhausted_state=exhausted,
-            )
+            if target.lower() != conf.models.architect.lower():
+                overwrite = None if req_lower == target.lower() else target
+                return _make(
+                    "carbon.prose_audit_cap_redirect",
+                    (
+                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                        f"without an intervening Builder spawn; redirected to {target}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=target,
+                    exhausted_state=exhausted,
+                )
         return _make(
             "carbon.tag_authorized",
             "Explicit [carbon]/[carbon-dyad]/[architect]/[architect-dyad] header routed to Architect for authorized reasoning role.",
@@ -1933,42 +2598,181 @@ def _evaluate_swarm_route_core(
         )
 
     # Stage 5: Explicit Builder requests & 3-tier dyad/research/kernel/high/scout routing
+    healthy_step_target = _trivial_stepdown_target(conf, claude_exhausted=False)
+    step_target = _trivial_stepdown_target(conf, claude_exhausted=exhausted)
+    step_failed_over = (
+        exhausted
+        and model_family(healthy_step_target) == "claude"
+        and model_family(step_target) != "claude"
+    )
+
+    def _route_builder_xhigh(
+        normal_rule: str,
+        normal_reason: str,
+        *,
+        allow_display_alias: bool = False,
+    ) -> RouteExplanation:
+        if xhigh_failed_over:
+            same_fo_xhigh = req_lower == eff_builder_xhigh.lower() or (
+                eff_builder_xhigh.lower() == "gemini-4-hydrogen-xhigh"
+                and req_lower == "gemini 4 hydrogen (xhigh)"
+            )
+            overwrite = None if same_fo_xhigh else eff_builder_xhigh
+            return _make(
+                "builder.claude_failover_xhigh",
+                (
+                    f"Claude pool exhausted; Builder XHigh failed over from "
+                    f"{conf.models.builder_xhigh} to {eff_builder_xhigh}."
+                ),
+                overwrite_model=overwrite,
+                effective_model=eff_builder_xhigh,
+                exhausted_state=True,
+            )
+        same_xhigh = req_lower == conf.models.builder_xhigh.lower() or (
+            allow_display_alias
+            and conf.models.builder_xhigh.lower() == "gemini-4-neon-xhigh"
+            and req_lower == "gemini 4 neon (xhigh)"
+        )
+        overwrite = None if same_xhigh else conf.models.builder_xhigh
+        return _make(
+            normal_rule,
+            normal_reason,
+            overwrite_model=overwrite,
+            effective_model=conf.models.builder_xhigh,
+            exhausted_state=exhausted,
+        )
+
+    def _route_builder_high(
+        normal_rule: str,
+        normal_reason: str,
+        *,
+        allow_display_alias: bool = False,
+    ) -> RouteExplanation:
+        if high_failed_over:
+            overwrite = None if req_lower == eff_builder_high.lower() else eff_builder_high
+            return _make(
+                "builder.claude_failover_high",
+                (
+                    f"Claude pool exhausted; Builder High failed over from "
+                    f"{conf.models.builder_high} to {eff_builder_high}."
+                ),
+                overwrite_model=overwrite,
+                effective_model=eff_builder_high,
+                exhausted_state=True,
+            )
+        same_high = req_lower == conf.models.builder_high.lower() or (
+            allow_display_alias
+            and conf.models.builder_high.lower() == "gemini-4-neon-high"
+            and req_lower in ("gemini 4 neon (high)", "orchestrator (neon)", "gemini-pro-orchestrator-neon")
+        )
+        overwrite = None if same_high else conf.models.builder_high
+        return _make(
+            normal_rule,
+            normal_reason,
+            overwrite_model=overwrite,
+            effective_model=conf.models.builder_high,
+            exhausted_state=exhausted,
+        )
+
+    def _route_trivial_stepdown(normal_reason: str) -> RouteExplanation:
+        overwrite = None if req_lower == step_target.lower() else step_target
+        if step_failed_over:
+            return _make(
+                "builder.claude_failover_high",
+                (
+                    f"Claude pool exhausted; trivial Builder step-down failed over from "
+                    f"{healthy_step_target} to {step_target}."
+                ),
+                overwrite_model=overwrite,
+                effective_model=step_target,
+                exhausted_state=True,
+            )
+        return _make(
+            "neon.short_task_stepdown",
+            normal_reason,
+            overwrite_model=overwrite,
+            effective_model=step_target,
+            exhausted_state=exhausted,
+        )
+
+    def _route_scout() -> RouteExplanation:
+        if conf.optimization_objective == "api_cost":
+            scout_target = _api_cost_scout_target(
+                conf, claude_exhausted=exhausted, gem_rem=gem_rem
+            )
+            same_scout = req_lower == scout_target.lower() or (
+                scout_target.lower() == "gemini-4-hydrogen-high"
+                and req_lower == "gemini 4 hydrogen (high)"
+            )
+            overwrite = None if same_scout else scout_target
+            if exhausted and high_failed_over and scout_target.lower() == eff_builder_high.lower():
+                return _make(
+                    "builder.claude_failover_high",
+                    (
+                        f"Claude pool exhausted; [scout] routed to economy failover "
+                        f"{scout_target}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=scout_target,
+                    exhausted_state=True,
+                )
+            return _make(
+                "scout.tag_high",
+                (
+                    f"Explicit [scout] header routed to {scout_target} under api_cost objective "
+                    "for low-cost 1M-context structural digest."
+                ),
+                overwrite_model=overwrite,
+                effective_model=scout_target,
+                exhausted_state=exhausted,
+            )
+        return _route_builder_high(
+            "scout.tag_high",
+            "Explicit [scout] header routed to Builder High for disposable 1M-context structural digest.",
+        )
+
     if req_lower in neon_xhigh_aliases:
         if (
             "[scout]" in worker_tags
             and not (worker_tags & _NEON_UPGRADE_TAGS)
-            and gem_rem >= conf.thresholds.gemini_min_fallback_quota
+            and builder_ok_min
         ):
-            overwrite = None if req_lower == conf.models.builder_high.lower() else conf.models.builder_high
-            return _make(
-                "scout.tag_high",
-                "Explicit [scout] header routed to Builder High for disposable 1M-context structural digest.",
-                overwrite_model=overwrite,
-                effective_model=conf.models.builder_high,
-                exhausted_state=exhausted,
-            )
+            return _route_scout()
         if (
             (worker_tags & _NEON_HIGH_TAGS)
             and not (worker_tags & _NEON_UPGRADE_TAGS)
-            and gem_rem >= conf.thresholds.gemini_min_fallback_quota
+            and builder_ok_min
         ):
-            overwrite = None if req_lower == conf.models.builder_high.lower() else conf.models.builder_high
-            return _make(
+            if (
+                action == "add"
+                and is_short_trivial_task(w_name, brief, conf)
+                and (step_failed_over or step_target.lower() != conf.models.builder_high.lower())
+            ):
+                return _route_trivial_stepdown(
+                    f"Short trivial single-file brief on [builder-high] stepped down from "
+                    f"{conf.models.builder_high} to {step_target} under {conf.optimization_objective} objective."
+                )
+            return _route_builder_high(
                 "neon.tag_high",
                 "Explicit [builder-high]/[neon-high] worker tag routed to Builder High.",
-                overwrite_model=overwrite,
-                effective_model=conf.models.builder_high,
-                exhausted_state=exhausted,
             )
-        if gem_rem >= spec_floor:
-            return _make(
+        if (
+            action == "add"
+            and is_short_trivial_task(w_name, brief, conf)
+            and builder_ok_min
+        ):
+            return _route_trivial_stepdown(
+                f"Short trivial single-file brief stepped down from {conf.models.builder_xhigh} "
+                f"to {step_target} to amortize cold-start overhead "
+                "(tag [builder-xhigh] or escalate via swarm(action='model') if needed)."
+            )
+        if builder_ok_spec:
+            return _route_builder_xhigh(
                 "neon.explicit_xhigh",
                 "Explicit Builder XHigh request preserved with healthy headroom.",
-                overwrite_model=None,
-                effective_model=conf.models.builder_xhigh,
-                exhausted_state=exhausted,
+                allow_display_alias=True,
             )
-        if gem_rem >= conf.thresholds.gemini_min_fallback_quota:
+        if builder_ok_min:
             target = neon_builder_model(
                 w_name,
                 brief,
@@ -1980,6 +2784,22 @@ def _evaluate_swarm_route_core(
                 gemini_window_seconds_override=gemini_window_seconds_override,
             )
             overwrite = None if req_lower == target.lower() else target
+            if xhigh_failed_over and target.lower() == eff_builder_xhigh.lower():
+                return _make(
+                    "builder.claude_failover_xhigh",
+                    f"Claude pool exhausted; Builder XHigh failed over to {target}.",
+                    overwrite_model=overwrite,
+                    effective_model=target,
+                    exhausted_state=True,
+                )
+            if high_failed_over and target.lower() == eff_builder_high.lower():
+                return _make(
+                    "builder.claude_failover_high",
+                    f"Claude pool exhausted; Builder failed over to {target} under constrained headroom.",
+                    overwrite_model=overwrite,
+                    effective_model=target,
+                    exhausted_state=True,
+                )
             return _make(
                 "neon.xhigh_quota_stepdown",
                 f"Explicit Builder XHigh stepped down to {target} under constrained Builder headroom.",
@@ -1989,85 +2809,91 @@ def _evaluate_swarm_route_core(
             )
 
     if req_lower in neon_high_aliases:
-        if (worker_tags & _NEON_UPGRADE_TAGS) and gem_rem >= spec_floor:
-            return _make(
+        if (worker_tags & _NEON_UPGRADE_TAGS) and builder_ok_spec:
+            return _route_builder_xhigh(
                 "neon.dyad_or_kernel_upgrade",
                 "Dyad/research/kernel tag on Builder High upgraded to Builder XHigh.",
-                overwrite_model=conf.models.builder_xhigh,
-                exhausted_state=exhausted,
             )
-        if "[scout]" in worker_tags and gem_rem >= conf.thresholds.gemini_min_fallback_quota:
-            overwrite = None if req_lower == conf.models.builder_high.lower() else conf.models.builder_high
-            return _make(
-                "scout.tag_high",
-                "Explicit [scout] header routed to Builder High for disposable 1M-context structural digest.",
-                overwrite_model=overwrite,
-                effective_model=conf.models.builder_high,
-                exhausted_state=exhausted,
+        if "[scout]" in worker_tags and builder_ok_min:
+            return _route_scout()
+        if (
+            action == "add"
+            and is_short_trivial_task(w_name, brief, conf)
+            and (step_failed_over or step_target.lower() != conf.models.builder_high.lower())
+            and builder_ok_min
+        ):
+            return _route_trivial_stepdown(
+                f"Short trivial single-file brief stepped down from {conf.models.builder_high} "
+                f"to {step_target} under {conf.optimization_objective} objective."
             )
-        if gem_rem >= conf.thresholds.gemini_min_fallback_quota:
-            return _make(
+        if builder_ok_min:
+            return _route_builder_high(
                 "neon.explicit_high",
                 "Explicit Builder High request preserved.",
-                overwrite_model=None,
-                effective_model=conf.models.builder_high,
-                exhausted_state=exhausted,
+                allow_display_alias=True,
             )
 
     if worker_tags & _NEON_UPGRADE_TAGS:
-        if gem_rem >= spec_floor:
-            return _make(
+        if builder_ok_spec:
+            return _route_builder_xhigh(
                 "neon.tag_xhigh",
                 "Explicit Tier A Builder/dyad/research/kernel worker tag routed to Builder XHigh.",
-                overwrite_model=conf.models.builder_xhigh,
-                exhausted_state=exhausted,
             )
-        if gem_rem >= conf.thresholds.gemini_min_fallback_quota:
-            return _make(
+        if builder_ok_min:
+            return _route_builder_high(
                 "neon.tag_high_quota_saver",
                 "Explicit Tier A Builder worker tag stepped down to Builder High under constrained Builder headroom.",
-                overwrite_model=conf.models.builder_high,
-                exhausted_state=exhausted,
             )
 
-    if "[scout]" in worker_tags and gem_rem >= conf.thresholds.gemini_min_fallback_quota:
-        overwrite = None if req_lower == conf.models.builder_high.lower() else conf.models.builder_high
-        return _make(
-            "scout.tag_high",
-            "Explicit [scout] header routed to Builder High for disposable 1M-context structural digest.",
-            overwrite_model=overwrite,
-            effective_model=conf.models.builder_high,
-            exhausted_state=exhausted,
-        )
+    if "[scout]" in worker_tags and builder_ok_min:
+        return _route_scout()
 
-    if (worker_tags & _NEON_HIGH_TAGS) and gem_rem >= conf.thresholds.gemini_min_fallback_quota:
-        return _make(
+    if (worker_tags & _NEON_HIGH_TAGS) and builder_ok_min:
+        if (
+            action == "add"
+            and is_short_trivial_task(w_name, brief, conf)
+            and (step_failed_over or step_target.lower() != conf.models.builder_high.lower())
+        ):
+            return _route_trivial_stepdown(
+                f"Short trivial single-file brief on [builder-high] stepped down from "
+                f"{conf.models.builder_high} to {step_target} under {conf.optimization_objective} objective."
+            )
+        return _route_builder_high(
             "neon.tag_high",
             "Explicit [builder-high]/[neon-high] worker tag routed to Builder High.",
-            overwrite_model=conf.models.builder_high,
-            exhausted_state=exhausted,
         )
 
     if worker_tags & {"[builder]", "[neon]"}:
-        if gem_rem >= sub_floor or (
-            is_neon_xhigh_task(w_name, brief, conf) and gem_rem >= spec_floor
-        ):
-            return _make(
+        if builder_ok_sub or (is_neon_xhigh_task(w_name, brief, conf) and builder_ok_spec):
+            return _route_builder_xhigh(
                 "neon.tag_xhigh",
                 "Explicit Builder worker tag routed to Builder XHigh.",
-                overwrite_model=conf.models.builder_xhigh,
-                exhausted_state=exhausted,
             )
-        if gem_rem >= conf.thresholds.gemini_min_fallback_quota:
-            return _make(
+        if builder_ok_min:
+            return _route_builder_high(
                 "neon.tag_high_quota_saver",
                 "Explicit Builder worker tag stepped down to Builder High under moderate Builder headroom.",
-                overwrite_model=conf.models.builder_high,
-                exhausted_state=exhausted,
             )
 
     # Stage 6: Claude Exhaustion Regime
     if exhausted:
+        if xhigh_failed_over and (
+            req_lower == eff_builder_xhigh.lower()
+            or (
+                eff_builder_xhigh.lower() == "gemini-4-hydrogen-xhigh"
+                and req_lower == "gemini 4 hydrogen (xhigh)"
+            )
+        ):
+            return _make(
+                "builder.claude_failover_xhigh",
+                (
+                    f"Claude pool exhausted (<= {conf.thresholds.claude_exhausted_threshold:.0%}); "
+                    f"explicit failover Builder XHigh {eff_builder_xhigh} preserved."
+                ),
+                overwrite_model=None,
+                effective_model=eff_builder_xhigh,
+                exhausted_state=True,
+            )
         failover_ids = {
             conf.models.failover_grunt_high.lower(),
             conf.models.failover_grunt_low.lower(),
@@ -2098,12 +2924,40 @@ def _evaluate_swarm_route_core(
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
         )
+        is_audit_or_forensic_arch = (
+            ((worker_tags & _FORENSIC_TAGS) and opus_authorized(w_name, brief, conf))
+            or (allow_audit_failover and is_carbon_authorized_role(w_name, brief, conf))
+        )
+        if not is_audit_or_forensic_arch and (xhigh_failed_over or high_failed_over):
+            overwrite = None if req_lower == target.lower() else target
+            if xhigh_failed_over and target.lower() == eff_builder_xhigh.lower():
+                return _make(
+                    "builder.claude_failover_xhigh",
+                    (
+                        f"Claude pool exhausted (<= {conf.thresholds.claude_exhausted_threshold:.0%}); "
+                        f"Builder XHigh failed over from {conf.models.builder_xhigh} to {target}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=target,
+                    exhausted_state=True,
+                )
+            if high_failed_over and target.lower() == eff_builder_high.lower():
+                return _make(
+                    "builder.claude_failover_high",
+                    (
+                        f"Claude pool exhausted (<= {conf.thresholds.claude_exhausted_threshold:.0%}); "
+                        f"Builder High failed over from {conf.models.builder_high} to {target}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=target,
+                    exhausted_state=True,
+                )
         if (
             prose_cap_reached
             and not is_build_override
             and target.lower() == conf.models.architect.lower()
         ):
-            target = _prose_cap_overflow_model(
+            overflow = _prose_cap_overflow_model(
                 w_name,
                 brief,
                 conf,
@@ -2113,18 +2967,20 @@ def _evaluate_swarm_route_core(
                 gemini_reset_ts_override=gemini_reset_ts_override,
                 now=now,
                 gemini_window_seconds_override=gemini_window_seconds_override,
+                req_lower=req_lower,
             )
-            overwrite = None if req_lower == target.lower() else target
-            return _make(
-                "carbon.prose_audit_cap_redirect",
-                (
-                    f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                    f"without an intervening Builder spawn; redirected to {target}."
-                ),
-                overwrite_model=overwrite,
-                effective_model=target,
-                exhausted_state=True,
-            )
+            if overflow.lower() != conf.models.architect.lower():
+                overwrite = None if req_lower == overflow.lower() else overflow
+                return _make(
+                    "carbon.prose_audit_cap_redirect",
+                    (
+                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                        f"without an intervening Builder spawn; redirected to {overflow}."
+                    ),
+                    overwrite_model=overwrite,
+                    effective_model=overflow,
+                    exhausted_state=True,
+                )
         overwrite = None if req_lower == target.lower() else target
         return _make(
             "claude.exhausted_failover",
@@ -2152,18 +3008,20 @@ def _evaluate_swarm_route_core(
                     gemini_reset_ts_override=gemini_reset_ts_override,
                     now=now,
                     gemini_window_seconds_override=gemini_window_seconds_override,
+                    req_lower=req_lower,
                 )
-                overwrite = None if req_lower == target.lower() else target
-                return _make(
-                    "carbon.prose_audit_cap_redirect",
-                    (
-                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                        f"without an intervening Builder spawn; redirected to {target}."
-                    ),
-                    overwrite_model=overwrite,
-                    effective_model=target,
-                    exhausted_state=False,
-                )
+                if target.lower() != conf.models.architect.lower():
+                    overwrite = None if req_lower == target.lower() else target
+                    return _make(
+                        "carbon.prose_audit_cap_redirect",
+                        (
+                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                            f"without an intervening Builder spawn; redirected to {target}."
+                        ),
+                        overwrite_model=overwrite,
+                        effective_model=target,
+                        exhausted_state=False,
+                    )
             return _make(
                 "opus.gated",
                 "Opus request authorized via [opus]/[forensic] tag or short forensic root-cause brief.",
@@ -2223,6 +3081,7 @@ def _evaluate_swarm_route_core(
                 cfg=conf,
                 gemini_quota_override=gemini_quota_override,
                 gpt_quota_override=gpt_quota_override,
+                transcript_path=transcript_path,
             )
         ):
             target = classify_alloy_worker(
@@ -2241,7 +3100,7 @@ def _evaluate_swarm_route_core(
                 and not is_build_override
                 and target.lower() == conf.models.architect.lower()
             ):
-                target = _prose_cap_overflow_model(
+                overflow = _prose_cap_overflow_model(
                     w_name,
                     brief,
                     conf,
@@ -2251,18 +3110,20 @@ def _evaluate_swarm_route_core(
                     gemini_reset_ts_override=gemini_reset_ts_override,
                     now=now,
                     gemini_window_seconds_override=gemini_window_seconds_override,
+                    req_lower=req_lower,
                 )
-                overwrite = None if req_lower == target.lower() else target
-                return _make(
-                    "carbon.prose_audit_cap_redirect",
-                    (
-                        f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                        f"without an intervening Builder spawn; redirected to {target}."
-                    ),
-                    overwrite_model=overwrite,
-                    effective_model=target,
-                    exhausted_state=True,
-                )
+                if overflow.lower() != conf.models.architect.lower():
+                    overwrite = None if req_lower == overflow.lower() else overflow
+                    return _make(
+                        "carbon.prose_audit_cap_redirect",
+                        (
+                            f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                            f"without an intervening Builder spawn; redirected to {overflow}."
+                        ),
+                        overwrite_model=overwrite,
+                        effective_model=overflow,
+                        exhausted_state=True,
+                    )
             overwrite = None if req_lower == target.lower() else target
             return _make(
                 "claude.exhausted_failover",
@@ -2292,13 +3153,14 @@ def _evaluate_swarm_route_core(
         gemini_reset_ts_override=gemini_reset_ts_override,
         now=now,
         gemini_window_seconds_override=gemini_window_seconds_override,
+        opus_exhausted=opus_exhausted,
     )
     if (
         prose_cap_reached
         and not is_build_override
         and target.lower() == conf.models.architect.lower()
     ):
-        target = _prose_cap_overflow_model(
+        overflow = _prose_cap_overflow_model(
             w_name,
             brief,
             conf,
@@ -2308,18 +3170,20 @@ def _evaluate_swarm_route_core(
             gemini_reset_ts_override=gemini_reset_ts_override,
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
+            req_lower=req_lower,
         )
-        overwrite = None if req_lower == target.lower() else target
-        return _make(
-            "carbon.prose_audit_cap_redirect",
-            (
-                f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
-                f"without an intervening Builder spawn; redirected to {target}."
-            ),
-            overwrite_model=overwrite,
-            effective_model=target,
-            exhausted_state=exhausted,
-        )
+        if overflow.lower() != conf.models.architect.lower():
+            overwrite = None if req_lower == overflow.lower() else overflow
+            return _make(
+                "carbon.prose_audit_cap_redirect",
+                (
+                    f"Consecutive Architect prose-audit cap reached (max_prose_audit_rounds={prose_cap}) "
+                    f"without an intervening Builder spawn; redirected to {overflow}."
+                ),
+                overwrite_model=overwrite,
+                effective_model=overflow,
+                exhausted_state=exhausted,
+            )
     overwrite = None if req_lower == target.lower() else target
     return _make(
         "default.alloy_classify",
@@ -2330,11 +3194,14 @@ def _evaluate_swarm_route_core(
     )
 
 
-_PROSE_AUDIT_ALLOWED_RULES: frozenset[str] = frozenset({
+_AUDITOR_ALLOWED_RULES: frozenset[str] = frozenset({
     "exclusivity.carbon",
     "carbon.explicit_authorized",
     "carbon.tag_authorized",
     "cross_audit.forensic",
+    "cross_audit.architect",
+    "cross_audit.non_frontier",
+    "cross_audit.sonnet_fallback",
     "cross_audit.dyad_fallback",
     "opus.gated",
     "claude.exhausted_failover",
@@ -2342,6 +3209,14 @@ _PROSE_AUDIT_ALLOWED_RULES: frozenset[str] = frozenset({
     "hydrogen.xhigh_pareto_rewrite",
     "default.alloy_classify",
 })
+
+_PROSE_AUDIT_ALLOWED_RULES: frozenset[str] = _AUDITOR_ALLOWED_RULES - {
+    "cross_audit.forensic",
+    "cross_audit.architect",
+    "cross_audit.non_frontier",
+    "cross_audit.sonnet_fallback",
+    "cross_audit.dyad_fallback",
+}
 
 
 def _load_prose_rounds_state(conf: RouterConfig, cur_now: float) -> tuple[dict[str, dict[str, Any]], bool]:
@@ -2393,9 +3268,12 @@ def _infer_spec_rounds_from_roster(
     for key, val in roster_state.items():
         if not key.startswith(prefix) or not isinstance(val, dict):
             continue
+        w_key = key[len(prefix) :]
+        if w_key.startswith("__"):
+            continue
         raw_ts = val.get("ts", 0.0)
         ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
-        ordered.append((ts, key[len(prefix) :], val))
+        ordered.append((ts, w_key, val))
     ordered.sort(key=lambda item: (item[0], item[1]))
     spec_count = 0
     for _, w_name, val in ordered:
@@ -2427,6 +3305,10 @@ def apply_route_state_update(
     prose_state: dict[str, dict[str, Any]],
     roster_state: dict[str, dict[str, Any]],
     current_spec_rounds: int = 0,
+    *,
+    add_batch_id: str = "",
+    add_turn_salt: str = "",
+    add_transcript_size: int = -1,
 ) -> tuple[bool, bool]:
     """Apply in-memory prose-audit round and worker-roster updates for an evaluated route."""
     prose_dirty = False
@@ -2439,26 +3321,38 @@ def apply_route_state_update(
     w_lower = w_name.lower()
     brief = str(args.get("brief") or "")
 
+    if action == "kill" and w_lower and conv_key:
+        r_key = f"{conv_key}:{w_lower}"
+        prev_entry = roster_state.get(r_key)
+        updated_kill: dict[str, Any] = dict(prev_entry) if isinstance(prev_entry, dict) else {}
+        updated_kill["state"] = "killed"
+        updated_kill["killed"] = True
+        updated_kill["ts"] = cur_now
+        roster_state[r_key] = updated_kill
+        return prose_dirty, True
+
     worker_tags = set(exp.worker_tags)
     eff_low = exp.effective_model.lower()
     builder_models = {
         conf.models.builder_xhigh.lower(),
         conf.models.builder_high.lower(),
     }
+    req_low = str(args.get("model") or "").strip().lower()
     is_prose_audit_allowed = (
         action == "add"
         and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
-        and not (worker_tags & _ARCHITECT_BUILD_TAGS)
+        and not (worker_tags & (_ARCHITECT_BUILD_TAGS | _CROSS_AUDIT_TAGS))
+        and not _is_post_build_diff_audit(w_name, brief, worker_tags, req_low, conf)
         and eff_low == conf.models.architect.lower()
     )
     is_spec_audit_allowed = (
         action == "add"
-        and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
+        and exp.rule_id in _AUDITOR_ALLOWED_RULES
         and is_spec_only_audit_dispatch(
             w_name,
             brief,
             worker_tags,
-            str(args.get("model") or "").strip().lower(),
+            req_low,
             conf,
         )
     )
@@ -2470,7 +3364,10 @@ def apply_route_state_update(
             "grunt.heuristic",
             "grunt.code_exclusivity_light_offload",
         )
-        and eff_low in builder_models
+        and (
+            eff_low in builder_models
+            or exp.rule_id in ("builder.claude_failover_xhigh", "builder.claude_failover_high")
+        )
     )
     is_doc_only_builder = is_doc_only_revision_dispatch(w_name, brief, worker_tags, exp.rule_id)
     is_code_builder_spawn = action == "add" and is_builder_spawn and not is_doc_only_builder
@@ -2492,9 +3389,18 @@ def apply_route_state_update(
         if exp.rule_id in ("scout.tag_high", "scout.tag_quarantined_low"):
             role_class = "tier_c"
         elif (
-            eff_low in {conf.models.architect.lower(), conf.models.forensic.lower()}
+            (
+                eff_low in {conf.models.architect.lower(), conf.models.forensic.lower()}
+                or exp.rule_id
+                in (
+                    "cross_audit.architect",
+                    "cross_audit.non_frontier",
+                    "cross_audit.sonnet_fallback",
+                    "cross_audit.dyad_fallback",
+                )
+            )
             and not (worker_tags & _ARCHITECT_BUILD_TAGS)
-            and exp.rule_id in _PROSE_AUDIT_ALLOWED_RULES
+            and exp.rule_id in _AUDITOR_ALLOWED_RULES
         ):
             role_class = "auditor"
         elif is_neon_xhigh_task(w_name, brief, conf):
@@ -2515,22 +3421,42 @@ def apply_route_state_update(
             "brief": brief[:4096],
             "tags": list(exp.worker_tags),
             "effective_model": exp.effective_model,
+            "state": "working",
+            "killed": False,
             "ts": cur_now,
         }
+        if add_batch_id:
+            roster_record["add_batch_id"] = add_batch_id
+        added_names: list[str] = [w_lower]
         roster_state[f"{conv_key}:{w_lower}"] = dict(roster_record)
         raw_tasks = args.get("tasks")
         raw_n = args.get("n")
         if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
+            added_names = [f"{w_lower}-{idx}" for idx in range(1, len(raw_tasks) + 1)]
             for idx in range(1, len(raw_tasks) + 1):
                 roster_state[f"{conv_key}:{w_lower}-{idx}"] = dict(roster_record)
         elif isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 1:
+            added_names = [f"{w_lower}-{idx}" for idx in range(1, min(raw_n, 64) + 1)]
             for idx in range(1, min(raw_n, 64) + 1):
                 roster_state[f"{conv_key}:{w_lower}-{idx}"] = dict(roster_record)
+        if conv_key and (add_batch_id or add_transcript_size >= 0):
+            roster_state[f"{conv_key}:__batch__"] = {
+                "last_add_batch_id": add_batch_id,
+                "last_add_turn_salt": add_turn_salt,
+                "last_add_size": add_transcript_size,
+                "last_add_ts": cur_now,
+                "last_add_names": added_names,
+                "ts": cur_now,
+            }
         roster_dirty = True
     elif action == "model" and w_lower:
         r_key = f"{conv_key}:{w_lower}"
         if r_key in roster_state:
             updated_entry = dict(roster_state[r_key])
+            prev_eff = str(updated_entry.get("effective_model") or "").strip()
+            if prev_eff and prev_eff.lower() != exp.effective_model.lower():
+                updated_entry["prev_effective_model"] = prev_eff
+                updated_entry["model_switched_ts"] = cur_now
             updated_entry["effective_model"] = exp.effective_model
             updated_entry["ts"] = cur_now
             roster_state[r_key] = updated_entry
@@ -2550,6 +3476,8 @@ def explain_swarm_route(
     gemini_reset_ts_override: float | None = None,
     now: float | None = None,
     gemini_window_seconds_override: float | None = None,
+    *,
+    opus_quota_override: float | None = None,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages with optional per-conversation state tracking.
 
@@ -2565,7 +3493,7 @@ def explain_swarm_route(
     if (
         not conv_key
         or (turn_flags & BYPASS_TURN_FLAGS)
-        or action not in ("add", "model")
+        or action not in ("add", "model", "kill")
         or (action == "model" and w_lower in ("", "coordinator"))
     ):
         return _evaluate_swarm_route(
@@ -2580,6 +3508,7 @@ def explain_swarm_route(
             gemini_reset_ts_override=gemini_reset_ts_override,
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
+            opus_quota_override=opus_quota_override,
         )
 
     cur_now = time.time() if now is None else now
@@ -2606,7 +3535,17 @@ def explain_swarm_route(
         now=now,
         roster_entry=roster_entry,
         gemini_window_seconds_override=gemini_window_seconds_override,
+        opus_quota_override=opus_quota_override,
     )
+
+    add_turn_salt = ""
+    add_batch_id = ""
+    add_transcript_size = -1
+    if action == "add" and exp.decision == "allow" and transcript_path:
+        from .guards import latest_turn_and_batch_context
+
+        add_turn_salt, add_batch_id = latest_turn_and_batch_context(transcript_path)
+        add_transcript_size = _transcript_disk_bytes(transcript_path)
 
     prose_updated, roster_updated = apply_route_state_update(
         exp,
@@ -2618,6 +3557,9 @@ def explain_swarm_route(
         state,
         roster_state,
         current_spec_rounds=current_spec_rounds,
+        add_batch_id=add_batch_id,
+        add_turn_salt=add_turn_salt,
+        add_transcript_size=add_transcript_size,
     )
     dirty = dirty or prose_updated
     roster_dirty = roster_dirty or roster_updated

@@ -1,8 +1,14 @@
-"""Cross-harness hook dispatcher and CLI (--explain, --replay, --audit-packet, --refresh-quota, --self-test)."""
+"""Cross-harness hook dispatcher and CLI (--explain, --replay, --audit-packet, --doctor, --refresh-quota, --self-test)."""
 from __future__ import annotations
 
+import contextlib
+import fnmatch
 import json
+import os
+import shlex
+import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,19 +21,30 @@ from .adapters import (
     handle_gemini_cli_payload,
 )
 from .alloy import ALLOW, RouteExplanation, explain_swarm_route, handle_swarm, is_swarm_control_tool
-from .config import MODEL_PRESETS, RouterConfig, load_config
+from .config import (
+    MODEL_PRESETS,
+    RouterConfig,
+    compare_effective_task_costs,
+    load_config,
+)
 from .guards import (
     EDIT_TOOLS,
     EXECUTOR_OP_TOOLS,
     SHELL_TOOLS,
+    check_shell_pre_verbose_advisory,
     check_worker_context_horizon,
+    check_worker_control_plane_state_tamper,
     check_worker_readonly_pola,
+    check_worker_test_lock,
+    ensure_worker_diff_baseline,
     handle_edit,
     handle_manage_task,
     handle_read_or_executor_op,
     handle_schedule,
     handle_subagent,
+    handle_swarm_wait,
     handle_workflow,
+    is_swarm_wait_tool,
     resolve_transcript_path,
 )
 from .quota import handle_post_tool_use, refresh_quota_snapshot
@@ -62,6 +79,23 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
         )
         return handle_post_tool_use(post_payload, conf)
 
+    cwd = str(payload.get("cwd") or "")
+    raw_workspaces = payload.get("workspacePaths")
+    workspaces: list[str] = (
+        [str(p) for p in raw_workspaces if isinstance(p, str)]
+        if isinstance(raw_workspaces, list)
+        else []
+    )
+    conv_id = str(payload.get("conversationId") or "")
+    if event_name in ("PreInvocation", "SessionStart"):
+        ensure_worker_diff_baseline(
+            conv_id,
+            transcript_path,
+            cwd=cwd,
+            workspace_paths=workspaces,
+        )
+        return ALLOW
+
     model_name = str(payload.get("modelName") or "").strip().lower()
     last_input = str(payload.get("lastUserInput") or "")
     turn_flags = extract_turn_flags(last_input)
@@ -82,7 +116,10 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
     if not isinstance(raw_args, dict):
         return ALLOW
 
-    conv_id = str(payload.get("conversationId") or "")
+    if is_swarm_wait_tool(tool_name):
+        return _sanitize_antigravity_response(
+            handle_swarm_wait(raw_args, last_input, transcript_path, conf, conv_id=conv_id)
+        )
     if is_swarm_control_tool(tool_name):
         return _sanitize_antigravity_response(
             handle_swarm(raw_args, last_input, transcript_path, conf, conv_id=conv_id)
@@ -104,11 +141,21 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
             handle_manage_task(raw_args, last_input, transcript_path, conf)
         )
     if tool_name in EDIT_TOOLS:
-        edit_conv_id = str(payload.get("conversationId") or "default")
+        edit_conv_id = conv_id or "default"
         return _sanitize_antigravity_response(
-            handle_edit(raw_args, model_name, edit_conv_id, last_input, transcript_path, conf)
+            handle_edit(raw_args, model_name, edit_conv_id, last_input, transcript_path, conf, cwd=cwd)
         )
     if tool_name in SHELL_TOOLS:
+        shell_tamper_deny = check_worker_control_plane_state_tamper(
+            raw_args,
+            last_input,
+            transcript_path,
+            conf,
+            tool_name=tool_name,
+            cwd=cwd,
+        )
+        if shell_tamper_deny is not None:
+            return _sanitize_antigravity_response(shell_tamper_deny)
         shell_horizon_deny = check_worker_context_horizon(
             raw_args,
             last_input,
@@ -127,19 +174,35 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
         )
         if shell_pola_deny is not None:
             return _sanitize_antigravity_response(shell_pola_deny)
-    if tool_name in EXECUTOR_OP_TOOLS:
-        op_conv_id = str(payload.get("conversationId") or "default")
-        return _sanitize_antigravity_response(
-            handle_read_or_executor_op(
-                raw_args,
-                model_name,
-                op_conv_id,
-                last_input,
-                transcript_path,
-                conf,
-                tool_name=tool_name,
-            )
+        shell_lock_deny = check_worker_test_lock(
+            raw_args,
+            last_input,
+            transcript_path,
+            conf,
+            tool_name=tool_name,
         )
+        if shell_lock_deny is not None:
+            return _sanitize_antigravity_response(shell_lock_deny)
+    if tool_name in EXECUTOR_OP_TOOLS:
+        op_conv_id = conv_id or "default"
+        op_res = handle_read_or_executor_op(
+            raw_args,
+            model_name,
+            op_conv_id,
+            last_input,
+            transcript_path,
+            conf,
+            tool_name=tool_name,
+            cwd=cwd,
+            workspace_paths=workspaces,
+        )
+        if op_res.get("decision") == "deny":
+            return _sanitize_antigravity_response(op_res)
+        if tool_name in SHELL_TOOLS:
+            pre_adv = check_shell_pre_verbose_advisory(raw_args, conf)
+            if pre_adv:
+                return _sanitize_antigravity_response({"decision": "allow", "reason": pre_adv})
+        return _sanitize_antigravity_response(op_res)
     return ALLOW
 
 
@@ -178,6 +241,7 @@ def format_explanation(
     exp: RouteExplanation,
     harness: str = "antigravity",
     hook_response: dict[str, Any] | None = None,
+    cost_comparison: dict[str, Any] | None = None,
 ) -> str:
     """Format a RouteExplanation as a clean human-readable multi-line report."""
     resp = exp.to_hook_response() if hook_response is None else hook_response
@@ -185,10 +249,21 @@ def format_explanation(
     tags_str = ", ".join(exp.worker_tags) if exp.worker_tags else "(none)"
     flags_str = ", ".join(exp.turn_flags) if exp.turn_flags else "(none)"
     sources_str = ", ".join(exp.config_sources)
+    comp = (
+        cost_comparison
+        if cost_comparison is not None
+        else (compare_effective_task_costs(exp.effective_model) if exp.effective_model else None)
+    )
+    eff_cost_line = (
+        f"${exp.effective_task_cost_usd:.4f} / resolved task"
+        if exp.effective_task_cost_usd is not None
+        else "(no efficiency profile)"
+    )
     lines = [
         "Eutectic (Alloy Policy) Explanation",
         "-----------------------------------",
         f"Harness / Preset: {harness} / {exp.preset}",
+        f"Objective       : {exp.optimization_objective}",
         f"Worker          : {exp.worker_name or '(unnamed)'}",
         f"Requested model : {exp.requested_model or '(omitted)'}",
         f"Effective model : {exp.effective_model or '(unchanged)'}",
@@ -199,8 +274,23 @@ def format_explanation(
         f"Turn flags      : {flags_str}",
         f"Quota state     : claude_exhausted={exp.claude_exhausted}, gemini_quota={exp.gemini_quota:.2f}",
         f"Exclusivity     : carbon_neon_exclusive={exp.carbon_neon_exclusive}",
+        f"Tokens/turn wt  : {exp.tokens_per_turn_weight:.2f}",
+        f"Effective cost  : {eff_cost_line}",
         f"Config sources  : {sources_str}",
     ]
+    if comp and comp.get("models"):
+        lines.append("Cost comparison : (20-turn baseline, 40k in/turn, 80% cache hit)")
+        for row in comp["models"]:
+            marker = "*" if row.get("model_id") == comp.get("selected_model") else " "
+            lines.append(
+                f"  {marker} {row['model_id']:<24} ${float(row['effective_cost_usd']):.4f}/task "
+                f"(nom ${float(row['nominal_input_usd_per_mtok']):.2f}/${float(row['nominal_output_usd_per_mtok']):.2f} MTok, "
+                f"turns {float(row['empirical_turns_ratio']):.2f}x, "
+                f"out {int(row['empirical_output_tokens_per_turn'])} tok/turn)"
+            )
+        div = str(comp.get("divergence_summary") or "").strip()
+        if div:
+            lines.append(f"Nominal vs eff. : {div}")
     if exp.config_warnings:
         lines.append(f"Config warnings : {'; '.join(exp.config_warnings)}")
     lines.append(f"Hook response   : {hook_json}")
@@ -219,6 +309,27 @@ def _build_explain_parser() -> argparse.ArgumentParser:
         "--self-test",
         action="store_true",
         help="Verify config and CLI load cleanly without reading stdin.",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Check hooks.json path resolution, workspace worker hook wiring, and cross-harness synthetic replays.",
+    )
+    parser.add_argument(
+        "--install-workspace-hooks",
+        action="store_true",
+        help="Idempotently wire suite_dispatch.py into <workspace_root>/.agents/hooks.json for child swarm workers.",
+    )
+    parser.add_argument(
+        "--root",
+        default="",
+        metavar="DIR",
+        help="Starting directory for install-workspace-hooks (walks up to .git, or uses DIR if no .git).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview install-workspace-hooks edits without modifying .agents/hooks.json.",
     )
     parser.add_argument("--explain", action="store_true", help="Explain routing for a worker brief.")
     parser.add_argument(
@@ -266,13 +377,13 @@ def _build_explain_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output for --replay or --audit-packet.",
+        help="Emit machine-readable JSON output for --doctor, --install-workspace-hooks, --replay, or --audit-packet.",
     )
     parser.add_argument(
         "--preset",
         choices=tuple(sorted(MODEL_PRESETS.keys())),
         default="",
-        help="Optional named model pool preset (antigravity, claude-code, multi-provider).",
+        help="Optional named model pool preset (antigravity, claude-code, cost-optimal, multi-provider).",
     )
     parser.add_argument(
         "--harness",
@@ -289,6 +400,1047 @@ def _build_explain_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cwd", default="", help="Workspace directory for .agents/eutectic.json discovery.")
     parser.add_argument("--pretty", action="store_true", help="Print a human-readable explanation summary.")
     return parser
+
+
+def _check_plugin_hooks_json(plugin_root: Path) -> dict[str, Any]:
+    """Validate plugin hooks.json schema, shell matchers, and CWD-independent command resolution."""
+    hooks_path = plugin_root / "hooks.json"
+    issues: list[str] = []
+    if not hooks_path.is_file():
+        return {
+            "name": "plugin_hooks_json",
+            "status": "fail",
+            "path": str(hooks_path),
+            "details": "hooks.json not found at plugin root",
+        }
+    try:
+        loaded = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "name": "plugin_hooks_json",
+            "status": "fail",
+            "path": str(hooks_path),
+            "details": f"failed to parse hooks.json: {exc}",
+        }
+    spec = loaded.get("eutectic") if isinstance(loaded, dict) else None
+    if not isinstance(spec, dict):
+        return {
+            "name": "plugin_hooks_json",
+            "status": "fail",
+            "path": str(hooks_path),
+            "details": "missing top-level 'eutectic' hook group",
+        }
+
+    pre_entries = spec.get("PreToolUse")
+    post_entries = spec.get("PostToolUse")
+    if not isinstance(pre_entries, list) or not pre_entries:
+        issues.append("missing PreToolUse hook entry")
+    if not isinstance(post_entries, list) or not post_entries:
+        issues.append("missing PostToolUse hook entry")
+
+    commands: list[str] = []
+    required_pre_matchers = (
+        "run_command",
+        "execute_command",
+        "run_shell_command",
+        "shell",
+        "terminal",
+        "Bash",
+        "swarm",
+    )
+    if isinstance(pre_entries, list) and pre_entries and isinstance(pre_entries[0], dict):
+        matcher = str(pre_entries[0].get("matcher") or "")
+        for tok in required_pre_matchers:
+            if tok not in matcher:
+                issues.append(f"PreToolUse matcher missing '{tok}'")
+        for hook_def in pre_entries[0].get("hooks") or []:
+            if isinstance(hook_def, dict) and isinstance(hook_def.get("command"), str):
+                commands.append(hook_def["command"])
+    if isinstance(post_entries, list) and post_entries and isinstance(post_entries[0], dict):
+        for hook_def in post_entries[0].get("hooks") or []:
+            if isinstance(hook_def, dict) and isinstance(hook_def.get("command"), str):
+                commands.append(hook_def["command"])
+
+    for cmd in commands:
+        if cmd.strip().startswith(("python3 ./hooks/", "python ./hooks/")):
+            issues.append(f"cwd-relative hook command breaks in worktrees: {cmd}")
+
+    # Test-execute the first command from an unrelated temp working directory with PLUGIN_ROOT set.
+    exec_ok = False
+    if commands:
+        with tempfile.TemporaryDirectory(prefix="eutectic_doctor_cwd_") as tmp_cwd:
+            env = dict(os.environ)
+            env["PLUGIN_ROOT"] = str(plugin_root)
+            env["EUTECTIC_DISABLE_GLOBAL_CONFIG"] = "1"
+            noop_payload = json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": "orchestrator (carbon)",
+                    "toolCall": {"name": "swarm_wait", "args": {"since": 0}},
+                }
+            )
+            try:
+                proc = subprocess.run(
+                    commands[0],
+                    shell=True,
+                    cwd=tmp_cwd,
+                    input=noop_payload,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=8,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    resp = json.loads(proc.stdout.strip().splitlines()[-1])
+                    exec_ok = isinstance(resp, dict) and resp.get("decision") == "allow"
+                if not exec_ok:
+                    issues.append(
+                        f"off-cwd hook execution failed (rc={proc.returncode}): {proc.stderr.strip()[:160]}"
+                    )
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                issues.append(f"off-cwd hook execution error: {exc}")
+
+    return {
+        "name": "plugin_hooks_json",
+        "status": "ok" if not issues else "fail",
+        "path": str(hooks_path),
+        "off_cwd_exec_ok": exec_ok,
+        "issues": issues,
+    }
+
+
+_WORKSPACE_SUITE_GROUP = "eutectic-suite"
+
+_FLAT_LIFECYCLE_EVENTS: frozenset[str] = frozenset({
+    "PreInvocation",
+    "PostInvocation",
+    "Stop",
+    "SessionStart",
+})
+
+_GROUPED_TOOL_EVENTS: frozenset[str] = frozenset({
+    "PreToolUse",
+    "PostToolUse",
+})
+
+_WORKSPACE_SUITE_EVENTS: tuple[str, ...] = (
+    "PreInvocation",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+)
+
+_WORKSPACE_SUITE_MATCHERS: dict[str, str] = {
+    "PreToolUse": (
+        ".*swarm.*|invoke_subagent|run_workflow|schedule"
+        "|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file"
+        "|Edit|MultiEdit|Write|NotebookEdit|replace"
+        "|read_file|grep_search|find_by_name|list_dir|Read|Grep|Glob"
+        "|run_command|execute_command|run_shell_command|shell|terminal|Bash|manage_task|Task|Agent"
+    ),
+    "PostToolUse": (
+        ".*swarm.*|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file"
+        "|Edit|MultiEdit|Write|NotebookEdit|replace"
+        "|run_command|execute_command|run_shell_command|shell|terminal|Bash|Task|Agent"
+    ),
+}
+
+
+def _resolve_workspace_root(start_dir: str = "") -> Path:
+    """Walk upward from start_dir (or CWD) to the nearest .git root, or start_dir itself if no .git."""
+    base = Path(start_dir).expanduser().resolve() if start_dir.strip() else Path.cwd().resolve()
+    if base.is_file():
+        base = base.parent
+    cur = base
+    visited: set[Path] = set()
+    while cur not in visited:
+        visited.add(cur)
+        try:
+            if (cur / ".git").exists():
+                return cur
+        except OSError:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return base
+
+
+def _resolve_git_common_dir(ws_root: Path) -> Path | None:
+    """Resolve the shared .git directory for a standard checkout or linked git worktree (read-only)."""
+    git_entry = ws_root / ".git"
+    try:
+        if git_entry.is_dir():
+            return git_entry.resolve()
+        if not git_entry.is_file():
+            return None
+        first_line = ""
+        for line in git_entry.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if stripped:
+                first_line = stripped
+                break
+        if not first_line.lower().startswith("gitdir:"):
+            return None
+        raw_gd = first_line.split(":", 1)[1].strip()
+        if not raw_gd:
+            return None
+        gd_path = Path(raw_gd)
+        gd = gd_path.resolve() if gd_path.is_absolute() else (ws_root / gd_path).resolve()
+        commondir_file = gd / "commondir"
+        if commondir_file.is_file():
+            raw_common = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_common:
+                cand = Path(raw_common)
+                resolved = cand.resolve() if cand.is_absolute() else (gd / cand).resolve()
+                if resolved.is_dir():
+                    return resolved
+        if gd.parent.name == "worktrees" and gd.parent.parent.is_dir():
+            return gd.parent.parent.resolve()
+        return gd if gd.is_dir() else None
+    except OSError:
+        return None
+
+
+def _ignore_file_excludes_agents_hooks(path: Path, *, inside_agents_dir: bool = False) -> bool:
+    """Check whether a .git/info/exclude or .gitignore file ignores .agents/hooks.json (read-only)."""
+    if not path.is_file():
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return False
+    matched: bool | None = None
+    targets = ("hooks.json",) if inside_agents_dir else (".agents", ".agents/hooks.json")
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        pat = line[1:].strip() if negated else line
+        if not pat:
+            continue
+        pat_norm = pat.lstrip("/").rstrip("/")
+        if not pat_norm:
+            continue
+        hit = False
+        for target in targets:
+            if pat_norm == target or fnmatch.fnmatch(target, pat_norm):
+                hit = True
+                break
+            if pat_norm.endswith("/**") and target.startswith(pat_norm[:-3]):
+                hit = True
+                break
+            if pat_norm.startswith("**/") and fnmatch.fnmatch(target, pat_norm[3:]):
+                hit = True
+                break
+        if hit:
+            matched = not negated
+    return bool(matched)
+
+
+def _check_git_exclude_status(ws_root: Path) -> tuple[bool, str, str]:
+    """Inspect .git/info/exclude and .gitignore without running mutating git commands."""
+    git_dir = _resolve_git_common_dir(ws_root)
+    if git_dir is not None:
+        info_exclude = git_dir / "info" / "exclude"
+        if _ignore_file_excludes_agents_hooks(info_exclude, inside_agents_dir=False):
+            return (
+                True,
+                str(info_exclude),
+                "Safe: .agents/hooks.json is excluded via .git/info/exclude.",
+            )
+    root_gitignore = ws_root / ".gitignore"
+    if _ignore_file_excludes_agents_hooks(root_gitignore, inside_agents_dir=False):
+        return (
+            True,
+            str(root_gitignore),
+            "Safe: .agents/hooks.json is excluded via .gitignore.",
+        )
+    agents_gitignore = ws_root / ".agents" / ".gitignore"
+    if _ignore_file_excludes_agents_hooks(agents_gitignore, inside_agents_dir=True):
+        return (
+            True,
+            str(agents_gitignore),
+            "Safe: .agents/hooks.json is excluded via .agents/.gitignore.",
+        )
+    if git_dir is None:
+        return (
+            False,
+            "",
+            "No .git directory found at workspace root; git exclude status not applicable.",
+        )
+    return (
+        False,
+        "",
+        "Note: .agents/hooks.json is not excluded in .git/info/exclude or .gitignore; "
+        "add '.agents/' to .git/info/exclude to keep local workspace hooks untracked.",
+    )
+
+
+def _command_runs_suite_dispatch(cmd: str) -> bool:
+    return "suite_dispatch.py" in cmd
+
+
+def _command_wires_child_worker_hooks(cmd: str) -> bool:
+    if "--skip-stage" in cmd and "eutectic" in cmd:
+        return False
+    return "suite_dispatch.py" in cmd or "eutectic_hook.py" in cmd
+
+
+def install_workspace_hooks(
+    root: str = "",
+    *,
+    dry_run: bool = False,
+    plugin_root: Path | None = None,
+) -> dict[str, Any]:
+    """Idempotently merge suite_dispatch.py (--skip-root-stage eutectic) into <root>/.agents/hooks.json."""
+    resolved_plugin = (
+        plugin_root.expanduser().resolve()
+        if plugin_root is not None
+        else Path(__file__).resolve().parents[2]
+    )
+    ws_root = _resolve_workspace_root(root)
+    hooks_path = ws_root / ".agents" / "hooks.json"
+    suite_dispatch_path = (resolved_plugin / "hooks" / "suite_dispatch.py").resolve()
+    quoted_path = shlex.quote(str(suite_dispatch_path))
+    target_cmd = f"python3 {quoted_path} --skip-root-stage eutectic"
+
+    existed_before = hooks_path.is_file()
+    existing: dict[str, Any] = {}
+    if existed_before:
+        try:
+            loaded = json.loads(hooks_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {
+                "status": "fail",
+                "workspace_root": str(ws_root),
+                "hooks_path": str(hooks_path),
+                "command": target_cmd,
+                "dry_run": dry_run,
+                "changed": False,
+                "error": f"failed to parse existing {hooks_path}: {exc}",
+            }
+        if not isinstance(loaded, dict):
+            return {
+                "status": "fail",
+                "workspace_root": str(ws_root),
+                "hooks_path": str(hooks_path),
+                "command": target_cmd,
+                "dry_run": dry_run,
+                "changed": False,
+                "error": f"existing {hooks_path} must be a JSON object",
+            }
+        existing = json.loads(json.dumps(loaded))
+
+    preserved_groups = sorted(k for k in existing if k != _WORKSPACE_SUITE_GROUP)
+    merged: dict[str, Any] = existing
+
+    events_added: list[str] = []
+    events_updated: list[str] = []
+    events_unchanged: list[str] = []
+
+    # Auto-repair any extra flat lifecycle events (PostInvocation, SessionStart) in eutectic-suite
+    # if previously written with a grouped {matcher, hooks} wrapper.
+    existing_suite = merged.get(_WORKSPACE_SUITE_GROUP)
+    if isinstance(existing_suite, dict):
+        for extra_ev in ("PostInvocation", "SessionStart"):
+            extra_entries = existing_suite.get(extra_ev)
+            if not isinstance(extra_entries, list):
+                continue
+            if any(
+                isinstance(item, dict) and ("hooks" in item or "matcher" in item)
+                for item in extra_entries
+            ):
+                repaired_extra: list[Any] = []
+                for item in extra_entries:
+                    if isinstance(item, dict) and ("hooks" in item or "matcher" in item):
+                        for h_def in item.get("hooks") or []:
+                            if isinstance(h_def, dict):
+                                flat_extra = dict(h_def)
+                                if _command_runs_suite_dispatch(
+                                    str(flat_extra.get("command") or "").strip()
+                                ):
+                                    flat_extra["type"] = "command"
+                                    flat_extra["command"] = target_cmd
+                                    flat_extra.setdefault("timeout", 10)
+                                repaired_extra.append(flat_extra)
+                    else:
+                        repaired_extra.append(item)
+                existing_suite[extra_ev] = repaired_extra
+                events_updated.append(extra_ev)
+
+    for ev_name in _WORKSPACE_SUITE_EVENTS:
+        if ev_name in _FLAT_LIFECYCLE_EVENTS:
+            suite_cur = merged.get(_WORKSPACE_SUITE_GROUP)
+            suite_ev_cur = suite_cur.get(ev_name) if isinstance(suite_cur, dict) else None
+            suite_has_grouped = isinstance(suite_ev_cur, list) and any(
+                isinstance(item, dict) and ("hooks" in item or "matcher" in item)
+                for item in suite_ev_cur
+            )
+
+            already_flat_exact = False
+            if not suite_has_grouped:
+                for group_val in merged.values():
+                    if not isinstance(group_val, dict):
+                        continue
+                    ev_entries = group_val.get(ev_name)
+                    if not isinstance(ev_entries, list):
+                        continue
+                    for entry in ev_entries:
+                        if (
+                            isinstance(entry, dict)
+                            and "hooks" not in entry
+                            and "matcher" not in entry
+                            and str(entry.get("command") or "").strip() == target_cmd
+                        ):
+                            already_flat_exact = True
+                            break
+                    if already_flat_exact:
+                        break
+
+            if already_flat_exact:
+                events_unchanged.append(ev_name)
+                continue
+
+            suite_group_raw = merged.get(_WORKSPACE_SUITE_GROUP)
+            suite_group: dict[str, Any]
+            if not isinstance(suite_group_raw, dict):
+                suite_group = {"enabled": True}
+                merged[_WORKSPACE_SUITE_GROUP] = suite_group
+            else:
+                suite_group = suite_group_raw
+
+            ev_list_raw = suite_group.get(ev_name)
+            ev_list: list[Any] = ev_list_raw if isinstance(ev_list_raw, list) else []
+
+            new_flat_list: list[Any] = []
+            updated_flat = False
+            seen_target_cmd = False
+            for entry in ev_list:
+                if not isinstance(entry, dict):
+                    new_flat_list.append(entry)
+                    continue
+                if "hooks" in entry or "matcher" in entry:
+                    updated_flat = True
+                    hooks_arr = entry.get("hooks")
+                    if isinstance(hooks_arr, list):
+                        for hook_def in hooks_arr:
+                            if not isinstance(hook_def, dict):
+                                continue
+                            flat_def = dict(hook_def)
+                            cmd_str = str(flat_def.get("command") or "").strip()
+                            if _command_runs_suite_dispatch(cmd_str):
+                                flat_def["type"] = "command"
+                                flat_def["command"] = target_cmd
+                                flat_def.setdefault("timeout", 10)
+                                if not seen_target_cmd:
+                                    new_flat_list.append(flat_def)
+                                    seen_target_cmd = True
+                            else:
+                                new_flat_list.append(flat_def)
+                    continue
+
+                cmd_str = str(entry.get("command") or "").strip()
+                if _command_runs_suite_dispatch(cmd_str):
+                    flat_def = dict(entry)
+                    flat_def["type"] = "command"
+                    flat_def["command"] = target_cmd
+                    flat_def.setdefault("timeout", 10)
+                    if flat_def != entry or seen_target_cmd:
+                        updated_flat = True
+                    if not seen_target_cmd:
+                        new_flat_list.append(flat_def)
+                        seen_target_cmd = True
+                else:
+                    new_flat_list.append(entry)
+
+            if seen_target_cmd:
+                suite_group[ev_name] = new_flat_list
+                events_updated.append(ev_name)
+            else:
+                new_flat_list.append(
+                    {
+                        "type": "command",
+                        "command": target_cmd,
+                        "timeout": 10,
+                    }
+                )
+                suite_group[ev_name] = new_flat_list
+                if updated_flat:
+                    events_updated.append(ev_name)
+                else:
+                    events_added.append(ev_name)
+            continue
+
+        desired_matcher = _WORKSPACE_SUITE_MATCHERS[ev_name]
+
+        already_exact = False
+        for group_val in merged.values():
+            if not isinstance(group_val, dict):
+                continue
+            ev_entries = group_val.get(ev_name)
+            if not isinstance(ev_entries, list):
+                continue
+            for entry in ev_entries:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("matcher") or "") != desired_matcher:
+                    continue
+                for hook_def in entry.get("hooks") or []:
+                    if (
+                        isinstance(hook_def, dict)
+                        and str(hook_def.get("command") or "").strip() == target_cmd
+                    ):
+                        already_exact = True
+                        break
+                if already_exact:
+                    break
+            if already_exact:
+                break
+
+        if already_exact:
+            events_unchanged.append(ev_name)
+            continue
+
+        suite_group_raw = merged.get(_WORKSPACE_SUITE_GROUP)
+        if not isinstance(suite_group_raw, dict):
+            suite_group = {"enabled": True}
+            merged[_WORKSPACE_SUITE_GROUP] = suite_group
+        else:
+            suite_group = suite_group_raw
+
+        ev_list_raw = suite_group.get(ev_name)
+        if not isinstance(ev_list_raw, list):
+            ev_list = []
+            suite_group[ev_name] = ev_list
+        else:
+            ev_list = ev_list_raw
+
+        updated_in_place = False
+        for idx, entry in enumerate(ev_list):
+            if not isinstance(entry, dict):
+                continue
+            hooks_arr = entry.get("hooks")
+            if isinstance(hooks_arr, list):
+                for hook_def in hooks_arr:
+                    if isinstance(hook_def, dict) and _command_runs_suite_dispatch(
+                        str(hook_def.get("command") or "")
+                    ):
+                        hook_def["type"] = "command"
+                        hook_def["command"] = target_cmd
+                        hook_def.setdefault("timeout", 10)
+                        entry["matcher"] = desired_matcher
+                        updated_in_place = True
+                        break
+            elif _command_runs_suite_dispatch(str(entry.get("command") or "")):
+                flat_upgraded = dict(entry)
+                flat_upgraded["type"] = "command"
+                flat_upgraded["command"] = target_cmd
+                flat_upgraded.setdefault("timeout", 10)
+                ev_list[idx] = {
+                    "matcher": desired_matcher,
+                    "hooks": [flat_upgraded],
+                }
+                updated_in_place = True
+            if updated_in_place:
+                break
+
+        if updated_in_place:
+            events_updated.append(ev_name)
+        else:
+            ev_list.append(
+                {
+                    "matcher": desired_matcher,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": target_cmd,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            )
+            events_added.append(ev_name)
+
+    changed = bool(events_added or events_updated or not existed_before)
+    if changed and not dry_run:
+        hooks_path.parent.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(merged, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".hooks_", suffix=".tmp", dir=str(hooks_path.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+            os.replace(tmp_name, hooks_path)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            return {
+                "status": "fail",
+                "workspace_root": str(ws_root),
+                "hooks_path": str(hooks_path),
+                "command": target_cmd,
+                "dry_run": dry_run,
+                "changed": False,
+                "error": f"failed to write {hooks_path}: {exc}",
+            }
+
+    git_excluded, git_exclude_source, git_exclude_note = _check_git_exclude_status(ws_root)
+    return {
+        "status": "ok",
+        "workspace_root": str(ws_root),
+        "hooks_path": str(hooks_path),
+        "command": target_cmd,
+        "dry_run": dry_run,
+        "changed": changed,
+        "created": not existed_before,
+        "events_added": events_added,
+        "events_updated": events_updated,
+        "events_unchanged": events_unchanged,
+        "preserved_groups": preserved_groups,
+        "git_excluded": git_excluded,
+        "git_exclude_source": git_exclude_source,
+        "git_exclude_note": git_exclude_note,
+        "hooks_config": merged,
+    }
+
+
+def format_install_workspace_hooks_report(report: dict[str, Any]) -> str:
+    """Format an install_workspace_hooks() dictionary into a concise human-readable report."""
+    status = str(report.get("status") or "fail").upper()
+    mode = " (DRY RUN)" if report.get("dry_run") else ""
+    lines = [
+        f"Eutectic install-workspace-hooks{mode}: {status}",
+        f"Workspace root  : {report.get('workspace_root', '')}",
+        f"Hooks file      : {report.get('hooks_path', '')}",
+        f"Suite command   : {report.get('command', '')}",
+    ]
+    if report.get("error"):
+        lines.append(f"Error           : {report['error']}")
+        return "\n".join(lines)
+    lines.append(f"Changed         : {bool(report.get('changed'))}")
+    if report.get("events_added"):
+        lines.append(f"Events added    : {', '.join(report['events_added'])}")
+    if report.get("events_updated"):
+        lines.append(f"Events updated  : {', '.join(report['events_updated'])}")
+    if report.get("events_unchanged"):
+        lines.append(f"Events unchanged: {', '.join(report['events_unchanged'])}")
+    if report.get("preserved_groups"):
+        lines.append(f"Preserved groups: {', '.join(report['preserved_groups'])}")
+    exclude_status = "yes" if report.get("git_excluded") else "no"
+    lines.append(f"Git excluded    : {exclude_status} ({report.get('git_exclude_note', '')})")
+    return "\n".join(lines)
+
+
+def _check_workspace_hooks_wiring(cwd: str) -> dict[str, Any]:
+    """Walk up to workspace/Git root and verify .agents/hooks.json wires child-worker hooks cleanly."""
+    ws_root = _resolve_workspace_root(cwd)
+    ws_hooks = ws_root / ".agents" / "hooks.json"
+    remediation = f"eutectic install-workspace-hooks --root {ws_root}"
+    if not ws_hooks.is_file():
+        return {
+            "name": "workspace_hooks_wiring",
+            "status": "warn",
+            "workspace_root": str(ws_root),
+            "path": str(ws_hooks),
+            "present": False,
+            "worker_hooks_wired": False,
+            "wired_events": [],
+            "remediation": remediation,
+            "details": (
+                f"missing workspace .agents/hooks.json for child swarm workers; run: {remediation}"
+            ),
+            "warnings": [
+                f"workspace {ws_hooks} missing child-worker hook wiring (suite_dispatch.py / eutectic_hook.py); "
+                f"run: {remediation}"
+            ],
+        }
+    issues: list[str] = []
+    warnings: list[str] = []
+    wired_events: set[str] = set()
+    try:
+        loaded = json.loads(ws_hooks.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "name": "workspace_hooks_wiring",
+            "status": "fail",
+            "workspace_root": str(ws_root),
+            "path": str(ws_hooks),
+            "present": True,
+            "worker_hooks_wired": False,
+            "wired_events": [],
+            "remediation": remediation,
+            "details": f"invalid workspace hooks JSON: {exc}; run {remediation}",
+            "issues": [str(exc)],
+            "warnings": [str(exc)],
+        }
+    if not isinstance(loaded, dict):
+        msg = f"workspace {ws_hooks} root must be a JSON object; run {remediation}"
+        return {
+            "name": "workspace_hooks_wiring",
+            "status": "fail",
+            "workspace_root": str(ws_root),
+            "path": str(ws_hooks),
+            "present": True,
+            "worker_hooks_wired": False,
+            "wired_events": [],
+            "remediation": remediation,
+            "details": msg,
+            "issues": [msg],
+            "warnings": [],
+        }
+
+    def _inspect_hook_command(grp: str, ev: str, hook_def: dict[str, Any]) -> None:
+        cmd = str(hook_def.get("command") or "").strip()
+        if cmd.startswith(("python3 ./hooks/", "python ./hooks/")):
+            rel_target = cmd.split("./", 1)[1].split()[0]
+            if not (ws_root / ".agents" / rel_target).is_file():
+                warnings.append(
+                    f"{grp}.{ev}: relative command target './{rel_target}' "
+                    "not found under .agents/ (may break in worktrees)"
+                )
+        if "--skip-stage" in cmd and "eutectic" in cmd:
+            warnings.append(
+                f"{grp}.{ev}: eutectic stage explicitly skipped in workspace hook"
+            )
+        if _command_wires_child_worker_hooks(cmd):
+            wired_events.add(str(ev))
+
+    for group_name, group_val in loaded.items():
+        if not isinstance(group_val, dict):
+            continue
+        for ev_name, entries in group_val.items():
+            if ev_name in ("enabled", "description", "version"):
+                continue
+            if not isinstance(entries, list):
+                if ev_name in (_FLAT_LIFECYCLE_EVENTS | _GROUPED_TOOL_EVENTS):
+                    issues.append(
+                        f"{group_name}.{ev_name}: expected a JSON array of hook entries; "
+                        f"run {remediation}"
+                    )
+                continue
+            if ev_name in _FLAT_LIFECYCLE_EVENTS:
+                for entry in entries:
+                    if not isinstance(entry, dict) or "hooks" in entry or "matcher" in entry:
+                        issues.append(
+                            f"{group_name}.{ev_name}: lifecycle event uses a {{matcher, hooks}} wrapper "
+                            f"instead of a flat handler list; run {remediation}"
+                        )
+                        continue
+                    _inspect_hook_command(group_name, ev_name, entry)
+            elif ev_name in _GROUPED_TOOL_EVENTS:
+                for entry in entries:
+                    if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                        issues.append(
+                            f"{group_name}.{ev_name}: tool event must use grouped {{matcher, hooks}} entries; "
+                            f"run {remediation}"
+                        )
+                        continue
+                    for hook_def in entry.get("hooks") or []:
+                        if isinstance(hook_def, dict):
+                            _inspect_hook_command(group_name, ev_name, hook_def)
+            else:
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    if isinstance(entry.get("hooks"), list):
+                        for hook_def in entry.get("hooks") or []:
+                            if isinstance(hook_def, dict):
+                                _inspect_hook_command(group_name, ev_name, hook_def)
+                    else:
+                        _inspect_hook_command(group_name, ev_name, entry)
+
+    worker_hooks_wired = "PreToolUse" in wired_events
+    if not worker_hooks_wired:
+        warnings.append(
+            f"workspace {ws_hooks} does not wire suite_dispatch.py or eutectic_hook.py on PreToolUse "
+            f"for child swarm workers; run: {remediation}"
+        )
+    if issues:
+        return {
+            "name": "workspace_hooks_wiring",
+            "status": "fail",
+            "workspace_root": str(ws_root),
+            "path": str(ws_hooks),
+            "present": True,
+            "worker_hooks_wired": worker_hooks_wired,
+            "wired_events": sorted(wired_events),
+            "remediation": remediation,
+            "details": f"invalid workspace hooks schema in {ws_hooks}; run {remediation}",
+            "issues": issues,
+            "warnings": warnings,
+        }
+    return {
+        "name": "workspace_hooks_wiring",
+        "status": "warn" if warnings else "ok",
+        "workspace_root": str(ws_root),
+        "path": str(ws_hooks),
+        "present": True,
+        "worker_hooks_wired": worker_hooks_wired,
+        "wired_events": sorted(wired_events),
+        "remediation": "" if worker_hooks_wired else remediation,
+        "issues": [],
+        "warnings": warnings,
+    }
+
+
+def _run_synthetic_harness_replays(cfg: RouterConfig) -> list[dict[str, Any]]:
+    """Replay isolated synthetic payloads across Claude Code, Google Antigravity, and Gemini CLI."""
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="eutectic_doctor_replay_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        env_patch = {
+            "EUTECTIC_QUOTA_CACHE_PATH": str(tmp_dir / "quota.json"),
+            "EUTECTIC_EDIT_STATE_PATH": str(tmp_dir / "edits.json"),
+            "EUTECTIC_PROSE_STATE_PATH": str(tmp_dir / "prose.json"),
+            "EUTECTIC_ROSTER_STATE_PATH": str(tmp_dir / "roster.json"),
+        }
+        old_env = {k: os.environ.get(k) for k in env_patch}
+        os.environ.update(env_patch)
+        try:
+            # 1. Claude Code: Task routing + PostToolUse stdout-bloat advisory
+            cc_cfg = RouterConfig.default("claude-code")
+            cc_task = decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "doc-cc-1",
+                    "tool_name": "Task",
+                    "tool_input": {
+                        "description": "commit-lint",
+                        "prompt": "[grunt-low] Run lint and atomic git commit.",
+                        "model": "opus",
+                    },
+                },
+                cfg=cc_cfg,
+            )
+            cc_post = decide(
+                {
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "doc-cc-1",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "pytest -vv"},
+                    "tool_response": {"stdout": "x" * 30_000},
+                },
+                cfg=cc_cfg,
+            )
+            cc_ok = (
+                isinstance(cc_task.get("hookSpecificOutput"), dict)
+                and cc_task["hookSpecificOutput"].get("updatedInput", {}).get("model") == "haiku"
+                and isinstance(cc_post.get("hookSpecificOutput"), dict)
+                and "shell.verbose_output_warning"
+                in str(cc_post["hookSpecificOutput"].get("additionalContext") or "")
+            )
+            results.append(
+                {
+                    "name": "replay_claude_code",
+                    "harness": "Claude Code",
+                    "status": "ok" if cc_ok else "fail",
+                    "details": "Task routing + PostToolUse verbose stdout advisory",
+                }
+            )
+
+            # 2. Google Antigravity (root coordinator): swarm_wait deadlock guard
+            coord_tr = tmp_dir / "coord.jsonl"
+            coord_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Run task"}),
+                        json.dumps(
+                            {
+                                "step_index": 1,
+                                "type": "PLANNER_RESPONSE",
+                                "tool_calls": [{"name": "swarm", "args": {"action": "status"}}],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "step_index": 2,
+                                "type": "GENERIC",
+                                "status": "DONE",
+                                "content": json.dumps(
+                                    {
+                                        "head": 5,
+                                        "members": [
+                                            {"name": "coordinator", "state": "working"},
+                                            {"name": "builder-1", "state": "waiting"},
+                                        ],
+                                    }
+                                ),
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ag_root_deny = decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "doc-ag-root",
+                    "modelName": "orchestrator (carbon)",
+                    "transcriptPath": str(coord_tr),
+                    "toolCall": {"name": "swarm_wait", "args": {"since": 5}},
+                },
+                cfg=cfg,
+            )
+            ag_root_ok = ag_root_deny.get("decision") == "deny" and (
+                "swarm.wait_without_active_worker_denied" in str(ag_root_deny.get("reason") or "")
+            )
+            results.append(
+                {
+                    "name": "replay_antigravity_root",
+                    "harness": "Google Antigravity (root)",
+                    "status": "ok" if ag_root_ok else "fail",
+                    "details": "coordinator swarm_wait zero-working-worker deadlock denial",
+                }
+            )
+
+            # 3. Google Antigravity (child worker): context horizon + read-only POLA
+            worker_tr = tmp_dir / "worker.jsonl"
+            worker_rows = [
+                json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@sc [scout]\nInspect src/."}),
+                *[
+                    json.dumps({"step_index": i + 1, "type": "PLANNER_RESPONSE", "content": f"step {i}"})
+                    for i in range(20)
+                ],
+            ]
+            worker_tr.write_text("\n".join(worker_rows) + "\n", encoding="utf-8")
+            ag_w_horizon = decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "doc-ag-worker",
+                    "modelName": cfg.models.builder_high,
+                    "transcriptPath": str(worker_tr),
+                    "toolCall": {"name": "read_file", "args": {"Path": "/repo/src/app.py"}},
+                },
+                cfg=cfg,
+            )
+            ag_w_pola = decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "doc-ag-worker",
+                    "modelName": cfg.models.builder_high,
+                    "transcriptPath": str(worker_tr),
+                    "toolCall": {"name": "execute_command", "args": {"CommandLine": "touch src/x.py"}},
+                },
+                cfg=cfg,
+            )
+            ag_worker_ok = (
+                ag_w_horizon.get("decision") == "deny"
+                and "worker.context_horizon_exceeded" in str(ag_w_horizon.get("reason") or "")
+                and ag_w_pola.get("decision") == "deny"
+            )
+            results.append(
+                {
+                    "name": "replay_antigravity_worker",
+                    "harness": "Google Antigravity (child worker)",
+                    "status": "ok" if ag_worker_ok else "fail",
+                    "details": "worker context horizon + expanded shell tool enforcement",
+                }
+            )
+
+            # 4. Gemini CLI: BeforeTool worker shell POLA + AfterTool verbose stdout advisory
+            gem_pola_tr = tmp_dir / "gem_scout.jsonl"
+            gem_pola_tr.write_text(
+                json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@sc [scout]\nRead only."})
+                + "\n",
+                encoding="utf-8",
+            )
+            gem_before = decide(
+                {
+                    "hook_event_name": "BeforeTool",
+                    "session_id": "doc-gem-1",
+                    "transcript_path": str(gem_pola_tr),
+                    "tool_name": "run_shell_command",
+                    "tool_input": {"command": "python3 -c \"open('src/a.py','w').write('x')\""},
+                },
+                cfg=cfg,
+            )
+            gem_after = decide(
+                {
+                    "hook_event_name": "AfterTool",
+                    "session_id": "doc-gem-1",
+                    "tool_name": "run_shell_command",
+                    "tool_input": {"command": "pytest"},
+                    "tool_response": {"output": "y" * 30_000},
+                },
+                cfg=cfg,
+            )
+            gem_ok = (
+                gem_before.get("decision") == "deny"
+                and "worker.readonly_pola_denied" in str(gem_before.get("reason") or "")
+                and isinstance(gem_after.get("hookSpecificOutput"), dict)
+                and "shell.verbose_output_warning"
+                in str(gem_after["hookSpecificOutput"].get("additionalContext") or "")
+            )
+            results.append(
+                {
+                    "name": "replay_gemini_cli",
+                    "harness": "Gemini CLI",
+                    "status": "ok" if gem_ok else "fail",
+                    "details": "BeforeTool inline-write POLA denial + AfterTool stdout advisory",
+                }
+            )
+        finally:
+            for k, old_val in old_env.items():
+                if old_val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_val
+    return results
+
+
+def run_doctor(cwd: str = "", preset: str = "") -> dict[str, Any]:
+    """Run end-to-end hook wiring, config, and cross-harness synthetic replay diagnostics."""
+    plugin_root = Path(__file__).resolve().parents[2]
+    cfg = load_config(cwd=cwd, preset_override=preset)
+    checks: list[dict[str, Any]] = [
+        _check_plugin_hooks_json(plugin_root),
+        _check_workspace_hooks_wiring(cwd),
+        {
+            "name": "config_load",
+            "status": "warn" if cfg.config_warnings else "ok",
+            "preset": cfg.preset,
+            "sources": list(cfg.sources),
+            "warnings": list(cfg.config_warnings),
+        },
+        *_run_synthetic_harness_replays(cfg),
+    ]
+    statuses = [str(c.get("status") or "fail") for c in checks]
+    overall = "fail" if "fail" in statuses else ("warn" if "warn" in statuses else "ok")
+    return {
+        "status": overall,
+        "version": __version__,
+        "plugin_root": str(plugin_root),
+        "checks": checks,
+    }
+
+
+def format_doctor_report(report: dict[str, Any]) -> str:
+    """Format a run_doctor() dictionary into a concise human-readable diagnostic report."""
+    lines = [
+        f"Eutectic Doctor ({report.get('version', __version__)}): {str(report.get('status', 'fail')).upper()}",
+        f"Plugin root: {report.get('plugin_root', '')}",
+        "Checks:",
+    ]
+    for chk in report.get("checks") or []:
+        if not isinstance(chk, dict):
+            continue
+        status = str(chk.get("status") or "fail").upper()
+        name = str(chk.get("name") or "")
+        detail = str(chk.get("details") or chk.get("path") or "")
+        lines.append(f"  [{status}] {name}" + (f": {detail}" if detail else ""))
+        seen_items: set[str] = set()
+        for item in [*(chk.get("issues") or []), *(chk.get("warnings") or [])]:
+            item_str = str(item)
+            if item_str not in seen_items:
+                seen_items.add(item_str)
+                lines.append(f"    - {item_str}")
+    return "\n".join(lines)
 
 
 def _run_self_test(cwd: str = "", preset: str = "") -> int:
@@ -319,8 +1471,12 @@ def _run_self_test(cwd: str = "", preset: str = "") -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Entrypoint for hook execution (stdin JSON), --self-test, --version, --refresh-quota, --replay, and --explain."""
+    """Entrypoint for hook execution (stdin JSON), doctor, install-workspace-hooks, --self-test, --version, --refresh-quota, --replay, and --explain."""
     args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "doctor":
+        args_list = ["--doctor", *args_list[1:]]
+    elif args_list and args_list[0] == "install-workspace-hooks":
+        args_list = ["--install-workspace-hooks", *args_list[1:]]
 
     if "--refresh-quota" in args_list:
         cfg = load_config()
@@ -333,6 +1489,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if (
         has_replay
         or has_audit_packet
+        or "--doctor" in args_list
+        or "--install-workspace-hooks" in args_list
         or "--explain" in args_list
         or "--self-test" in args_list
         or "--version" in args_list
@@ -341,6 +1499,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         parser = _build_explain_parser()
         parsed = parser.parse_args(args_list)
+        if parsed.install_workspace_hooks:
+            target_root = parsed.root or parsed.cwd
+            inst_report = install_workspace_hooks(root=target_root, dry_run=parsed.dry_run)
+            if parsed.json:
+                print(json.dumps(inst_report, indent=2))
+            else:
+                print(format_install_workspace_hooks_report(inst_report))
+            return 0 if inst_report.get("status") == "ok" else 1
+        if parsed.doctor:
+            report = run_doctor(cwd=parsed.cwd or parsed.root, preset=parsed.preset)
+            if parsed.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(format_doctor_report(report))
+            return 0 if report.get("status") != "fail" else 1
         if parsed.self_test:
             return _run_self_test(cwd=parsed.cwd, preset=parsed.preset)
         if parsed.audit_packet:
@@ -414,11 +1587,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             hook_resp = exp.to_hook_response()
 
+        eff_profiles = cfg.efficiency_profiles_map() if cfg.model_efficiency_profiles else None
+        cost_comp = (
+            compare_effective_task_costs(exp.effective_model, profiles=eff_profiles)
+            if exp.effective_model
+            else None
+        )
         if parsed.pretty:
-            print(format_explanation(exp, harness=eff_harness, hook_response=hook_resp))
+            print(
+                format_explanation(
+                    exp,
+                    harness=eff_harness,
+                    hook_response=hook_resp,
+                    cost_comparison=cost_comp,
+                )
+            )
         else:
             out_dict = exp.to_dict()
             out_dict["harness"] = eff_harness
+            out_dict["effective_cost_comparison"] = cost_comp
             out_dict["hook_response"] = hook_resp
             print(json.dumps(out_dict, indent=2))
         return 0
@@ -428,7 +1615,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         out = decide(payload if isinstance(payload, dict) else {})
-    except Exception:
+    except Exception as exc:
+        sys.stderr.write(f"eutectic [hook-error]: {type(exc).__name__}: {exc}\n")
         is_empty_failopen = (
             '"PostToolUse"' in raw
             or '"hook_event_name"' in raw

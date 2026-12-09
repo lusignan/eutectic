@@ -2,11 +2,11 @@
   "eutectic": {
     "PreToolUse": [
       {
-        "matcher": ".*swarm.*|invoke_subagent|run_workflow|schedule|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|read_file|grep_search|find_by_name|list_dir|run_command|manage_task",
+        "matcher": ".*swarm.*|invoke_subagent|run_workflow|schedule|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|read_file|grep_search|find_by_name|list_dir|run_command|execute_command|run_shell_command|shell|terminal|Bash|manage_task",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./hooks/eutectic_hook.py",
+            "command": "python3 -c \"import os,runpy,sys;r=next((d for d in (os.environ.get('PLUGIN_ROOT',''),os.environ.get('CLAUDE_PLUGIN_ROOT',''),'.',os.path.expanduser('~/.gemini/config/plugins/eutectic')) if d and os.path.isfile(os.path.join(d,'hooks','eutectic_hook.py'))),'');(runpy.run_path(os.path.join(r,'hooks','eutectic_hook.py'),run_name='__main__') if r else sys.exit(__import__('eutectic.cli',fromlist=['main']).main()))\"",
             "timeout": 10
           }
         ]
@@ -14,11 +14,11 @@
     ],
     "PostToolUse": [
       {
-        "matcher": ".*swarm.*",
+        "matcher": ".*swarm.*|run_command|execute_command|run_shell_command|shell|terminal|Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./hooks/eutectic_hook.py",
+            "command": "python3 -c \"import os,runpy,sys;r=next((d for d in (os.environ.get('PLUGIN_ROOT',''),os.environ.get('CLAUDE_PLUGIN_ROOT',''),'.',os.path.expanduser('~/.gemini/config/plugins/eutectic')) if d and os.path.isfile(os.path.join(d,'hooks','eutectic_hook.py'))),'');(runpy.run_path(os.path.join(r,'hooks','eutectic_hook.py'),run_name='__main__') if r else sys.exit(__import__('eutectic.cli',fromlist=['main']).main()))\"",
             "timeout": 10
           }
         ]

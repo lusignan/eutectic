@@ -20,8 +20,10 @@ from eutectic import (
     decide,
     detect_harness,
     explain_swarm_route,
+    install_workspace_hooks,
     load_config,
     main,
+    run_doctor,
 )
 
 
@@ -197,7 +199,10 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         self.assertAlmostEqual(snap["claude_reset_ts"], t_reset, places=2)
 
     def test_role_slot_json_keys_and_multi_provider_preset(self) -> None:
-        self.assertEqual(set(MODEL_PRESETS.keys()), {"antigravity", "claude-code", "multi-provider"})
+        self.assertEqual(
+            set(MODEL_PRESETS.keys()),
+            {"antigravity", "claude-code", "cost-optimal", "multi-provider"},
+        )
 
         custom_json = self.tmp_dir / "role_slots.json"
         custom_json.write_text(
@@ -677,7 +682,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         self.assertIn("audit.spec_audit_loop_denied", hso["permissionDecisionReason"])
         self.assertIn("max_spec_audit_rounds=2", hso["permissionDecisionReason"])
 
-        # [allow-spec-audit] overrides cap; Stage 4 git diff audit is not treated as spec-only.
+        # [allow-spec-audit] overrides cap; explicit [cross-audit] stays on opus (Builder != Auditor).
         self.assertEqual(
             decide(
                 {
@@ -693,22 +698,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
                 },
                 cfg=cfg,
             ),
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
-                    "permissionDecisionReason": (
-                        "Eutectic [carbon.prose_audit_cap_redirect]: Consecutive Architect "
-                        "prose-audit cap reached (max_prose_audit_rounds=2) without an intervening "
-                        "Builder spawn; redirected to sonnet."
-                    ),
-                    "updatedInput": {
-                        "description": "spec-cross-audit-ov",
-                        "model": "sonnet",
-                        "prompt": spec_prompt,
-                    },
-                }
-            },
+            {},
         )
 
         # Code-mutating Builder resets count and spec_count so subsequent spec audit is allowed on opus.
@@ -760,6 +750,155 @@ class TestCrossHarnessAndPresets(RouterTestBase):
             ),
             {},
         )
+
+    def test_cost_optimal_non_frontier_routing_and_workspace_hooks_flat_lifecycle_migration(self) -> None:
+        cost_cfg = RouterConfig.default("cost-optimal")
+        frontier_models = {"gemini-4-carbon-high", "claude-opus-5-5-high"}
+
+        # 1. Healthy & 429-exhausted [builder-xhigh], [builder-high], [scout], and [cross-audit]
+        #    spend 0% frontier tokens across Antigravity and Claude Code adapters.
+        cc_scout = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-cost-opt",
+                "tool_name": "Task",
+                "tool_input": {
+                    "description": "code-scout",
+                    "model": "claude-sonnet-5-5-high",
+                    "prompt": "@code-scout [scout]\nInspect src/parser.py call graph.",
+                },
+            },
+            cfg=cost_cfg,
+        )
+        self.assertEqual(
+            cc_scout["hookSpecificOutput"]["updatedInput"]["model"],
+            "gemini-4-hydrogen-high",
+        )
+
+        cc_cross_healthy = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-cost-opt",
+                "tool_name": "Task",
+                "tool_input": {
+                    "description": "diff-auditor",
+                    "model": "claude-opus-5-5-high",
+                    "prompt": "@diff-auditor [cross-audit]\nAudit git diff of src/parser.py; do NOT call edit_file.",
+                },
+            },
+            cfg=cost_cfg,
+        )
+        self.assertEqual(
+            cc_cross_healthy["hookSpecificOutput"]["updatedInput"]["model"],
+            "gemini-4-neon-high",
+        )
+
+        ag_failover_xhigh = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "ag-cost-opt-429",
+                "lastUserInput": "[primary-exhausted] continue build",
+                "toolCall": {
+                    "name": "swarm",
+                    "args": {
+                        "action": "add",
+                        "name": "core-b",
+                        "brief": "@core-b [builder-xhigh]\nImplement state machine in src/sm.py.",
+                    },
+                },
+            },
+            cfg=cost_cfg,
+        )
+        self.assertEqual(ag_failover_xhigh["overwrite"]["model"], "gemini-4-hydrogen-xhigh")
+        self.assertNotIn(ag_failover_xhigh["overwrite"]["model"], frontier_models)
+
+        ag_cross_429 = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "ag-cost-opt-429",
+                "lastUserInput": "[primary-exhausted] audit diff",
+                "toolCall": {
+                    "name": "swarm",
+                    "args": {
+                        "action": "add",
+                        "name": "diff-auditor",
+                        "brief": "@diff-auditor [cross-audit]\nAudit git diff of src/sm.py; do NOT call edit_file.",
+                    },
+                },
+            },
+            cfg=cost_cfg,
+        )
+        self.assertEqual(ag_cross_429["overwrite"]["model"], "gemini-4-neon-high")
+        self.assertNotIn(ag_cross_429["overwrite"]["model"], frontier_models)
+
+        # 2. Workspace .agents/hooks.json auto-migrates grouped PreInvocation/Stop to flat handler lists
+        #    while preserving custom PreToolUse hook groups and passing --doctor.
+        ws_repo = self.tmp_dir / "flat_lifecycle_repo"
+        (ws_repo / ".git").mkdir(parents=True)
+        (ws_repo / ".agents").mkdir(parents=True)
+        hooks_json = ws_repo / ".agents" / "hooks.json"
+        custom_group = {
+            "enabled": True,
+            "PreToolUse": [
+                {
+                    "matcher": "run_command|Bash",
+                    "hooks": [{"type": "command", "command": "python3 /opt/guard.py", "timeout": 10}],
+                }
+            ],
+        }
+        hooks_json.write_text(
+            json.dumps(
+                {
+                    "repo-publish-guard": custom_group,
+                    "eutectic-suite": {
+                        "enabled": True,
+                        "PreInvocation": [
+                            {
+                                "matcher": ".*",
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": "python3 /old/hooks/suite_dispatch.py --skip-root-stage eutectic",
+                                        "timeout": 10,
+                                    }
+                                ],
+                            }
+                        ],
+                        "Stop": [
+                            {
+                                "matcher": ".*",
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": "python3 /old/hooks/suite_dispatch.py --skip-root-stage eutectic",
+                                        "timeout": 10,
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        doc_fail = run_doctor(cwd=str(ws_repo))
+        self.assertEqual(doc_fail["status"], "fail")
+        inst = install_workspace_hooks(root=str(ws_repo))
+        self.assertEqual(inst["status"], "ok")
+        self.assertIn("PreInvocation", inst["events_updated"])
+        self.assertIn("Stop", inst["events_updated"])
+        repaired = json.loads(hooks_json.read_text(encoding="utf-8"))
+        self.assertEqual(repaired["repo-publish-guard"], custom_group)
+        for flat_ev in ("PreInvocation", "Stop"):
+            self.assertNotIn("matcher", repaired["eutectic-suite"][flat_ev][0])
+            self.assertNotIn("hooks", repaired["eutectic-suite"][flat_ev][0])
+            self.assertEqual(repaired["eutectic-suite"][flat_ev][0]["command"], inst["command"])
+        for grp_ev in ("PreToolUse", "PostToolUse"):
+            self.assertIn("matcher", repaired["eutectic-suite"][grp_ev][0])
+            self.assertEqual(repaired["eutectic-suite"][grp_ev][0]["hooks"][0]["command"], inst["command"])
+        self.assertEqual(run_doctor(cwd=str(ws_repo))["status"], "ok")
 
 
 if __name__ == "__main__":

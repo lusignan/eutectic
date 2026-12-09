@@ -133,6 +133,8 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
         prose_state_path = tmp_dir / "prose_audit_rounds.json"
         roster_state_path = tmp_dir / "worker_roster.json"
         brain_dir = tmp_dir / "brain"
+        home_dir = tmp_dir / "home"
+        home_dir.mkdir(parents=True, exist_ok=True)
 
         conv_256 = brain_dir / "conv_256k" / ".system_generated" / "logs"
         tr_256 = conv_256 / "transcript.jsonl"
@@ -155,6 +157,7 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
         env_backup = dict(os.environ)
         os.environ.update(
             {
+                "HOME": str(home_dir),
                 "EUTECTIC_QUOTA_CACHE_PATH": str(cache_path),
                 "EUTECTIC_EDIT_STATE_PATH": str(edit_state_path),
                 "EUTECTIC_PROSE_STATE_PATH": str(prose_state_path),
@@ -326,11 +329,12 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
                 )
             )
 
-            # Cold subprocess invocations via /usr/bin/python3 (or current executable on Windows)
-            py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+            # Cold subprocess invocations using the active Python interpreter and isolated HOME
+            py_bin = sys.executable
             sub_payload = json.dumps(workloads[0][1])
             clean_env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home_dir),
                 "EUTECTIC_QUOTA_CACHE_PATH": str(cache_path),
                 "EUTECTIC_EDIT_STATE_PATH": str(edit_state_path),
                 "EUTECTIC_PROSE_STATE_PATH": str(prose_state_path),
@@ -339,6 +343,13 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
                 "EUTECTIC_CLAUDE_QUOTA": "0.55",
                 "EUTECTIC_GEMINI_QUOTA": "0.93",
                 "EUTECTIC_DISABLE_GLOBAL_CONFIG": "1",
+                "EUTECTIC_CONFIG_PATH": "",
+                "MODEL_ROUTER_CONFIG_PATH": "",
+                "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
+                "AGY_ROUTER_CONFIG_PATH": "",
+                "AGY_ROUTER_DISABLE_GLOBAL_CONFIG": "1",
+                "ANTIGRAVITY_LS_ADDRESS": "",
+                "ANTIGRAVITY_CSRF_TOKEN": "",
             }
             for win_key in ("SYSTEMROOT", "SystemRoot", "COMSPEC", "WINDIR", "TEMP", "TMP"):
                 if win_key in os.environ:
@@ -361,7 +372,7 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
 
             results.append(
                 _summarize(
-                    f"Cold hook subprocess (`{Path(py_bin).name} ./hooks/eutectic_hook.py`)",
+                    "Cold hook subprocess (`python3 ./hooks/eutectic_hook.py`)",
                     cold_samples_ms,
                     cold_iterations,
                 )

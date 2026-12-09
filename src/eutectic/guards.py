@@ -3,21 +3,45 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
+import math
 import os
 import posixpath
 import re
+import secrets
+import stat
+import subprocess
+import tempfile
 import time
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .config import RouterConfig, turn_edits_state_path
-from .quota import atomic_write_json, parse_iso_utc
+from .config import (
+    RouterConfig,
+    prose_audit_state_path,
+    quota_cache_path,
+    state_hmac_key_path,
+    turn_edits_state_path,
+    worker_diff_baselines_dir,
+    worker_roster_state_path,
+)
+from .quota import (
+    _FENCED_CODE_BLOCK_RE,
+    _MESSAGE_ENVELOPE_SENDER_RE,
+    _MESSAGE_ENVELOPE_START_RE,
+    _SYSTEM_WRAPPER_BOILERPLATE_RE,
+    atomic_write_json,
+    parse_iso_utc,
+)
 from .text import (
     _WORKER_TAG_RE,
     BYPASS_TURN_FLAGS,
+    EMPTY_WAIT_OVERRIDE_FLAGS,
     INLINE_EDIT_TURN_FLAGS,
+    LARGE_DIFF_OVERRIDE_FLAGS,
     LONG_WORKER_OVERRIDE_FLAGS,
     PARENT_READ_OVERRIDE_FLAGS,
     REREAD_OVERRIDE_FLAGS,
@@ -56,11 +80,13 @@ READ_TOOLS: frozenset[str] = frozenset({
 SHELL_TOOLS: frozenset[str] = frozenset({
     "run_command",
     "Bash",
+    "execute_command",
+    "run_shell_command",
+    "shell",
+    "terminal",
 })
 
-EXECUTOR_OP_TOOLS: frozenset[str] = READ_TOOLS | frozenset({
-    "run_command",
-})
+EXECUTOR_OP_TOOLS: frozenset[str] = READ_TOOLS | SHELL_TOOLS
 
 _ALL_EDIT_TOOLS: frozenset[str] = EDIT_TOOLS | frozenset({
     "Edit",
@@ -96,10 +122,15 @@ _GOVERNANCE_STATUS_FILENAMES: frozenset[str] = frozenset({
 })
 
 _STATUS_SLICE_EXTENSIONS: frozenset[str] = frozenset({
+    ".md",
     ".log",
     ".txt",
     ".json",
-    ".md",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".diff",
+    ".patch",
 })
 
 _LOCKED_TEST_BASENAMES: frozenset[str] = frozenset({
@@ -148,7 +179,9 @@ _WORKER_GRUNT_TAGS: frozenset[str] = frozenset({
 })
 
 _MUTATING_GIT_SUBCOMMANDS: frozenset[str] = frozenset({
+    "add",
     "commit",
+    "push",
     "reset",
     "merge",
     "checkout",
@@ -188,7 +221,32 @@ _MUTATING_FS_COMMANDS: frozenset[str] = frozenset({
     "install",
     "ln",
     "patch",
+    "touch",
+    "chmod",
+    "chown",
+    "mkdir",
 })
+
+_PYTHON_INLINE_WRITE_RE = re.compile(
+    r"(?:\bopen\s*\([^)]*(?:['\"][wax][bt+]?['\"]|['\"]r\+['\"]|mode\s*=\s*['\"][waxr+])"
+    r"|\.(?:write_text|write_bytes|unlink|mkdir|rename|replace|rmdir)\s*\("
+    r"|\bos\.(?:remove|unlink|rename|replace|makedirs|mkdir|chmod|chown|truncate)\s*\("
+    r"|\bshutil\.(?:rmtree|move|copy(?:2|file|tree)?)\s*\()",
+    re.IGNORECASE,
+)
+
+_NODE_INLINE_WRITE_RE = re.compile(
+    r"\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|unlink(?:Sync)?|rm(?:Sync)?|rmdir(?:Sync)?"
+    r"|mkdir(?:Sync)?|rename(?:Sync)?|copyFile(?:Sync)?|createWriteStream|chmod(?:Sync)?|truncate(?:Sync)?)\s*\(",
+    re.IGNORECASE,
+)
+
+_WORKER_HEADER_SCAN_BYTES = 16_384
+_TAG_PREFIXED_HEADER_LINE_RE = re.compile(r"^(?:@[a-z0-9_-]+\s+)?\[", re.IGNORECASE)
+_TRUNCATED_STEP_OUTPUT_RE = re.compile(r"(?:file://)?(/[^\s\"'<>)]+/steps/\d+/output\.txt)")
+_SWARM_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]*)", re.IGNORECASE)
+_SWARM_BOARD_NOTIFY_RE = re.compile(r"\[swarm\]\s+new\s+board\s+message\s+#(\d+)\b", re.IGNORECASE)
+_INLINE_PATH_LITERAL_RE = re.compile(r"""['"]([^'"\n]{2,260})['"]""")
 
 _SHELL_PREFIX_KEYWORDS: frozenset[str] = frozenset({
     "if",
@@ -495,22 +553,241 @@ def _canonicalize_path(raw_path: str) -> str:
     return posixpath.normpath(cleaned)
 
 
-def is_swarm_or_kernel_transcript(transcript_path: str) -> bool:
-    """Return True if transcript_path belongs to a spawned swarm worker (exempt from inline parent cap)."""
-    if not transcript_path:
+def _transcript_conv_id(transcript_path: str) -> str:
+    """Extract conversation ID segment from a /brain/<conv_id>/... transcript path."""
+    canon = _canonicalize_path(transcript_path)
+    if "/brain/" not in canon:
+        return ""
+    after = canon.split("/brain/", 1)[1]
+    parts = [part for part in after.split("/") if part]
+    return parts[0] if parts else ""
+
+
+def _is_known_worker_in_roster(transcript_path: str, cwd: str = "") -> bool:
+    """Return True when worker_roster.json explicitly records this conversationId or worktree path."""
+    conv_id = _transcript_conv_id(transcript_path)
+    canon_cwd = _canonicalize_path(cwd).lower() if cwd else ""
+    if canon_cwd and "/.gemini/antigravity/worktrees/" in canon_cwd:
+        return True
+    if not conv_id and not canon_cwd:
         return False
+    try:
+        state_file = worker_roster_state_path()
+        if not state_file.is_file():
+            return False
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return False
+    except (OSError, ValueError):
+        return False
+    for entry in raw.values():
+        if not isinstance(entry, dict):
+            continue
+        for id_key in ("worker_conversation_id", "conversation_id"):
+            val = entry.get(id_key)
+            if isinstance(val, str) and val.strip() and conv_id and val.strip() == conv_id:
+                return True
+        wt_val = entry.get("worktree_path")
+        if isinstance(wt_val, str) and wt_val.strip() and canon_cwd:
+            norm_wt = _canonicalize_path(wt_val).lower()
+            if norm_wt and (canon_cwd == norm_wt or canon_cwd.startswith(f"{norm_wt}/")):
+                return True
+    return False
+
+
+def _is_parent_root_row(obj: dict[str, Any], raw_line_low: str) -> bool:
+    """Return True when row 0 is a parent user prompt rather than a worker assignment."""
+    row_type_up = str(obj.get("type") or "").strip().upper()
+    row_src_up = str(obj.get("source") or "").strip().upper()
+    raw_msg = obj.get("message")
+    is_cc_user_root = not bool(obj.get("isSidechain")) and (
+        str(obj.get("type") or "").strip().lower() == "user"
+        or (isinstance(raw_msg, dict) and str(raw_msg.get("role") or "").strip().lower() == "user")
+    )
+    return (
+        row_type_up == "USER_INPUT"
+        or row_src_up == "USER_EXPLICIT"
+        or (is_cc_user_root and "<swarm_worker>" not in raw_line_low)
+    )
+
+
+_FORK_PARENT_ROOT_FAST_RE = re.compile(
+    rb'you have just started|<swarm_worker>|you are a worker|"issidechain": ?true',
+    re.IGNORECASE,
+)
+_FORK_WORKER_FAST_RE = re.compile(rb"you have just started", re.IGNORECASE)
+_FORK_BOUNDARY_CACHE: dict[
+    tuple[str, int, int, int, int, bytes, bytes, bool, int | None],
+    tuple[int, int, str],
+] = {}
+_FORK_BOUNDARY_CACHE_MAX = 128
+
+
+def _find_forked_worker_assignment_boundary(
+    target: Path,
+    *,
+    allow_worker_to_worker: bool = False,
+    max_scan_bytes: int | None = 16_777_216,
+) -> tuple[int, int, str]:
+    """Return (row_index, byte_offset, line) of the fork assignment boundary, or (-1, 0, '')."""
+    try:
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return -1, 0, ""
+        cache_key: tuple[str, int, int, int, int, bytes, bytes, bool, int | None] | None = None
+        with target.open("rb") as fh:
+            if st.st_size >= 65_536:
+                head_sig = fh.read(64)
+                fh.seek(max(0, st.st_size - 64))
+                tail_sig = fh.read(64)
+                cache_key = (
+                    str(target),
+                    st.st_ino,
+                    st.st_size,
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                    head_sig,
+                    tail_sig,
+                    allow_worker_to_worker,
+                    max_scan_bytes,
+                )
+                cached = _FORK_BOUNDARY_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+                fh.seek(0)
+            raw = fh.read() if max_scan_bytes is None else fh.read(max_scan_bytes)
+    except OSError:
+        return -1, 0, ""
+
+    def _store(result: tuple[int, int, str]) -> tuple[int, int, str]:
+        if cache_key is not None:
+            if len(_FORK_BOUNDARY_CACHE) >= _FORK_BOUNDARY_CACHE_MAX:
+                _FORK_BOUNDARY_CACHE.pop(next(iter(_FORK_BOUNDARY_CACHE)), None)
+            _FORK_BOUNDARY_CACHE[cache_key] = result
+        return result
+
+    if max_scan_bytes is not None and st.st_size > max_scan_bytes and not raw.endswith(b"\n"):
+        last_nl = raw.rfind(b"\n")
+        raw = raw[: last_nl + 1] if last_nl >= 0 else b""
+    if not raw:
+        return _store((-1, 0, ""))
+
+    # Locate the first non-empty line without splitting the full buffer up front.
+    pos = 0
+    raw_len = len(raw)
+    first_raw = b""
+    while pos < raw_len:
+        nl = raw.find(b"\n", pos)
+        end = (nl + 1) if nl >= 0 else raw_len
+        cand_line = raw[pos:end]
+        pos = end
+        if cand_line.strip():
+            first_raw = cand_line
+            break
+    if not first_raw:
+        return _store((-1, 0, ""))
+
+    first_str = first_raw.decode("utf-8", errors="ignore").strip()
+    try:
+        first_obj = json.loads(first_str)
+    except ValueError:
+        return _store((-1, 0, ""))
+    if not isinstance(first_obj, dict):
+        return _store((-1, 0, ""))
+    is_parent_root = _is_parent_root_row(first_obj, first_str.lower())
+    if not is_parent_root and not allow_worker_to_worker:
+        return _store((-1, 0, ""))
+
+    fast_re = _FORK_PARENT_ROOT_FAST_RE if is_parent_root else _FORK_WORKER_FAST_RE
+    if pos >= raw_len or fast_re.search(raw, pos) is None:
+        return _store((-1, 0, ""))
+
+    scanned = pos
+    row_idx = 0
+    last_worker_fork: tuple[int, int, str] = (-1, 0, "")
+    for raw_line in raw[pos:].splitlines(keepends=True):
+        line_start = scanned
+        scanned += len(raw_line)
+        if not raw_line.strip():
+            continue
+        row_idx += 1
+        low_bytes = raw_line.lower()
+        if is_parent_root:
+            if not (
+                b"you have just started" in low_bytes
+                or b"<swarm_worker>" in low_bytes
+                or b"you are a worker" in low_bytes
+                or b'"issidechain": true' in low_bytes
+                or b'"issidechain":true' in low_bytes
+            ):
+                continue
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if bool(obj.get("isSidechain")):
+                return _store((row_idx, line_start, line))
+            row_type_up = str(obj.get("type") or "").strip().upper()
+            if row_type_up == "SYSTEM_MESSAGE":
+                content_low = _flatten_content_text(obj.get("content")).lower()
+                if (
+                    "you have just started. your assignment" in content_low
+                    or "<swarm_worker>" in content_low
+                    or "you are a worker" in content_low
+                ):
+                    return _store((row_idx, line_start, line))
+            elif str(obj.get("type") or "").strip().lower() == "user":
+                raw_msg = obj.get("message")
+                msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
+                content_low = _flatten_content_text(msg.get("content")).lower()
+                if "<swarm_worker>" in content_low:
+                    return _store((row_idx, line_start, line))
+        else:
+            if b"you have just started" not in low_bytes:
+                continue
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if str(obj.get("type") or "").strip().upper() == "SYSTEM_MESSAGE":
+                content_low = _flatten_content_text(obj.get("content")).lower()
+                if "you have just started. your assignment" in content_low:
+                    last_worker_fork = (row_idx, line_start, line)
+    return _store(last_worker_fork)
+
+
+def _find_forked_worker_assignment_row(target: Path) -> str:
+    """Find a forked-worker swarm assignment row inside a transcript whose step 0 is USER_INPUT."""
+    _, _, line = _find_forked_worker_assignment_boundary(target)
+    return line
+
+
+def is_swarm_or_kernel_transcript(transcript_path: str, *, cwd: str = "") -> bool:
+    """Return True if transcript_path belongs to a spawned or forked swarm worker."""
+    if cwd and "/.gemini/antigravity/worktrees/" in _canonicalize_path(cwd).lower():
+        return True
+    if not transcript_path:
+        return _is_known_worker_in_roster("", cwd=cwd)
     if "/subagents/" in _canonicalize_path(transcript_path).lower():
         return True
+    if _is_known_worker_in_roster(transcript_path, cwd=cwd):
+        return True
     p = Path(transcript_path).expanduser()
+    full_p = p.with_name("transcript_full.jsonl")
     if not p.is_file():
-        full_p = p.with_name("transcript_full.jsonl")
         if full_p.is_file():
             p = full_p
         else:
             return False
     try:
         with p.open("r", encoding="utf-8", errors="ignore") as fh:
-            head = fh.read(4096)
+            head = fh.read(_WORKER_HEADER_SCAN_BYTES)
     except OSError:
         return False
     first_line = head.splitlines()[0] if head else ""
@@ -536,13 +813,18 @@ def is_swarm_or_kernel_transcript(transcript_path: str) -> bool:
                 or row_src_up == "USER_EXPLICIT"
                 or (is_cc_user_root and "<swarm_worker>" not in first_line.lower())
             ):
+                # Forked workers (fork="coordinator") inherit step 0 USER_INPUT from the parent;
+                # detect them via their subsequent swarm assignment SYSTEM_MESSAGE row.
+                for cand in (full_p, p) if full_p != p else (p,):
+                    if _find_forked_worker_assignment_row(cand):
+                        return True
                 return False
     low = head.lower()
     return any(t in low for t in _SWARM_TRANSCRIPT_MARKERS)
 
 
 def _read_worker_header_text(transcript_path: str) -> str:
-    """Read the initial 4 KB header from transcript_full.jsonl (falling back to transcript.jsonl)."""
+    """Read the initial 16 KB header (or forked worker assignment) from transcript_full.jsonl or transcript.jsonl."""
     if not transcript_path:
         return ""
     p = Path(transcript_path).expanduser()
@@ -553,20 +835,25 @@ def _read_worker_header_text(transcript_path: str) -> str:
             continue
         try:
             with cand.open("r", encoding="utf-8", errors="ignore") as fh:
-                head = fh.read(4096)
+                head = fh.read(_WORKER_HEADER_SCAN_BYTES)
         except OSError:
             continue
         first_line = head.splitlines()[0].strip() if head else ""
         if first_line:
             try:
-                if isinstance(json.loads(first_line), dict):
-                    return head
+                first_obj = json.loads(first_line)
             except ValueError:
-                pass
+                first_obj = None
+            if isinstance(first_obj, dict):
+                if _is_parent_root_row(first_obj, first_line.lower()):
+                    fork_row = _find_forked_worker_assignment_row(cand)
+                    if fork_row:
+                        return fork_row[:_WORKER_HEADER_SCAN_BYTES]
+                return head
     if p.is_file():
         try:
             with p.open("r", encoding="utf-8", errors="ignore") as fh:
-                return fh.read(4096)
+                return fh.read(_WORKER_HEADER_SCAN_BYTES)
         except OSError:
             return ""
     return ""
@@ -667,16 +954,16 @@ def _extract_worker_header_messages(head_text: str) -> list[str]:
         if content:
             messages.append(content)
     if plain_lines and not parsed_any:
-        return ["\n".join(plain_lines)[:4096]]
+        return ["\n".join(plain_lines)[:_WORKER_HEADER_SCAN_BYTES]]
     if messages:
         return messages
-    return [] if parsed_any else [head_text[:4096]]
+    return [] if parsed_any else [head_text[:_WORKER_HEADER_SCAN_BYTES]]
 
 
 def _extract_worker_header_content(head_text: str) -> str:
-    """Extract initial assignment text from the first 4 KB of a worker transcript."""
+    """Extract initial assignment text from the leading 16 KB of a worker transcript."""
     messages = _extract_worker_header_messages(head_text)
-    return "\n".join(messages)[:4096]
+    return "\n".join(messages)[:_WORKER_HEADER_SCAN_BYTES]
 
 
 def _unwrap_envelope_line(raw_line: str) -> str:
@@ -700,8 +987,11 @@ def _unwrap_envelope_line(raw_line: str) -> str:
 
 
 def _extract_message_header_tags_checked(text: str) -> tuple[set[str], bool]:
-    """Extract worker/control tags from the first substantive unwrapped line and report if found."""
+    """Extract worker/control tags from the header (tolerating intro prose before a tag-prefixed line)."""
     clean_full = strip_code_spans(text)
+    saw_substantive = False
+    substantive_seen = 0
+    chars_scanned = 0
     for raw_line in clean_full.splitlines():
         unwrapped = _unwrap_envelope_line(raw_line)
         if not unwrapped:
@@ -714,8 +1004,30 @@ def _extract_message_header_tags_checked(text: str) -> tuple[set[str], bool]:
             if matches:
                 return {m.lower() for m in matches}, True
             continue
-        return {m.lower() for m in _WORKER_TAG_RE.findall(low_line[:240])}, True
-    return set(), False
+        if not saw_substantive:
+            saw_substantive = True
+            substantive_seen = 1
+            chars_scanned += len(low_line)
+            matches = _WORKER_TAG_RE.findall(low_line[:240])
+            if matches:
+                return {m.lower() for m in matches}, True
+            # An untagged @mention line is already the header line; do not bleed into body prose.
+            if low_line.startswith("@"):
+                return set(), True
+            continue
+        substantive_seen += 1
+        chars_scanned += len(low_line)
+        if substantive_seen > 6 or chars_scanned > 1_200:
+            break
+        # Only scan past intro prose lines for an explicit tag-prefixed role header line
+        # (e.g. "@worker [scout]" or "[builder-xhigh] [ratchet]") so body prose stays inert.
+        if _TAG_PREFIXED_HEADER_LINE_RE.match(low_line):
+            matches = _WORKER_TAG_RE.findall(low_line[:240])
+            if matches:
+                return {m.lower() for m in matches}, True
+            if low_line.startswith("@"):
+                return set(), True
+    return set(), saw_substantive
 
 
 def _extract_message_header_tags(text: str) -> set[str]:
@@ -729,7 +1041,7 @@ def _extract_header_role_tags(head_text: str) -> tuple[set[str], str]:
     messages = _extract_worker_header_messages(head_text)
     if not messages:
         return set(), ""
-    clean_full = strip_code_spans("\n".join(messages)[:4096])
+    clean_full = strip_code_spans("\n".join(messages)[:_WORKER_HEADER_SCAN_BYTES])
     for msg_text in messages:
         tags, found = _extract_message_header_tags_checked(msg_text)
         if found:
@@ -738,7 +1050,7 @@ def _extract_header_role_tags(head_text: str) -> tuple[set[str], str]:
 
 
 def _infer_worker_role_max_turns(head_text: str, cfg: RouterConfig | None = None) -> int:
-    """Infer role-calibrated worker turn cap from the initial 4 KB worker transcript header."""
+    """Infer role-calibrated worker turn cap from the initial 16 KB worker transcript header."""
     conf = cfg or RouterConfig.default()
     th = conf.thresholds
     if th.max_worker_turns <= 0:
@@ -777,7 +1089,7 @@ def _is_readonly_worker_header(head_text: str) -> str:
     if tags & {"[cross-audit]", "[triad-audit]"}:
         return "cross-audit"
     if tags & {"[architect]", "[carbon]"}:
-        low_body = clean_full[:4096].lower()
+        low_body = clean_full[:_WORKER_HEADER_SCAN_BYTES].lower()
         if any(tok in low_body for tok in ("audit", "review", "diff")):
             return "clean-room-auditor"
     return ""
@@ -987,14 +1299,199 @@ def _extract_shell_substitutions(cmd: str) -> list[str]:
     return subs
 
 
-def _has_unsafe_shell_redirection(cmd: str, *, _depth: int = 0) -> bool:
-    """Return True when any unquoted or substituted > / >> redirection targets outside /dev/null and /tmp/."""
+_HEREDOC_MARKER_PREFIX = "\x00EUTECTIC_HD_"
+_HEREDOC_MARKER_SUFFIX = "\x00"
+_HEREDOC_MARKER_RE = re.compile(r"\x00EUTECTIC_HD_(\d+)\x00")
+
+
+def _extract_heredoc_substitutions(body: str) -> list[str]:
+    """Extract executable $(...) and backtick substitutions from an unquoted heredoc body."""
+    subs: list[str] = []
     i = 0
-    n = len(cmd)
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and body[i + 1] == "(":
+            is_arith_prefix = i + 2 < n and body[i + 2] == "("
+            inner, i = _scan_dollar_paren(body, i)
+            if is_arith_prefix and _is_pure_arithmetic_inner(inner):
+                subs.extend(_extract_shell_substitutions(inner[1:-1]))
+            else:
+                subs.append(inner)
+            continue
+        if ch == "`":
+            inner, i = _scan_backtick(body, i, in_double=True)
+            subs.append(inner)
+            continue
+        i += 1
+    return subs
+
+
+def _strip_shell_heredocs(
+    cmd: str,
+    *,
+    base_heredocs: list[tuple[str, bool]] | None = None,
+) -> tuple[str, list[tuple[str, bool]], bool]:
+    """Strip shell heredoc bodies while keeping same-line redirections; return (stripped, heredocs, unclosed)."""
+    heredocs: list[tuple[str, bool]] = list(base_heredocs) if base_heredocs else []
+    if "<<" not in cmd:
+        return cmd, heredocs, False
+
+    out_parts: list[str] = []
+    pending: deque[tuple[int, str, bool, bool, list[str]]] = deque()
+    in_single = False
+    in_double = False
+
+    for raw_line in cmd.splitlines(keepends=True):
+        if pending:
+            hd_idx, delim, strip_tabs, is_quoted, body_lines = pending[0]
+            cmp_line = raw_line.rstrip("\r\n")
+            if strip_tabs:
+                cmp_line = cmp_line.lstrip("\t")
+            if cmp_line == delim:
+                pending.popleft()
+                heredocs[hd_idx] = ("".join(body_lines), is_quoted)
+            else:
+                body_lines.append(raw_line)
+            continue
+
+        i = 0
+        n = len(raw_line)
+        line_out: list[str] = []
+        while i < n:
+            ch = raw_line[i]
+            if in_single:
+                line_out.append(ch)
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                if ch == "\\" and i + 1 < n:
+                    line_out.append(raw_line[i : i + 2])
+                    i += 2
+                    continue
+                line_out.append(ch)
+                if ch == '"':
+                    in_double = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                line_out.append(raw_line[i : i + 2])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                line_out.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                line_out.append(ch)
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or raw_line[i - 1] in " \t;|&()"):
+                line_out.append(raw_line[i:])
+                break
+            if ch == "$" and i + 2 < n and raw_line[i + 1] == "(" and raw_line[i + 2] == "(":
+                inner, next_i = _scan_dollar_paren(raw_line, i)
+                if _is_pure_arithmetic_inner(inner):
+                    line_out.append(raw_line[i:next_i])
+                    i = next_i
+                    continue
+            if ch == "<" and i + 1 < n and raw_line[i + 1] == "<":
+                # Skip bash/zsh here-strings (<<<)
+                if i + 2 < n and raw_line[i + 2] == "<":
+                    line_out.append("<<<")
+                    i += 3
+                    continue
+                j = i + 2
+                strip_tabs = False
+                if j < n and raw_line[j] == "-":
+                    strip_tabs = True
+                    j += 1
+                while j < n and raw_line[j] in " \t":
+                    j += 1
+                m_existing = _HEREDOC_MARKER_RE.match(raw_line, j)
+                if m_existing is not None:
+                    line_out.append(raw_line[i : m_existing.end()])
+                    i = m_existing.end()
+                    continue
+                delim_chars: list[str] = []
+                is_quoted = False
+                while j < n and raw_line[j] not in " \t\r\n;|&()<>":
+                    dch = raw_line[j]
+                    if dch == "'":
+                        is_quoted = True
+                        j += 1
+                        while j < n and raw_line[j] != "'":
+                            delim_chars.append(raw_line[j])
+                            j += 1
+                        if j >= n:
+                            return cmd, heredocs, True
+                        j += 1
+                        continue
+                    if dch == '"':
+                        is_quoted = True
+                        j += 1
+                        while j < n and raw_line[j] != '"':
+                            if raw_line[j] == "\\" and j + 1 < n:
+                                if raw_line[j + 1] in ('"', "\\", "$", "`"):
+                                    delim_chars.append(raw_line[j + 1])
+                                else:
+                                    delim_chars.append(raw_line[j : j + 2])
+                                j += 2
+                                continue
+                            delim_chars.append(raw_line[j])
+                            j += 1
+                        if j >= n:
+                            return cmd, heredocs, True
+                        j += 1
+                        continue
+                    if dch == "\\" and j + 1 < n and raw_line[j + 1] not in ("\n", "\r"):
+                        is_quoted = True
+                        delim_chars.append(raw_line[j + 1])
+                        j += 2
+                        continue
+                    delim_chars.append(dch)
+                    j += 1
+                delim = "".join(delim_chars)
+                if not delim:
+                    return cmd, heredocs, True
+                hd_idx = len(heredocs)
+                heredocs.append(("", is_quoted))
+                pending.append((hd_idx, delim, strip_tabs, is_quoted, []))
+                op = "<<-" if strip_tabs else "<<"
+                line_out.append(f"{op}{_HEREDOC_MARKER_PREFIX}{hd_idx}{_HEREDOC_MARKER_SUFFIX}")
+                i = j
+                continue
+            line_out.append(ch)
+            i += 1
+        out_parts.append("".join(line_out))
+
+    return "".join(out_parts), heredocs, bool(pending)
+
+
+def _has_unsafe_shell_redirection(
+    cmd: str,
+    *,
+    _depth: int = 0,
+    _heredocs: list[tuple[str, bool]] | None = None,
+) -> bool:
+    """Return True when any unquoted or substituted > / >> redirection targets outside /dev/null and /tmp/."""
+    base_len = len(_heredocs) if _heredocs else 0
+    scan_cmd, heredocs, unclosed = _strip_shell_heredocs(cmd, base_heredocs=_heredocs)
+    if unclosed:
+        return True
+    i = 0
+    n = len(scan_cmd)
     in_single = False
     in_double = False
     while i < n:
-        ch = cmd[i]
+        ch = scan_cmd[i]
         if in_single:
             if ch == "'":
                 in_single = False
@@ -1004,11 +1501,11 @@ def _has_unsafe_shell_redirection(cmd: str, *, _depth: int = 0) -> bool:
             if ch == "\\" and i + 1 < n:
                 i += 2
                 continue
-            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
-                _, i = _scan_dollar_paren(cmd, i)
+            if ch == "$" and i + 1 < n and scan_cmd[i + 1] == "(":
+                _, i = _scan_dollar_paren(scan_cmd, i)
                 continue
             if ch == "`":
-                _, i = _scan_backtick(cmd, i, in_double=True)
+                _, i = _scan_backtick(scan_cmd, i, in_double=True)
                 continue
             if ch == '"':
                 in_double = False
@@ -1025,79 +1522,79 @@ def _has_unsafe_shell_redirection(cmd: str, *, _depth: int = 0) -> bool:
             in_double = True
             i += 1
             continue
-        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
-            _, i = _scan_dollar_paren(cmd, i)
+        if ch == "$" and i + 1 < n and scan_cmd[i + 1] == "(":
+            _, i = _scan_dollar_paren(scan_cmd, i)
             continue
         if ch == "`":
-            _, i = _scan_backtick(cmd, i, in_double=False)
+            _, i = _scan_backtick(scan_cmd, i, in_double=False)
             continue
-        if ch == "<" and i + 1 < n and cmd[i + 1] == "(":
-            _, i = _scan_dollar_paren(cmd, i)
+        if ch == "<" and i + 1 < n and scan_cmd[i + 1] == "(":
+            _, i = _scan_dollar_paren(scan_cmd, i)
             continue
         if ch == ">":
             i += 1
             is_append = False
-            if i < n and cmd[i] == ">":
+            if i < n and scan_cmd[i] == ">":
                 is_append = True
                 i += 1
-            elif i < n and cmd[i] == "|":
+            elif i < n and scan_cmd[i] == "|":
                 i += 1
-            if not is_append and i < n and cmd[i] == "&":
+            if not is_append and i < n and scan_cmd[i] == "&":
                 # File-descriptor duplication (e.g. 2>&1, >&2, >&-) is not a workspace write,
                 # whereas bash/zsh `>&file` (e.g. `>&1foo.txt`, `>&-foo.txt`) writes to a file.
                 i += 1
-                while i < n and cmd[i] in " \t":
+                while i < n and scan_cmd[i] in " \t":
                     i += 1
                 j = i
-                if j < n and cmd[j] == "-":
+                if j < n and scan_cmd[j] == "-":
                     j += 1
-                elif j < n and cmd[j].isdigit():
-                    while j < n and cmd[j].isdigit():
+                elif j < n and scan_cmd[j].isdigit():
+                    while j < n and scan_cmd[j].isdigit():
                         j += 1
-                    if j < n and cmd[j] == "-":
+                    if j < n and scan_cmd[j] == "-":
                         j += 1
-                if j > i and (j == n or cmd[j].isspace() or cmd[j] in ";&|)"):
+                if j > i and (j == n or scan_cmd[j].isspace() or scan_cmd[j] in ";&|)"):
                     i = j
                     continue
-            while i < n and cmd[i] in " \t":
+            while i < n and scan_cmd[i] in " \t":
                 i += 1
             target_chars: list[str] = []
-            while i < n and cmd[i] not in " \t\r\n;|&()<>":
-                if cmd[i] == "'" and i + 1 < n:
+            while i < n and scan_cmd[i] not in " \t\r\n;|&()<>":
+                if scan_cmd[i] == "'" and i + 1 < n:
                     i += 1
-                    while i < n and cmd[i] != "'":
-                        target_chars.append(cmd[i])
+                    while i < n and scan_cmd[i] != "'":
+                        target_chars.append(scan_cmd[i])
                         i += 1
                     if i < n:
                         i += 1
                     continue
-                if cmd[i] == '"' and i + 1 < n:
+                if scan_cmd[i] == '"' and i + 1 < n:
                     i += 1
-                    while i < n and cmd[i] != '"':
-                        if cmd[i] == "\\" and i + 1 < n:
-                            target_chars.append(cmd[i + 1])
+                    while i < n and scan_cmd[i] != '"':
+                        if scan_cmd[i] == "\\" and i + 1 < n:
+                            target_chars.append(scan_cmd[i + 1])
                             i += 2
                             continue
-                        if cmd[i] == "$" and i + 1 < n and cmd[i + 1] == "(":
+                        if scan_cmd[i] == "$" and i + 1 < n and scan_cmd[i + 1] == "(":
                             start_sub = i
-                            _, i = _scan_dollar_paren(cmd, i)
-                            target_chars.append(cmd[start_sub:i])
+                            _, i = _scan_dollar_paren(scan_cmd, i)
+                            target_chars.append(scan_cmd[start_sub:i])
                             continue
-                        if cmd[i] == "`":
+                        if scan_cmd[i] == "`":
                             start_sub = i
-                            _, i = _scan_backtick(cmd, i, in_double=True)
-                            target_chars.append(cmd[start_sub:i])
+                            _, i = _scan_backtick(scan_cmd, i, in_double=True)
+                            target_chars.append(scan_cmd[start_sub:i])
                             continue
-                        target_chars.append(cmd[i])
+                        target_chars.append(scan_cmd[i])
                         i += 1
                     if i < n:
                         i += 1
                     continue
-                if cmd[i] == "\\" and i + 1 < n:
-                    target_chars.append(cmd[i + 1])
+                if scan_cmd[i] == "\\" and i + 1 < n:
+                    target_chars.append(scan_cmd[i + 1])
                     i += 2
                     continue
-                target_chars.append(cmd[i])
+                target_chars.append(scan_cmd[i])
                 i += 1
             target = "".join(target_chars).strip()
             canon_target = _canonicalize_path(target)
@@ -1109,12 +1606,15 @@ def _has_unsafe_shell_redirection(cmd: str, *, _depth: int = 0) -> bool:
             continue
         i += 1
 
-    subs = _extract_shell_substitutions(cmd)
+    subs = _extract_shell_substitutions(scan_cmd)
+    for body, is_quoted in heredocs[base_len:]:
+        if not is_quoted:
+            subs.extend(_extract_heredoc_substitutions(body))
     if subs:
         if _depth >= _MAX_SHELL_SCAN_DEPTH:
             return True
         for sub in subs:
-            if _has_unsafe_shell_redirection(sub, _depth=_depth + 1):
+            if _has_unsafe_shell_redirection(sub, _depth=_depth + 1, _heredocs=heredocs):
                 return True
     return False
 
@@ -1164,10 +1664,14 @@ def _consume_shell_redirection_target(cmd: str, start: int) -> int:
     return i
 
 
-def _split_shell_command_segments(cmd: str) -> list[list[str]]:
-    """Split a shell command string into argv token lists for each simple command segment."""
-    segments: list[list[str]] = []
+def _split_shell_command_segments_with_heredocs(
+    cmd: str,
+    heredocs: list[tuple[str, bool]] | None = None,
+) -> list[tuple[list[str], list[str]]]:
+    """Split a shell command string into (argv_tokens, attached_heredoc_bodies) per simple command."""
+    segments: list[tuple[list[str], list[str]]] = []
     cur_seg: list[str] = []
+    cur_heredocs: list[str] = []
     cur_tok: list[str] = []
     has_tok = False
     tok_quoted = False
@@ -1183,11 +1687,12 @@ def _split_shell_command_segments(cmd: str) -> list[list[str]]:
             tok_quoted = False
 
     def _flush_seg() -> None:
-        nonlocal cur_seg
+        nonlocal cur_seg, cur_heredocs
         _flush_tok()
         if cur_seg:
-            segments.append(cur_seg)
+            segments.append((cur_seg, cur_heredocs))
             cur_seg = []
+            cur_heredocs = []
 
     while i < n:
         ch = cmd[i]
@@ -1237,18 +1742,30 @@ def _split_shell_command_segments(cmd: str) -> list[list[str]]:
                 tok_quoted = False
             else:
                 _flush_tok()
+            is_heredoc_op = False
             i += 1
             if ch == "<":
                 if i < n and cmd[i] == "<":
                     i += 1
-                    if i < n and cmd[i] in ("<", "-"):
+                    if i < n and cmd[i] == "<":
                         i += 1
+                    else:
+                        is_heredoc_op = True
+                        if i < n and cmd[i] == "-":
+                            i += 1
                 elif i < n and cmd[i] in ("&", ">"):
                     i += 1
             else:
                 if i < n and cmd[i] in (">", "&", "|"):
                     i += 1
+            target_start = i
             i = _consume_shell_redirection_target(cmd, i)
+            if is_heredoc_op and heredocs:
+                target_slice = cmd[target_start:i]
+                for m_hd in _HEREDOC_MARKER_RE.finditer(target_slice):
+                    hd_idx = int(m_hd.group(1))
+                    if 0 <= hd_idx < len(heredocs):
+                        cur_heredocs.append(heredocs[hd_idx][0])
             continue
 
         if ch == "\\":
@@ -1323,6 +1840,11 @@ def _split_shell_command_segments(cmd: str) -> list[list[str]]:
     return segments
 
 
+def _split_shell_command_segments(cmd: str) -> list[list[str]]:
+    """Split a shell command string into argv token lists for each simple command segment."""
+    return [seg for seg, _ in _split_shell_command_segments_with_heredocs(cmd)]
+
+
 def _is_mutating_git_tokens(tokens: list[str]) -> bool:
     """Return True when tokenized git invocation executes a workspace-mutating subcommand or output write."""
     pos = 1
@@ -1393,9 +1915,15 @@ def _is_mutating_perl_tokens(tokens: list[str]) -> bool:
     return False
 
 
-def _is_mutating_command_tokens(tokens: list[str], *, _depth: int = 0) -> bool:
+def _is_mutating_command_tokens(
+    tokens: list[str],
+    *,
+    _depth: int = 0,
+    heredoc_bodies: list[str] | None = None,
+) -> bool:
     """Return True when a tokenized simple command mutates workspace files (unwrapping wrappers)."""
     cur = list(tokens)
+    bodies = heredoc_bodies or []
     steps = 0
     while cur and steps < 16:
         steps += 1
@@ -1562,10 +2090,16 @@ def _is_mutating_command_tokens(tokens: list[str], *, _depth: int = 0) -> bool:
                 if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
                     has_c = True
                 idx += 1
-            if has_c and idx < len(cur):
-                return _depth >= _MAX_SHELL_SCAN_DEPTH or _is_mutating_shell_command(
-                    cur[idx], _depth=_depth + 1
-                )
+            if has_c and idx < len(cur) and (
+                _depth >= _MAX_SHELL_SCAN_DEPTH
+                or _is_mutating_shell_command(cur[idx], _depth=_depth + 1)
+            ):
+                return True
+            for body in bodies:
+                if _depth >= _MAX_SHELL_SCAN_DEPTH or _is_mutating_shell_command(
+                    body, _depth=_depth + 1
+                ):
+                    return True
             return False
 
         if cmd_name == "find":
@@ -1597,26 +2131,70 @@ def _is_mutating_command_tokens(tokens: list[str], *, _depth: int = 0) -> bool:
             return _is_mutating_sed_tokens(cur)
         if cmd_name == "perl":
             return _is_mutating_perl_tokens(cur)
+        if cmd_name in ("python", "python3") or cmd_name.startswith("python3."):
+            idx = 1
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok == "-c" and idx + 1 < len(cur):
+                    if _PYTHON_INLINE_WRITE_RE.search(cur[idx + 1]):
+                        return True
+                    break
+                if tok.startswith("-c") and len(tok) > 2:
+                    if _PYTHON_INLINE_WRITE_RE.search(tok[2:]):
+                        return True
+                    break
+                if not tok.startswith("-"):
+                    break
+                idx += 1
+            return any(_PYTHON_INLINE_WRITE_RE.search(body) for body in bodies)
+        if cmd_name in ("node", "nodejs"):
+            idx = 1
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok in ("-e", "--eval", "-p", "--print") and idx + 1 < len(cur):
+                    if _NODE_INLINE_WRITE_RE.search(cur[idx + 1]):
+                        return True
+                    break
+                if tok.startswith("--eval="):
+                    if _NODE_INLINE_WRITE_RE.search(tok.split("=", 1)[1]):
+                        return True
+                    break
+                if not tok.startswith("-"):
+                    break
+                idx += 1
+            return any(_NODE_INLINE_WRITE_RE.search(body) for body in bodies)
         return False
 
     return False
 
 
-def _is_mutating_shell_command(cmd: str, *, _depth: int = 0) -> bool:
+def _is_mutating_shell_command(
+    cmd: str,
+    *,
+    _depth: int = 0,
+    _heredocs: list[tuple[str, bool]] | None = None,
+) -> bool:
     """Return True when a shell command performs workspace mutations disallowed for read-only workers."""
     if not cmd or not cmd.strip():
         return False
-    if _has_unsafe_shell_redirection(cmd, _depth=_depth):
+    base_len = len(_heredocs) if _heredocs else 0
+    scan_cmd, heredocs, unclosed = _strip_shell_heredocs(cmd, base_heredocs=_heredocs)
+    if unclosed:
         return True
-    for seg in _split_shell_command_segments(cmd):
-        if _is_mutating_command_tokens(seg, _depth=_depth):
+    if _has_unsafe_shell_redirection(scan_cmd, _depth=_depth, _heredocs=heredocs):
+        return True
+    for seg, seg_heredocs in _split_shell_command_segments_with_heredocs(scan_cmd, heredocs):
+        if _is_mutating_command_tokens(seg, _depth=_depth, heredoc_bodies=seg_heredocs):
             return True
-    subs = _extract_shell_substitutions(cmd)
+    subs = _extract_shell_substitutions(scan_cmd)
+    for body, is_quoted in heredocs[base_len:]:
+        if not is_quoted:
+            subs.extend(_extract_heredoc_substitutions(body))
     if subs:
         if _depth >= _MAX_SHELL_SCAN_DEPTH:
             return True
         for sub in subs:
-            if _is_mutating_shell_command(sub, _depth=_depth + 1):
+            if _is_mutating_shell_command(sub, _depth=_depth + 1, _heredocs=heredocs):
                 return True
     return False
 
@@ -1686,7 +2264,7 @@ def _is_exempt_parent_status_read(
     normalized_target: str,
     max_status_read_lines: int,
 ) -> bool:
-    """Return True for bounded governance/status reads exempt from heavy parent scout-offload caps."""
+    """Return True for bounded governance/status/config reads exempt from heavy parent offload caps."""
     if not normalized_target:
         return False
     p = Path(normalized_target)
@@ -1702,6 +2280,26 @@ def _is_exempt_parent_status_read(
             and (end - eff_start + 1) <= max_status_read_lines
         ):
             return True
+        # Also exempt small summary/spec/log/diff/config files on disk whose total line count
+        # (or remaining lines from StartLine) is <= max_status_read_lines.
+        if end is None:
+            raw_path = str(
+                args.get("Path")
+                or args.get("TargetFile")
+                or args.get("file_path")
+                or args.get("path")
+                or normalized_target
+            )
+            disk_p = Path(raw_path).expanduser()
+            try:
+                if disk_p.is_file() and disk_p.stat().st_size <= 65_536:
+                    line_count = len(disk_p.read_text(encoding="utf-8", errors="ignore").splitlines())
+                    if start is None and line_count <= max_status_read_lines:
+                        return True
+                    if start is not None and max(0, line_count - start + 1) <= max_status_read_lines:
+                        return True
+            except OSError:
+                pass
     return False
 
 
@@ -1985,10 +2583,31 @@ def _is_post_message_tool(name: str) -> bool:
     return low == "post_message" or low.endswith(("__post_message", "/post_message", ".post_message"))
 
 
+def is_swarm_wait_tool(name: str) -> bool:
+    """Return True for swarm_wait tool calls across Antigravity, Claude Code MCP, and Gemini CLI."""
+    low = name.strip().lower()
+    return low == "swarm_wait" or low.endswith(("__swarm_wait", "/swarm_wait", ".swarm_wait"))
+
+
 def _is_command_tool(name: str) -> bool:
     low = name.strip().lower()
-    return low in ("run_command", "bash", "shell", "execute_command", "terminal") or low.endswith(
-        ("__run_command", "/run_command", ".run_command", "__bash", "/bash")
+    return low in (
+        "run_command",
+        "run_shell_command",
+        "bash",
+        "shell",
+        "execute_command",
+        "terminal",
+    ) or low.endswith(
+        (
+            "__run_command",
+            "/run_command",
+            ".run_command",
+            "__run_shell_command",
+            "/run_shell_command",
+            "__bash",
+            "/bash",
+        )
     )
 
 
@@ -2010,14 +2629,238 @@ def _is_exempt_agent_config_path(normalized_target: str) -> bool:
     )
 
 
+def _is_brain_scratch_path(canon: str) -> bool:
+    """Return True when canon targets a conversation scratch workspace under /brain/<conv-id>/scratch."""
+    if "/brain/" not in canon:
+        return False
+    after_brain = canon.split("/brain/", 1)[1]
+    parts = [part for part in after_brain.split("/") if part]
+    return len(parts) >= 2 and parts[1].lower() == "scratch"
+
+
+_STATE_HMAC_ENV_VARS: tuple[str, ...] = (
+    "EUTECTIC_STATE_HMAC_KEY_PATH",
+    "MODEL_ROUTER_STATE_HMAC_KEY_PATH",
+    "AGY_ROUTER_STATE_HMAC_KEY_PATH",
+)
+
+_CACHE_DIR_ENV_VARS: tuple[str, ...] = (
+    "EUTECTIC_CACHE_DIR",
+    "MODEL_ROUTER_CACHE_DIR",
+    "AGY_ROUTER_CACHE_DIR",
+)
+
+_SHELL_REDIR_TARGET_RE = re.compile(r"(?:>>|>\|?|<>)\s*['\"]?([^\s;&|<>'\"]+)")
+_SHELL_HMAC_ENV_REF_RE = re.compile(
+    r"(?:\$\{?(?:EUTECTIC|MODEL_ROUTER|AGY_ROUTER)_STATE_HMAC_KEY_PATH\}?"
+    r"|\b(?:printenv|env|export|unset|environ|getenv)\b[^\n]*(?:EUTECTIC|MODEL_ROUTER|AGY_ROUTER)_STATE_HMAC_KEY_PATH)"
+)
+_SHELL_CACHE_ENV_REF_RE = re.compile(
+    r"\$\{?(?:EUTECTIC|MODEL_ROUTER|AGY_ROUTER)_CACHE_DIR\}?"
+)
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _path_variants(path_obj: Path) -> tuple[str, ...]:
+    """Return canonicalized raw and resolved POSIX strings for a Path."""
+    out: list[str] = []
+    raw_c = _canonicalize_path(str(path_obj))
+    if raw_c:
+        out.append(raw_c)
+    try:
+        res_c = _canonicalize_path(str(path_obj.resolve()))
+        if res_c and res_c not in out:
+            out.append(res_c)
+    except OSError:
+        pass
+    return tuple(out)
+
+
+def _normalize_control_plane_candidate(raw_path: str, *, cwd: str = "") -> tuple[str, ...]:
+    """Return canonical candidate path forms (raw, expanded, cwd-joined, resolved) for security checks."""
+    cleaned = raw_path.strip().strip("'\"")
+    if not cleaned:
+        return ()
+    variants: list[str] = []
+    expanded_tilde = os.path.expanduser(cleaned)
+    expanded_full = os.path.expanduser(os.path.expandvars(cleaned))
+    for form in (cleaned, expanded_tilde, expanded_full):
+        if not form:
+            continue
+        canon = _canonicalize_path(form)
+        if canon and canon not in variants:
+            variants.append(canon)
+        p = Path(form)
+        if not p.is_absolute() and cwd:
+            joined = Path(os.path.expanduser(cwd)) / p
+            for v in _path_variants(joined):
+                if v not in variants:
+                    variants.append(v)
+        elif p.is_absolute():
+            for v in _path_variants(p):
+                if v not in variants:
+                    variants.append(v)
+    return tuple(variants)
+
+
+def _path_eq_or_under(candidate_low: str, protected_low: str) -> bool:
+    """Return True when candidate_low equals protected_low or lies beneath it."""
+    if not candidate_low or not protected_low:
+        return False
+    return candidate_low == protected_low or candidate_low.startswith(f"{protected_low}/")
+
+
+def _collect_hmac_key_protected_paths() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return (exact_key_variants_lower, config_dir_variants_lower) for HMAC key access checks."""
+    key_paths: list[str] = []
+    dir_paths: list[str] = []
+
+    def _add_key(p: Path) -> None:
+        for v in _path_variants(p):
+            low = v.lower()
+            if low and low not in key_paths:
+                key_paths.append(low)
+
+    def _add_dir(p: Path) -> None:
+        for v in _path_variants(p):
+            low = v.lower()
+            if low and low not in dir_paths:
+                dir_paths.append(low)
+
+    _add_key(state_hmac_key_path())
+    for env_var in _STATE_HMAC_ENV_VARS:
+        custom = os.environ.get(env_var, "").strip()
+        if custom:
+            _add_key(Path(custom).expanduser())
+    try:
+        home_cfg_dir = Path.home() / ".config" / "eutectic"
+        _add_dir(home_cfg_dir)
+        _add_key(home_cfg_dir / "state_hmac.key")
+    except (OSError, RuntimeError):
+        pass
+    return tuple(key_paths), tuple(dir_paths)
+
+
+def _is_control_plane_hmac_key_path(raw_path: str, *, cwd: str = "") -> bool:
+    """Return True when raw_path targets the out-of-band Eutectic HMAC signing key or its config dir."""
+    candidates = _normalize_control_plane_candidate(raw_path, cwd=cwd)
+    if not candidates:
+        return False
+    key_paths, dir_paths = _collect_hmac_key_protected_paths()
+    for cand in candidates:
+        low = cand.lower()
+        for kp in key_paths:
+            if _path_eq_or_under(low, kp):
+                return True
+        for dp in dir_paths:
+            if _path_eq_or_under(low, dp):
+                return True
+        if low == "state_hmac.key" or low.endswith("/state_hmac.key"):
+            return True
+        if (
+            "/.config/eutectic/" in low
+            or low.endswith("/.config/eutectic")
+            or low == ".config/eutectic"
+            or low.startswith(".config/eutectic/")
+        ):
+            return True
+        base = low.rsplit("/", 1)[-1]
+        if base.startswith("eutectic_state_hmac_") and base.endswith(".key"):
+            return True
+        if ("*" in base or "?" in base) and "state_hmac" in base:
+            return True
+    return False
+
+
+def _collect_control_plane_state_paths() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return (protected_dir_prefixes_lower, protected_exact_files_lower) for Eutectic state/cache."""
+    dir_prefixes: list[str] = []
+    exact_files: list[str] = []
+
+    def _add_dir(p: Path) -> None:
+        for v in _path_variants(p):
+            low = v.lower()
+            if low and low not in dir_prefixes:
+                dir_prefixes.append(low)
+
+    def _add_file(p: Path) -> None:
+        for v in _path_variants(p):
+            low = v.lower()
+            if low and low not in exact_files:
+                exact_files.append(low)
+
+    _add_dir(worker_diff_baselines_dir())
+    for env_var in _CACHE_DIR_ENV_VARS:
+        custom = os.environ.get(env_var, "").strip()
+        if custom:
+            _add_dir(Path(custom).expanduser())
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        _add_dir(Path(plugin_data).expanduser() / "worker_diff_baselines")
+    try:
+        home_cache = Path.home() / ".gemini" / "antigravity" / "cache" / "eutectic"
+        _add_dir(home_cache)
+    except (OSError, RuntimeError):
+        pass
+    for state_fn in (
+        turn_edits_state_path,
+        worker_roster_state_path,
+        prose_audit_state_path,
+        quota_cache_path,
+    ):
+        with contextlib.suppress(OSError, RuntimeError):
+            _add_file(state_fn())
+    return tuple(dir_prefixes), tuple(exact_files)
+
+
+def _is_control_plane_state_path(raw_path: str, *, cwd: str = "") -> bool:
+    """Return True when raw_path targets Eutectic cache, diff baselines, state files, or HMAC key."""
+    if _is_control_plane_hmac_key_path(raw_path, cwd=cwd):
+        return True
+    candidates = _normalize_control_plane_candidate(raw_path, cwd=cwd)
+    if not candidates:
+        return False
+    dir_prefixes, exact_files = _collect_control_plane_state_paths()
+    for cand in candidates:
+        low = cand.lower()
+        for dp in dir_prefixes:
+            if _path_eq_or_under(low, dp):
+                return True
+        for ef in exact_files:
+            if low == ef:
+                return True
+        if (
+            low == "worker_diff_baselines"
+            or low.startswith("worker_diff_baselines/")
+            or "/worker_diff_baselines/" in low
+            or low.endswith("/worker_diff_baselines")
+        ):
+            return True
+        if (
+            "/.gemini/antigravity/cache/eutectic/" in low
+            or low.endswith("/.gemini/antigravity/cache/eutectic")
+            or low == ".gemini/antigravity/cache/eutectic"
+            or low.startswith(".gemini/antigravity/cache/eutectic/")
+        ):
+            return True
+        if "/eutectic_worker_diff_baselines_" in low or low.startswith(
+            "eutectic_worker_diff_baselines_"
+        ):
+            return True
+    return False
+
+
 def _is_non_worktree_gemini_state_path(normalized_target: str) -> bool:
-    """Return True for Gemini/brain internal state paths, excluding Antigravity worktrees."""
+    """Return True for Gemini/brain internal artifact/state paths, excluding worktrees, scratch, and Eutectic state."""
     canon = _canonicalize_path(normalized_target)
     if not canon:
         return False
+    if _is_control_plane_state_path(canon):
+        return False
+    if _is_brain_scratch_path(canon):
+        return False
     return "/brain/" in canon or (
-        "/.gemini/" in canon
-        and "/.gemini/antigravity/worktrees/" not in canon
+        "/.gemini/" in canon and "/.gemini/antigravity/worktrees/" not in canon
     )
 
 
@@ -2352,6 +3195,7 @@ def check_worker_edit_trajectory(
 
     exempt_models = {
         conf.models.builder_xhigh.lower(),
+        conf.models.failover_builder_xhigh.lower(),
         conf.models.architect.lower(),
         conf.models.forensic.lower(),
         "gemini-4-neon-xhigh",
@@ -2360,6 +3204,8 @@ def check_worker_edit_trajectory(
         "gemini 4 carbon (high)",
         "claude-opus-5-5-high",
     }
+    if conf.models.failover_builder_xhigh.lower() == "gemini-4-hydrogen-xhigh":
+        exempt_models.add("gemini 4 hydrogen (xhigh)")
     if m_low in exempt_models:
         return None
 
@@ -2574,6 +3420,375 @@ def check_worker_edit_trajectory(
     return None
 
 
+def _extract_worker_name_from_header(head_text: str) -> str:
+    """Best-effort extraction of this worker's roster name from its initial transcript header."""
+    for msg_text in _extract_worker_header_messages(head_text):
+        for raw_line in strip_code_spans(msg_text).splitlines():
+            unwrapped = _unwrap_envelope_line(raw_line).strip()
+            if not unwrapped:
+                continue
+            m_swarm = re.search(
+                r"\byou\s+are\s+([a-z0-9][a-z0-9_-]{0,23})\s*,\s+one\s+agent\s+in\s+a\s+swarm\b",
+                unwrapped,
+                re.IGNORECASE,
+            )
+            if m_swarm:
+                return m_swarm.group(1).strip().lower()
+            m_mention = _SWARM_MENTION_RE.search(unwrapped)
+            if m_mention:
+                cand = m_mention.group(1).strip().lower()
+                if cand not in ("all", "coordinator"):
+                    return cand
+    return ""
+
+
+def _extract_coordinator_board_override(
+    result_text: str,
+    override_flags: frozenset[str],
+    seen_coord_seqs: set[int],
+    *,
+    worker_name: str = "",
+) -> bool | None:
+    """Return True/False when read_board payload delivers new coordinator directives, else None."""
+    if not result_text:
+        return None
+    coord_msgs: list[tuple[int, int, int | None, str]] = []
+    for obj_idx, res_obj in enumerate(_extract_json_objects_from_text(result_text)):
+        messages = res_obj.get("messages")
+        if not isinstance(messages, list):
+            continue
+        for msg_idx, msg_obj in enumerate(messages):
+            if not isinstance(msg_obj, dict):
+                continue
+            agent = str(msg_obj.get("agent") or "").strip().lower()
+            if agent != "coordinator":
+                continue
+            m_seq = _parse_positive_seq(msg_obj.get("seq"))
+            if m_seq is not None and m_seq in seen_coord_seqs:
+                continue
+            m_text = str(msg_obj.get("text") or "")
+            if worker_name:
+                mentions = {
+                    m.group(1).strip().lower()
+                    for m in _SWARM_MENTION_RE.finditer(strip_code_spans(m_text))
+                }
+                non_coord_mentions = mentions - {"coordinator"}
+                if (
+                    non_coord_mentions
+                    and "all" not in non_coord_mentions
+                    and worker_name not in non_coord_mentions
+                    and not any(worker_name.startswith(f"{g}-") for g in non_coord_mentions)
+                ):
+                    continue
+            coord_msgs.append((m_seq or 0, obj_idx * 10000 + msg_idx, m_seq, m_text))
+    if not coord_msgs:
+        return None
+    coord_msgs.sort(key=lambda item: (item[0], item[1]))
+    decision: bool | None = None
+    for _, _, m_seq, m_text in coord_msgs:
+        if m_seq is not None:
+            seen_coord_seqs.add(m_seq)
+        decision = bool(_extract_message_header_tags(m_text) & override_flags)
+    return decision
+
+
+_MESSAGE_ENVELOPE_AGENT_RE = re.compile(
+    r"^[ \t]*\[Message\](?:[ \t]+(?!content=)[a-z_][a-z0-9_-]*=[^\s\]]+)*?[ \t]+agent=([^\s\]]+)",
+    re.IGNORECASE,
+)
+_MESSAGE_ENVELOPE_CONTENT_PREFIX_RE = re.compile(
+    r"^[ \t]*\[Message\](?:[ \t]+(?!content=)[a-z_][a-z0-9_-]*=[^\s\]]+)*?[ \t]+content=",
+    re.IGNORECASE,
+)
+_NON_DIRECTIVE_NOTICE_PREFIXES: tuple[str, ...] = (
+    "[quota]",
+    "[board]",
+    "the coordinator switched you to the model",
+)
+_TURN0_ASSIGNMENT_MARKERS: tuple[str, ...] = (
+    "you have just started. your assignment",
+    "<swarm_worker>",
+    "you are a worker",
+)
+
+
+def _extract_system_message_override(
+    text: str,
+    override_flags: frozenset[str],
+    *,
+    is_initial_turn: bool = False,
+    worker_name: str = "",
+    worker_conv_id: str = "",
+) -> bool | None:
+    """Return True/False on directive coordinator messages, or None to preserve existing override state."""
+    if not text or not text.strip():
+        return None
+
+    norm_worker = worker_name.strip().lower()
+    norm_conv = worker_conv_id.strip().lower()
+
+    def _eval_json_agent_payload(body: str) -> tuple[bool, bool | None]:
+        objs = _extract_json_objects_from_text(strip_code_spans(body))
+        has_agent_payload = False
+        decision: bool | None = None
+        for res_obj in objs:
+            if isinstance(res_obj.get("messages"), list):
+                has_agent_payload = True
+                board_dec = _extract_coordinator_board_override(
+                    body,
+                    override_flags,
+                    set(),
+                    worker_name=norm_worker,
+                )
+                if board_dec is not None:
+                    decision = board_dec
+            elif "agent" in res_obj:
+                has_agent_payload = True
+                agent = str(res_obj.get("agent") or "").strip().lower()
+                if agent != "coordinator":
+                    continue
+                m_text = str(res_obj.get("text") or res_obj.get("content") or "")
+                decision = bool(_extract_message_header_tags(m_text) & override_flags)
+        return has_agent_payload, decision
+
+    def _eval_directive_body(body: str) -> bool | None:
+        cleaned = _SYSTEM_WRAPPER_BOILERPLATE_RE.sub("", body).strip()
+        if not cleaned:
+            return None
+        low_clean = cleaned.lstrip().lower()
+        if low_clean.startswith(_NON_DIRECTIVE_NOTICE_PREFIXES):
+            return None
+        has_json_agent, json_dec = _eval_json_agent_payload(cleaned)
+        if has_json_agent:
+            return json_dec
+        hdr_tags = _extract_message_header_tags(cleaned)
+        if is_initial_turn:
+            if hdr_tags & override_flags:
+                return True
+            if "@" in cleaned:
+                return False
+            return None
+        return bool(hdr_tags & override_flags)
+
+    fenced_spans = [(m.start(), m.end()) for m in _FENCED_CODE_BLOCK_RE.finditer(text)]
+
+    def _in_fenced_span(pos: int) -> bool:
+        return any(start <= pos < end for start, end in fenced_spans)
+
+    envelope_starts = [
+        m.start()
+        for m in _MESSAGE_ENVELOPE_START_RE.finditer(text)
+        if not _in_fenced_span(m.start())
+    ]
+
+    if not envelope_starts:
+        return _eval_directive_body(text)
+
+    decision: bool | None = None
+    for idx, start in enumerate(envelope_starts):
+        end = envelope_starts[idx + 1] if idx + 1 < len(envelope_starts) else len(text)
+        segment = text[start:end]
+        close_idx = segment.lower().find("</system_message>")
+        if close_idx != -1:
+            segment = segment[:close_idx]
+
+        m_agent = _MESSAGE_ENVELOPE_AGENT_RE.match(segment)
+        if m_agent is not None and m_agent.group(1).strip().lower() != "coordinator":
+            continue
+
+        m_sender = _MESSAGE_ENVELOPE_SENDER_RE.match(segment)
+        sender = m_sender.group(1).strip().lower() if m_sender is not None else ""
+
+        m_content = _MESSAGE_ENVELOPE_CONTENT_PREFIX_RE.match(segment)
+        body = segment[m_content.end() :] if m_content is not None else segment
+        body_clean = _SYSTEM_WRAPPER_BOILERPLATE_RE.sub("", body).strip()
+        if not body_clean:
+            continue
+        body_low = body_clean.lstrip().lower()
+
+        if body_low.startswith(_NON_DIRECTIVE_NOTICE_PREFIXES):
+            continue
+
+        if sender == "system":
+            if is_initial_turn and any(marker in body_low for marker in _TURN0_ASSIGNMENT_MARKERS):
+                seg_dec = _eval_directive_body(body_clean)
+                if seg_dec is not None:
+                    decision = seg_dec
+            continue
+
+        if sender and ((norm_worker and sender == norm_worker) or (norm_conv and sender == norm_conv)):
+            continue
+
+        seg_dec = _eval_directive_body(body_clean)
+        if seg_dec is not None:
+            decision = seg_dec
+
+    return decision
+
+
+def _record_cc_tool_use_names(msg: dict[str, Any], cc_tool_names: dict[str, str]) -> None:
+    """Record Claude Code tool_use id -> tool_name mappings from an assistant message."""
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return
+    for blk in content:
+        if not isinstance(blk, dict):
+            continue
+        if str(blk.get("type") or "").strip().lower() != "tool_use":
+            continue
+        tid = str(blk.get("id") or "").strip()
+        tname = str(blk.get("name") or "").strip()
+        if tid and tname:
+            cc_tool_names[tid] = tname
+
+
+def _extract_cc_read_board_override(
+    content: list[Any],
+    cc_tool_names: dict[str, str],
+    override_flags: frozenset[str],
+    seen_coord_seqs: set[int],
+    *,
+    worker_name: str = "",
+) -> bool | None:
+    """Scan Claude Code tool_result blocks for read_board coordinator override directives."""
+    decision: bool | None = None
+    for blk in content:
+        if not isinstance(blk, dict):
+            continue
+        if str(blk.get("type") or "").strip().lower() != "tool_result":
+            continue
+        if bool(blk.get("is_error")):
+            continue
+        tid = str(blk.get("tool_use_id") or "").strip()
+        if not _is_read_board_tool(cc_tool_names.get(tid, "")):
+            continue
+        res_txt = _expand_truncated_tool_output(_flatten_content_text(blk.get("content")))
+        board_override = _extract_coordinator_board_override(
+            res_txt,
+            override_flags,
+            seen_coord_seqs,
+            worker_name=worker_name,
+        )
+        if board_override is not None:
+            decision = board_override
+    return decision
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return int(val)
+    return 0
+
+
+def _extract_row_context_tokens(obj: dict[str, Any], msg: dict[str, Any]) -> int:
+    """Return total prompt context tokens (cached + uncached input) for a planner/assistant row."""
+    direct = (
+        _safe_nonneg_int(obj.get("input_tokens"))
+        + _safe_nonneg_int(obj.get("cache_read_tokens"))
+        + _safe_nonneg_int(obj.get("cache_creation_tokens"))
+    )
+    if direct > 0:
+        return direct
+    raw_usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else obj.get("usage")
+    if isinstance(raw_usage, dict):
+        return (
+            _safe_nonneg_int(raw_usage.get("input_tokens"))
+            + _safe_nonneg_int(raw_usage.get("cache_read_input_tokens"))
+            + _safe_nonneg_int(raw_usage.get("cache_creation_input_tokens"))
+            + _safe_nonneg_int(raw_usage.get("cache_read_tokens"))
+            + _safe_nonneg_int(raw_usage.get("prompt_tokens"))
+        )
+    return 0
+
+
+def _evaluate_worker_horizon_limits(
+    *,
+    turn_count: int,
+    role_max_turns: int,
+    transcript_bytes: int,
+    latest_context_tokens: int,
+    allow_long_active: bool,
+    allow_long_grant_turns: int,
+    allow_long_grant_bytes: int,
+    allow_long_grant_context_tokens: int,
+    cfg: RouterConfig,
+) -> tuple[str, str] | None:
+    """Evaluate soft, bounded-extension, and un-bypassable hard worker horizon ceilings."""
+    th = cfg.thresholds
+    max_bytes = th.max_worker_transcript_bytes
+    soft_ctx = th.max_worker_context_tokens
+
+    hard_turns = max(role_max_turns, th.hard_max_worker_turns) if th.hard_max_worker_turns > 0 else 0
+    hard_bytes = (
+        max(max_bytes, th.hard_max_worker_transcript_bytes)
+        if th.hard_max_worker_transcript_bytes > 0
+        else 0
+    )
+    hard_ctx = (
+        max(soft_ctx, th.hard_max_worker_context_tokens)
+        if th.hard_max_worker_context_tokens > 0
+        else 0
+    )
+
+    if hard_turns > 0 and turn_count >= hard_turns:
+        return (
+            "worker.hard_horizon_exceeded",
+            f"worker reached hard ceiling of {turn_count} turns (hard cap: {hard_turns})",
+        )
+    if hard_bytes > 0 and transcript_bytes >= hard_bytes:
+        return (
+            "worker.hard_horizon_exceeded",
+            f"worker transcript reached hard ceiling of {transcript_bytes // 1024} KB "
+            f"(hard cap: {hard_bytes // 1024} KB; {turn_count} turns)",
+        )
+    if hard_ctx > 0 and latest_context_tokens >= hard_ctx:
+        return (
+            "worker.hard_horizon_exceeded",
+            f"worker live prompt context reached hard ceiling of {latest_context_tokens // 1000}K tokens/turn "
+            f"(hard cap: {hard_ctx // 1000}K; {turn_count} turns)",
+        )
+
+    eff_turns = role_max_turns
+    eff_bytes = max_bytes
+    eff_ctx = soft_ctx
+    if allow_long_active:
+        inc_turns = max(0, th.allow_long_worker_turn_increment)
+        inc_bytes = max(0, th.allow_long_worker_byte_increment)
+        inc_ctx = max(0, th.allow_long_worker_context_token_increment)
+        if role_max_turns > 0 and inc_turns > 0:
+            eff_turns = max(role_max_turns, allow_long_grant_turns) + inc_turns
+            if hard_turns > 0:
+                eff_turns = min(hard_turns, eff_turns)
+        if max_bytes > 0 and inc_bytes > 0:
+            eff_bytes = max(max_bytes, allow_long_grant_bytes) + inc_bytes
+            if hard_bytes > 0:
+                eff_bytes = min(hard_bytes, eff_bytes)
+        if soft_ctx > 0 and inc_ctx > 0:
+            eff_ctx = max(soft_ctx, allow_long_grant_context_tokens) + inc_ctx
+            if hard_ctx > 0:
+                eff_ctx = min(hard_ctx, eff_ctx)
+
+    ext_note = " (bounded [allow-long-worker] extension exhausted)" if allow_long_active else ""
+    if eff_turns > 0 and turn_count >= eff_turns:
+        return (
+            "worker.context_horizon_exceeded",
+            f"worker reached {turn_count} turns (cap: {eff_turns}){ext_note}",
+        )
+    if eff_bytes > 0 and transcript_bytes >= eff_bytes:
+        return (
+            "worker.context_horizon_exceeded",
+            f"worker transcript reached {transcript_bytes // 1024} KB "
+            f"(cap: {eff_bytes // 1024} KB; {turn_count} turns){ext_note}",
+        )
+    if eff_ctx > 0 and latest_context_tokens >= eff_ctx:
+        return (
+            "worker.context_horizon_exceeded",
+            f"worker live prompt context reached {latest_context_tokens // 1000}K tokens/turn "
+            f"(cap: {eff_ctx // 1000}K; {turn_count} turns){ext_note}",
+        )
+    return None
+
+
 def check_worker_context_horizon(
     args: dict[str, Any],
     last_input: str,
@@ -2587,7 +3802,7 @@ def check_worker_context_horizon(
     if conf.thresholds.max_worker_turns <= 0 or not transcript_path:
         return None
 
-    if extract_turn_flags(last_input) & (BYPASS_TURN_FLAGS | LONG_WORKER_OVERRIDE_FLAGS):
+    if extract_turn_flags(last_input) & BYPASS_TURN_FLAGS:
         return None
 
     is_shell_tool = tool_name in _ALL_SHELL_TOOLS or (bool(tool_name) and _is_command_tool(tool_name))
@@ -2616,22 +3831,56 @@ def check_worker_context_horizon(
     if not is_swarm_or_kernel_transcript(transcript_path):
         return None
 
-    head_text = _read_worker_header_text(transcript_path)
-    role_max_turns = _infer_worker_role_max_turns(head_text, conf)
-    if role_max_turns <= 0:
-        return None
-
     p = Path(transcript_path).expanduser()
     full_p = p.with_name("transcript_full.jsonl")
     target = full_p if full_p.is_file() else p
     if not target.is_file():
         return None
 
+    _, fork_byte_offset, fork_line = _find_forked_worker_assignment_boundary(
+        target,
+        allow_worker_to_worker=True,
+        max_scan_bytes=None,
+    )
+    head_text = (
+        fork_line[:_WORKER_HEADER_SCAN_BYTES]
+        if fork_line
+        else _read_worker_header_text(transcript_path)
+    )
+    role_max_turns = _infer_worker_role_max_turns(head_text, conf)
+    if role_max_turns <= 0:
+        return None
+    worker_name = _extract_worker_name_from_header(head_text)
+    worker_conv_id = _transcript_conv_id(transcript_path)
+
     turn_count = 0
+    latest_context_tokens = 0
     latest_allow_long = False
+    allow_long_grant_turns = 0
+    allow_long_grant_bytes = 0
+    allow_long_grant_context_tokens = 0
+    bytes_scanned = 0
+    pending_ag_calls: list[str] = []
+    pending_ag_idx = 0
+    cc_tool_names: dict[str, str] = {}
+    seen_coord_seqs: set[int] = set()
+
+    def _set_allow_long(granted: bool) -> None:
+        nonlocal latest_allow_long, allow_long_grant_turns
+        nonlocal allow_long_grant_bytes, allow_long_grant_context_tokens
+        latest_allow_long = granted
+        if granted:
+            allow_long_grant_turns = turn_count
+            allow_long_grant_bytes = bytes_scanned
+            allow_long_grant_context_tokens = latest_context_tokens
+
     try:
-        with target.open("r", encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
+        with target.open("rb") as fh:
+            if fork_byte_offset > 0:
+                fh.seek(fork_byte_offset)
+            for raw_line in fh:
+                bytes_scanned += len(raw_line)
+                line = raw_line.decode("utf-8", errors="ignore")
                 if not line.strip():
                     continue
                 try:
@@ -2649,22 +3898,78 @@ def check_worker_context_horizon(
 
                 if row_type_upper == "PLANNER_RESPONSE" or role == "assistant" or row_type == "assistant":
                     turn_count += 1
+                    row_ctx = _extract_row_context_tokens(obj, msg)
+                    if row_ctx > 0:
+                        latest_context_tokens = row_ctx
+                    if row_type_upper == "PLANNER_RESPONSE":
+                        pending_ag_calls = [tn for tn, _ in _extract_row_tool_calls(obj)]
+                        pending_ag_idx = 0
+                    else:
+                        _record_cc_tool_use_names(msg, cc_tool_names)
+                    continue
+
+                if row_type_upper == "CHECKPOINT":
+                    pending_ag_calls = []
+                    pending_ag_idx = 0
+                    latest_context_tokens = 0
+                    _set_allow_long(False)
+                    continue
+
+                if row_type_upper == "GENERIC":
+                    paired_tool = (
+                        pending_ag_calls[pending_ag_idx]
+                        if pending_ag_idx < len(pending_ag_calls)
+                        else ""
+                    )
+                    pending_ag_idx += 1
+                    if (
+                        _is_read_board_tool(paired_tool)
+                        and str(obj.get("status") or "").strip().upper() != "ERROR"
+                    ):
+                        res_txt = _expand_truncated_tool_output(
+                            _flatten_content_text(obj.get("content"))
+                        )
+                        board_override = _extract_coordinator_board_override(
+                            res_txt,
+                            LONG_WORKER_OVERRIDE_FLAGS,
+                            seen_coord_seqs,
+                            worker_name=worker_name,
+                        )
+                        if board_override is not None:
+                            _set_allow_long(board_override)
                     continue
 
                 if role == "user" or row_type == "user":
+                    pending_ag_calls = []
+                    pending_ag_idx = 0
                     content = msg.get("content")
                     if isinstance(content, str):
-                        if "@" in content or turn_count == 0:
-                            latest_allow_long = bool(
-                                _extract_message_header_tags(content) & LONG_WORKER_OVERRIDE_FLAGS
-                            )
+                        user_override = _extract_system_message_override(
+                            content,
+                            LONG_WORKER_OVERRIDE_FLAGS,
+                            is_initial_turn=(turn_count == 0),
+                            worker_name=worker_name,
+                            worker_conv_id=worker_conv_id,
+                        )
+                        if user_override is not None:
+                            _set_allow_long(user_override)
                     elif isinstance(content, list):
                         has_tool_result = any(
                             isinstance(blk, dict)
                             and str(blk.get("type") or "").strip().lower() == "tool_result"
                             for blk in content
                         )
-                        if not has_tool_result:
+                        if has_tool_result:
+                            board_override = _extract_cc_read_board_override(
+                                content,
+                                cc_tool_names,
+                                LONG_WORKER_OVERRIDE_FLAGS,
+                                seen_coord_seqs,
+                                worker_name=worker_name,
+                            )
+                            if board_override is not None:
+                                _set_allow_long(board_override)
+                        else:
                             txt_parts = [
                                 str(blk.get("text") or "")
                                 for blk in content
@@ -2672,36 +3977,56 @@ def check_worker_context_horizon(
                                 and str(blk.get("type") or "").strip().lower() == "text"
                             ]
                             joined = "\n".join(txt_parts)
-                            if joined and ("@" in joined or turn_count == 0):
-                                latest_allow_long = bool(
-                                    _extract_message_header_tags(joined) & LONG_WORKER_OVERRIDE_FLAGS
+                            if joined:
+                                user_override = _extract_system_message_override(
+                                    joined,
+                                    LONG_WORKER_OVERRIDE_FLAGS,
+                                    is_initial_turn=(turn_count == 0),
+                                    worker_name=worker_name,
+                                    worker_conv_id=worker_conv_id,
                                 )
+                                if user_override is not None:
+                                    _set_allow_long(user_override)
                     continue
 
                 if row_type_upper in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                    pending_ag_calls = []
+                    pending_ag_idx = 0
                     txt = _flatten_content_text(obj.get("content"))
                     if not txt:
                         continue
-                    if "@" in txt:
-                        latest_allow_long = bool(
-                            _extract_message_header_tags(txt) & LONG_WORKER_OVERRIDE_FLAGS
-                        )
-                    elif turn_count == 0 and (
-                        _extract_message_header_tags(txt) & LONG_WORKER_OVERRIDE_FLAGS
-                    ):
-                        latest_allow_long = True
+                    sys_override = _extract_system_message_override(
+                        txt,
+                        LONG_WORKER_OVERRIDE_FLAGS,
+                        is_initial_turn=(turn_count == 0),
+                        worker_name=worker_name,
+                        worker_conv_id=worker_conv_id,
+                    )
+                    if sys_override is not None:
+                        _set_allow_long(sys_override)
     except OSError:
         return None
 
-    max_bytes = conf.thresholds.max_worker_transcript_bytes
     transcript_bytes = 0
     try:
-        transcript_bytes = target.stat().st_size
+        total_bytes = int(target.stat().st_size)
+        transcript_bytes = max(0, total_bytes - fork_byte_offset)
     except OSError:
         transcript_bytes = 0
 
-    bytes_exceeded = max_bytes > 0 and transcript_bytes >= max_bytes
-    if (turn_count >= role_max_turns or bytes_exceeded) and not latest_allow_long:
+    horizon_hit = _evaluate_worker_horizon_limits(
+        turn_count=turn_count,
+        role_max_turns=role_max_turns,
+        transcript_bytes=transcript_bytes,
+        latest_context_tokens=latest_context_tokens,
+        allow_long_active=latest_allow_long,
+        allow_long_grant_turns=allow_long_grant_turns,
+        allow_long_grant_bytes=allow_long_grant_bytes,
+        allow_long_grant_context_tokens=allow_long_grant_context_tokens,
+        cfg=conf,
+    )
+    if horizon_hit is not None:
+        rule_id, limit_desc = horizon_hit
         if is_shell_tool:
             action_note = (
                 "Stop non-handoff shell commands (only clean git status/diff/log/add/commit "
@@ -2711,21 +4036,23 @@ def check_worker_context_horizon(
             action_note = "Stop reading"
         else:
             action_note = "Stop editing"
-        if turn_count >= role_max_turns:
-            limit_desc = f"worker reached {turn_count} turns (cap: {role_max_turns})"
+        if rule_id == "worker.hard_horizon_exceeded":
+            override_note = (
+                "Hard ceiling reached; [allow-long-worker] cannot extend this worker further. "
+                "Spawn a fresh clean-slate worker (or pass [bypass-eutectic])."
+            )
         else:
-            limit_desc = (
-                f"worker transcript reached {transcript_bytes // 1024} KB "
-                f"(cap: {max_bytes // 1024} KB; {turn_count} turns)"
+            override_note = (
+                "call swarm_wait for a fresh clean-slate wave "
+                "(or pass [allow-long-worker] for a bounded extension)."
             )
         return {
             "decision": "deny",
             "reason": (
-                f"Eutectic [worker.context_horizon_exceeded]: {limit_desc}. {action_note}, "
+                f"Eutectic [{rule_id}]: {limit_desc}. {action_note}, "
                 "commit any verified branch changes if needed, send a compact <= 4 KB checkpoint "
                 "via post_message explicitly addressing @coordinator (verified files, remaining "
-                "spec items, exact target file:line slice), and call "
-                "swarm_wait for a fresh clean-slate wave (or pass [allow-long-worker])."
+                f"spec items, exact target file:line slice), and {override_note}"
             ),
         }
     return None
@@ -2805,16 +4132,270 @@ def check_worker_readonly_pola(
     return None
 
 
+def _command_targets_locked_test_path(cmd: str) -> str:
+    """Return the first locked test/benchmark path referenced by a shell command, or empty string."""
+    if not cmd:
+        return ""
+    for seg in _split_shell_command_segments(cmd):
+        for tok in seg:
+            cleaned = tok.strip().strip("'\"")
+            if not cleaned:
+                continue
+            if _is_locked_test_path(cleaned):
+                return cleaned
+            if "=" in cleaned:
+                rhs = cleaned.split("=", 1)[1].strip("'\"")
+                if rhs and _is_locked_test_path(rhs):
+                    return rhs
+            for m_lit in _INLINE_PATH_LITERAL_RE.finditer(tok):
+                cand = m_lit.group(1).strip()
+                if cand and _is_locked_test_path(cand):
+                    return cand
+    # Also scan redirection targets and quoted literals directly in the raw shell string.
+    for m_redir in re.finditer(r">{1,2}\s*['\"]?([^\s;&|<>'\"]+)", cmd):
+        cand = m_redir.group(1).strip()
+        if cand and _is_locked_test_path(cand):
+            return cand
+    for m_lit in _INLINE_PATH_LITERAL_RE.finditer(cmd):
+        cand = m_lit.group(1).strip()
+        if cand and _is_locked_test_path(cand):
+            return cand
+    return ""
+
+
+def _extract_target_paths_from_args(args: dict[str, Any]) -> list[str]:
+    """Extract all target file/directory path strings from edit or read tool arguments."""
+    paths: list[str] = []
+    for key in (
+        "Path",
+        "TargetFile",
+        "SearchPath",
+        "DirectoryPath",
+        "file_path",
+        "notebook_path",
+        "dir_path",
+        "directory",
+        "path",
+        "pattern",
+    ):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.append(val.strip())
+    raw_many = args.get("paths")
+    if isinstance(raw_many, list):
+        for item in raw_many:
+            if isinstance(item, str) and item.strip():
+                paths.append(item.strip())
+    return paths
+
+
+def _iter_shell_command_path_candidates(cmd: str) -> list[str]:
+    """Collect candidate path tokens, redirection targets, assignments, and literals from a shell command."""
+    if not cmd:
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cand: str) -> None:
+        cleaned = cand.strip().strip("'\"")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            candidates.append(cleaned)
+
+    for seg in _split_shell_command_segments(cmd):
+        for tok in seg:
+            cleaned = tok.strip().strip("'\"")
+            if cleaned:
+                _add(cleaned)
+                if "=" in cleaned:
+                    rhs = cleaned.split("=", 1)[1].strip("'\"")
+                    if rhs:
+                        _add(rhs)
+            for m_lit in _INLINE_PATH_LITERAL_RE.finditer(tok):
+                _add(m_lit.group(1))
+    for m_redir in _SHELL_REDIR_TARGET_RE.finditer(cmd):
+        _add(m_redir.group(1))
+    for m_lit in _INLINE_PATH_LITERAL_RE.finditer(cmd):
+        _add(m_lit.group(1))
+    for raw_tok in re.split(r"[\s;&|<>()`]+", cmd):
+        cleaned = raw_tok.strip("'\"")
+        if cleaned and ("/" in cleaned or "~" in cleaned or "$" in cleaned):
+            _add(cleaned)
+    return candidates
+
+
+def _command_targets_control_plane_hmac_key(cmd: str, *, cwd: str = "") -> str:
+    """Return the first HMAC key path or env reference targeted by a shell command, or empty string."""
+    if not cmd:
+        return ""
+    if _SHELL_HMAC_ENV_REF_RE.search(cmd):
+        return "EUTECTIC_STATE_HMAC_KEY_PATH"
+    for cand in _iter_shell_command_path_candidates(cmd):
+        if _is_control_plane_hmac_key_path(cand, cwd=cwd):
+            return cand
+    cmd_low = cmd.replace("\\", "/").lower()
+    key_paths, dir_paths = _collect_hmac_key_protected_paths()
+    for kp in key_paths:
+        if kp in cmd_low:
+            return kp
+    for dp in dir_paths:
+        if dp in cmd_low:
+            return dp
+    if "state_hmac.key" in cmd_low or "/.config/eutectic" in cmd_low:
+        return "state_hmac.key"
+    return ""
+
+
+def _command_targets_control_plane_state_path(cmd: str, *, cwd: str = "") -> str:
+    """Return the first Eutectic control-plane state/cache path targeted by a shell command, or empty string."""
+    if not cmd:
+        return ""
+    hmac_hit = _command_targets_control_plane_hmac_key(cmd, cwd=cwd)
+    if hmac_hit:
+        return hmac_hit
+    if _SHELL_CACHE_ENV_REF_RE.search(cmd):
+        return "EUTECTIC_CACHE_DIR"
+    for cand in _iter_shell_command_path_candidates(cmd):
+        if _is_control_plane_state_path(cand, cwd=cwd):
+            return cand
+    cmd_low = cmd.replace("\\", "/").lower()
+    dir_prefixes, exact_files = _collect_control_plane_state_paths()
+    for dp in dir_prefixes:
+        if dp in cmd_low:
+            return dp
+    for ef in exact_files:
+        if ef in cmd_low:
+            return ef
+    if "worker_diff_baselines" in cmd_low or "/.gemini/antigravity/cache/eutectic" in cmd_low:
+        return "worker_diff_baselines"
+    return ""
+
+
+def check_worker_control_plane_state_tamper(
+    args: dict[str, Any],
+    last_input: str,
+    transcript_path: str,
+    cfg: RouterConfig | None = None,
+    *,
+    tool_name: str = "",
+    cwd: str = "",
+) -> dict[str, Any] | None:
+    """Deny worker edits, mutating shell ops on Eutectic state/cache, and any access to the HMAC key."""
+    del cfg
+    if extract_turn_flags(last_input) & BYPASS_TURN_FLAGS:
+        return None
+    if not is_swarm_or_kernel_transcript(transcript_path, cwd=cwd):
+        return None
+
+    is_shell_tool = tool_name in _ALL_SHELL_TOOLS or (bool(tool_name) and _is_command_tool(tool_name))
+    is_read_tool = tool_name in _ALL_READ_TOOLS
+    is_edit_tool = tool_name in _ALL_EDIT_TOOLS
+    if not tool_name:
+        if _extract_cmd_from_args(args) and not _extract_target_paths_from_args(args):
+            is_shell_tool = True
+        else:
+            is_edit_tool = True
+
+    if is_shell_tool:
+        cmd = _extract_cmd_from_args(args)
+        if not cmd:
+            return None
+        hmac_hit = _command_targets_control_plane_hmac_key(cmd, cwd=cwd)
+        if hmac_hit:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Eutectic [worker.control_plane_state_tamper_denied]: worker shell command "
+                    f"cannot read, write, or inspect control-plane HMAC key path '{hmac_hit}'."
+                ),
+            }
+        if _is_mutating_shell_command(cmd):
+            state_hit = _command_targets_control_plane_state_path(cmd, cwd=cwd)
+            if state_hit:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Eutectic [worker.control_plane_state_tamper_denied]: worker shell command "
+                        f"cannot modify, overwrite, move, or delete control-plane state path '{state_hit}'."
+                    ),
+                }
+        return None
+
+    target_paths = _extract_target_paths_from_args(args)
+    if is_read_tool:
+        for tp in target_paths:
+            if _is_control_plane_hmac_key_path(tp, cwd=cwd):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Eutectic [worker.control_plane_state_tamper_denied]: worker cannot read "
+                        f"or search control-plane HMAC key path '{tp}'."
+                    ),
+                }
+        return None
+
+    if is_edit_tool:
+        for tp in target_paths:
+            if _is_control_plane_hmac_key_path(tp, cwd=cwd):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Eutectic [worker.control_plane_state_tamper_denied]: worker cannot modify "
+                        f"control-plane HMAC key path '{tp}'."
+                    ),
+                }
+            if _is_control_plane_state_path(tp, cwd=cwd):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Eutectic [worker.control_plane_state_tamper_denied]: worker cannot write "
+                        f"or edit control-plane state path '{tp}'."
+                    ),
+                }
+    return None
+
+
 def check_worker_test_lock(
     args: dict[str, Any],
     last_input: str,
     transcript_path: str,
     cfg: RouterConfig | None = None,
+    *,
+    tool_name: str = "",
 ) -> dict[str, Any] | None:
-    """Deny edits to tests/benchmarks/eval harness files when [locked-tests]/[ratchet] is active."""
+    """Deny file edits or mutating shell writes to locked tests/benchmarks under [locked-tests]/[ratchet]."""
     del cfg
     turn_flags = extract_turn_flags(last_input)
     if turn_flags & (BYPASS_TURN_FLAGS | TEST_EDIT_OVERRIDE_FLAGS):
+        return None
+
+    header_tags: set[str] = set()
+    if transcript_path and is_swarm_or_kernel_transcript(transcript_path):
+        head_text = _read_worker_header_text(transcript_path)
+        header_tags, _ = _extract_header_role_tags(head_text)
+        if header_tags & TEST_EDIT_OVERRIDE_FLAGS:
+            return None
+
+    lock_active = bool((turn_flags | header_tags) & TEST_LOCK_TAGS)
+    if not lock_active:
+        return None
+
+    is_shell_tool = tool_name in _ALL_SHELL_TOOLS or (bool(tool_name) and _is_command_tool(tool_name))
+    if is_shell_tool:
+        cmd = _extract_cmd_from_args(args)
+        if not cmd or not _is_mutating_shell_command(cmd):
+            return None
+        locked_hit = _command_targets_locked_test_path(cmd)
+        if locked_hit:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Eutectic [worker.test_lock_denied]: mutating shell command targets locked "
+                    f"evaluation/test path '{locked_hit}' under [locked-tests]/[ratchet] mode. "
+                    "Fix the implementation under src/ rather than altering test or benchmark files "
+                    "via shell commands (or pass [allow-test-edit])."
+                ),
+            }
         return None
 
     if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
@@ -2830,17 +4411,6 @@ def check_worker_test_lock(
     )
     normalized_target = _canonicalize_path(target_path)
     if _is_non_worktree_gemini_state_path(normalized_target):
-        return None
-
-    header_tags: set[str] = set()
-    if transcript_path and is_swarm_or_kernel_transcript(transcript_path):
-        head_text = _read_worker_header_text(transcript_path)
-        header_tags, _ = _extract_header_role_tags(head_text)
-        if header_tags & TEST_EDIT_OVERRIDE_FLAGS:
-            return None
-
-    lock_active = bool((turn_flags | header_tags) & TEST_LOCK_TAGS)
-    if not lock_active:
         return None
 
     if _is_locked_test_path(normalized_target):
@@ -3038,7 +4608,13 @@ def check_unchanged_duplicate_read(
                     prior_reads.clear()
             elif tname in _ALL_SHELL_TOOLS or _is_command_tool(tname):
                 cmd = _extract_cmd_from_args(call_args)
-                if target_basename and target_basename in cmd:
+                if _is_mutating_shell_command(cmd) and (
+                    (target_basename and target_basename in cmd)
+                    or any(
+                        tok in cmd.lower()
+                        for tok in ("git checkout", "git reset", "git restore", "git apply", "git stash")
+                    )
+                ):
                     prior_reads.clear()
 
     for p_turn, p_ts, p_start, p_end in reversed(prior_reads):
@@ -3056,6 +4632,2215 @@ def check_unchanged_duplicate_read(
                 f"read unchanged within the last {th.duplicate_read_window_turns} turns. "
                 f"Request a narrow <= {th.max_narrow_read_lines}-line slice (StartLine/EndLine) "
                 "or reuse the earlier read (or pass [allow-reread])."
+            ),
+        }
+    return None
+
+
+def _normalize_shell_cmd(cmd: str) -> str:
+    """Normalize whitespace in a shell command string for duplicate-invocation comparison."""
+    return " ".join(cmd.strip().split())
+
+
+def _extract_existing_cmd_paths(cmd: str) -> list[Path]:
+    """Collect existing file paths directly referenced by tokens in a shell command."""
+    found: list[Path] = []
+    seen: set[str] = set()
+    for seg in _split_shell_command_segments(cmd):
+        for tok in seg[1:]:
+            if not tok or tok.startswith("-"):
+                continue
+            cand = tok.strip().strip("'\"")
+            if not cand or len(cand) > 260 or cand in (".", ".."):
+                continue
+            try:
+                p = Path(cand).expanduser()
+                if p.is_file():
+                    key = str(p.resolve())
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(p)
+            except OSError:
+                continue
+    return found
+
+
+def check_unchanged_duplicate_shell(
+    args: dict[str, Any],
+    last_input: str,
+    transcript_path: str,
+    cfg: RouterConfig | None = None,
+) -> dict[str, Any] | None:
+    """Deny repeated identical read-only shell commands within the turn window when state is unchanged."""
+    conf = cfg or RouterConfig.default()
+    th = conf.thresholds
+    if th.duplicate_read_window_turns <= 0 or not transcript_path:
+        return None
+    if extract_turn_flags(last_input) & (BYPASS_TURN_FLAGS | REREAD_OVERRIDE_FLAGS):
+        return None
+
+    cmd = _extract_cmd_from_args(args)
+    cmd_norm = _normalize_shell_cmd(cmd)
+    if not cmd_norm or _is_mutating_shell_command(cmd):
+        return None
+
+    tp = Path(transcript_path).expanduser()
+    full_tp = tp.with_name("transcript_full.jsonl")
+    scan_candidates: list[Path] = [full_tp, tp] if full_tp != tp else [tp]
+
+    lines: list[str] = []
+    for cand in scan_candidates:
+        if not cand.is_file():
+            continue
+        try:
+            size = cand.stat().st_size
+            if size <= 0:
+                continue
+            with cand.open("rb") as fh:
+                offset = max(0, size - 262_144)
+                fh.seek(offset)
+                chunk = fh.read(size - offset).decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        cand_lines = chunk.splitlines()
+        if offset > 0 and cand_lines:
+            cand_lines = cand_lines[1:]
+        if any(ln.lstrip().startswith("{") for ln in cand_lines):
+            lines = cand_lines
+            break
+
+    if not lines:
+        return None
+
+    parsed_rows: list[dict[str, Any]] = []
+    has_generic_rows = False
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("type") or "").strip().upper() == "GENERIC":
+            has_generic_rows = True
+        parsed_rows.append(obj)
+
+    if not parsed_rows:
+        return None
+
+    planner_turn = 0
+    prior_shells: list[tuple[int, float | None, str]] = []
+    for row_idx, obj in enumerate(parsed_rows):
+        row_type = str(obj.get("type") or "").strip()
+        row_type_up = row_type.upper()
+        raw_msg = obj.get("message")
+        msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
+        role = str(msg.get("role") or "").strip().lower()
+
+        if row_type_up == "PLANNER_RESPONSE" or role == "assistant" or row_type == "assistant":
+            planner_turn += 1
+
+        if row_type_up in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            prior_shells.clear()
+            continue
+
+        if _is_inflight_antigravity_planner_row(parsed_rows, row_idx, has_generic_rows):
+            continue
+
+        failed_call_indices: set[int] = set()
+        if row_type_up == "PLANNER_RESPONSE" and has_generic_rows:
+            tcs_raw = obj.get("tool_calls")
+            if isinstance(tcs_raw, list) and tcs_raw:
+                gen_rows: list[dict[str, Any]] = []
+                for nxt in parsed_rows[row_idx + 1 :]:
+                    ntype = str(nxt.get("type") or "").strip().upper()
+                    if ntype in ("PLANNER_RESPONSE", "USER_INPUT", "SYSTEM_MESSAGE"):
+                        break
+                    if ntype == "GENERIC":
+                        gen_rows.append(nxt)
+                if len(gen_rows) == len(tcs_raw):
+                    for g_idx, g_obj in enumerate(gen_rows):
+                        g_status = str(g_obj.get("status") or "").strip().upper()
+                        g_content = _flatten_content_text(g_obj.get("content"))
+                        if (
+                            g_status == "ERROR"
+                            or "tool call denied by pre-tool hook:" in g_content
+                            or "Encountered error in" in g_content
+                        ):
+                            failed_call_indices.add(g_idx)
+
+        row_ts = parse_iso_utc(str(obj.get("created_at") or obj.get("timestamp") or ""))
+        for call_idx, (tname, call_args) in enumerate(_extract_row_tool_calls(obj)):
+            if call_idx in failed_call_indices:
+                continue
+            if is_swarm_wait_tool(tname) or tname in _ALL_EDIT_TOOLS:
+                prior_shells.clear()
+            elif tname in _ALL_SHELL_TOOLS or _is_command_tool(tname):
+                p_cmd = _extract_cmd_from_args(call_args)
+                if _is_mutating_shell_command(p_cmd):
+                    prior_shells.clear()
+                else:
+                    p_norm = _normalize_shell_cmd(p_cmd)
+                    if p_norm:
+                        prior_shells.append((planner_turn, row_ts, p_norm))
+
+    touched_paths = _extract_existing_cmd_paths(cmd)
+    for p_turn, p_ts, p_norm in reversed(prior_shells):
+        if (planner_turn - p_turn) > th.duplicate_read_window_turns:
+            continue
+        if p_norm != cmd_norm:
+            continue
+        if p_ts is not None and touched_paths:
+            mtime_changed = False
+            for path_obj in touched_paths:
+                try:
+                    if path_obj.stat().st_mtime > p_ts:
+                        mtime_changed = True
+                        break
+                except OSError:
+                    continue
+            if mtime_changed:
+                continue
+        preview = cmd_norm if len(cmd_norm) <= 80 else f"{cmd_norm[:77]}..."
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Eutectic [shell.unchanged_duplicate_denied]: identical read-only shell command "
+                f"`{preview}` already ran within the last {th.duplicate_read_window_turns} turns "
+                "with no intervening edits, mutating commands, or file mtime changes. Reuse the "
+                "prior output instead of re-running (or pass [allow-reread])."
+            ),
+        }
+    return None
+
+
+def _is_exempt_parent_shell_command(cmd: str) -> bool:
+    """Return True for short targeted inspection shell commands exempt from heavy-parent offload caps."""
+    if not cmd or not cmd.strip():
+        return True
+    if _is_mutating_shell_command(cmd):
+        return False
+    segments = _split_shell_command_segments(cmd)
+    if not segments or len(segments) > 2:
+        return False
+    for idx, seg in enumerate(segments):
+        if not seg:
+            continue
+        head = posixpath.basename(seg[0]).lower()
+        if head == "cd" and idx == 0 and len(segments) == 2:
+            continue
+        if head in ("ls", "pwd", "which", "df"):
+            continue
+        if head == "git":
+            pos = 1
+            while pos < len(seg) and seg[pos].startswith("-"):
+                if seg[pos] in _GIT_GLOBAL_VALUE_FLAGS:
+                    pos += 2
+                else:
+                    pos += 1
+            if pos >= len(seg):
+                return False
+            sub = seg[pos].lower()
+            rest = seg[pos + 1 :]
+            if sub in ("status", "rev-parse", "merge-base"):
+                continue
+            if sub == "diff" and any(
+                a in ("--stat", "--shortstat", "--name-only", "--name-status", "--numstat")
+                for a in rest
+            ):
+                continue
+            if sub == "branch" and all(a.startswith("-") for a in rest):
+                continue
+            if sub == "log" and any(
+                a == "-n"
+                or a.startswith(("-n", "--max-count"))
+                or (a.startswith("-") and a[1:].isdigit())
+                for a in rest
+            ):
+                continue
+            return False
+        if head in ("eutectic", "model-router"):
+            if any(
+                a in ("--audit-packet", "--doctor", "doctor", "--explain", "--self-test", "--version")
+                for a in seg[1:]
+            ):
+                continue
+            return False
+        if (
+            (head in ("python", "python3") or head.startswith("python3."))
+            and len(seg) >= 3
+            and seg[1] == "-m"
+            and seg[2] in ("eutectic", "model_router")
+        ):
+            continue
+        return False
+    return True
+
+
+def check_shell_post_output_advisory(
+    payload: dict[str, Any],
+    cfg: RouterConfig | None = None,
+) -> str:
+    """Return a stdout-bloat advisory string when a PostToolUse/AfterTool shell output exceeds threshold."""
+    conf = cfg or RouterConfig.default()
+    limit = conf.thresholds.max_shell_output_advisory_bytes
+    if limit <= 0:
+        return ""
+    parts: list[str] = []
+    for key in ("tool_response", "toolResponse", "output", "stdout", "stderr"):
+        val = payload.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+        elif isinstance(val, dict):
+            for sub_k in ("stdout", "stderr", "output", "content", "text", "message"):
+                sub_v = val.get(sub_k)
+                if isinstance(sub_v, str) and sub_v:
+                    parts.append(sub_v)
+                elif isinstance(sub_v, list):
+                    flat = _flatten_content_text(sub_v)
+                    if flat:
+                        parts.append(flat)
+    if not parts:
+        return ""
+    total_bytes = sum(len(p.encode("utf-8", errors="ignore")) for p in parts)
+    if total_bytes < limit:
+        return ""
+    return (
+        f"Eutectic [shell.verbose_output_warning]: shell output reached {total_bytes // 1024} KB "
+        f"(>= {limit // 1024} KB threshold). Redirect noisy commands (> /tmp/verify.log 2>&1) "
+        "or pass concise output flags (-q --tb=short, | head -n 80, | tail -n 80) to keep context lean."
+    )
+
+
+def check_shell_pre_verbose_advisory(
+    args: dict[str, Any],
+    cfg: RouterConfig | None = None,
+) -> str:
+    """Return non-blocking flood guidance on PreToolUse for unbounded verbose shell commands."""
+    conf = cfg or RouterConfig.default()
+    limit = conf.thresholds.max_shell_output_advisory_bytes
+    if limit <= 0:
+        return ""
+    cmd = _extract_cmd_from_args(args)
+    if not cmd or not cmd.strip():
+        return ""
+    if ">" in cmd:
+        return ""
+    segments = _split_shell_command_segments(cmd)
+    if not segments:
+        return ""
+    # Piped to a truncator / filter is already bounded.
+    if len(segments) >= 2:
+        last_head = posixpath.basename(segments[-1][0]).lower() if segments[-1] else ""
+        if last_head in ("head", "tail", "wc", "grep", "rg", "awk", "cut", "jq", "uniq"):
+            return ""
+    for seg in segments:
+        if not seg:
+            continue
+        head = posixpath.basename(seg[0]).lower()
+        rest = seg[1:]
+        is_pytest = head == "pytest" or (
+            (head in ("python", "python3") or head.startswith("python3."))
+            and len(rest) >= 2
+            and rest[0] == "-m"
+            and rest[1] == "pytest"
+        )
+        if is_pytest and any(a in ("-vv", "-s", "--capture=no", "--verbose") for a in rest):
+            return (
+                "Eutectic [shell.verbose_command_advisory]: unbounded verbose pytest invocation "
+                "detected; prefer `-q --tb=short` or redirect `> /tmp/verify.log 2>&1`."
+            )
+        if head == "git" and rest:
+            pos = 0
+            while pos < len(rest) and rest[pos].startswith("-"):
+                pos += 2 if rest[pos] in _GIT_GLOBAL_VALUE_FLAGS else 1
+            if pos < len(rest) and rest[pos].lower() == "log":
+                log_args = rest[pos + 1 :]
+                has_bound = any(
+                    a in ("-n", "--max-count", "--stat", "--oneline")
+                    or a.startswith(("-n", "--max-count=", "--since=", "--after="))
+                    or (a.startswith("-") and a[1:].isdigit())
+                    for a in log_args
+                )
+                if not has_bound:
+                    return (
+                        "Eutectic [shell.verbose_command_advisory]: unbounded `git log` without `-n` "
+                        "or `--oneline` may flood context; add `-n 20 --oneline` or pipe to `head`."
+                    )
+        if head == "cat":
+            for tok in rest:
+                if tok.startswith("-"):
+                    continue
+                try:
+                    p = Path(tok).expanduser()
+                    if p.is_file() and p.stat().st_size >= limit:
+                        return (
+                            f"Eutectic [shell.verbose_command_advisory]: `cat {p.name}` reads "
+                            f"{p.stat().st_size // 1024} KB unbounded; prefer bounded `read_file` "
+                            "slices or pipe to `head`/`tail`."
+                        )
+                except OSError:
+                    continue
+    return ""
+
+
+def _expand_truncated_tool_output(content: str) -> str:
+    """Read Antigravity's full steps/<idx>/output.txt file when a tool result was truncated."""
+    if not content or "/steps/" not in content or "output.txt" not in content:
+        return content
+    m = _TRUNCATED_STEP_OUTPUT_RE.search(content)
+    if m is None:
+        return content
+    out_path = Path(m.group(1))
+    try:
+        if out_path.is_file() and out_path.stat().st_size <= 2_097_152:
+            full_text = out_path.read_text(encoding="utf-8", errors="ignore")
+            if full_text:
+                return full_text
+    except OSError:
+        pass
+    return content
+
+
+def _extract_json_objects_from_text(text: str) -> list[dict[str, Any]]:
+    """Extract JSON object payloads from a tool output string (whole text or JSON lines)."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    found: list[dict[str, Any]] = []
+    if stripped.startswith("{"):
+        try:
+            loaded = json.loads(stripped)
+            if isinstance(loaded, dict):
+                return [loaded]
+        except ValueError:
+            pass
+    for line in stripped.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            loaded = json.loads(s)
+            if isinstance(loaded, dict):
+                found.append(loaded)
+        except ValueError:
+            continue
+    return found
+
+
+_SWARM_OK_STATUSES: frozenset[str] = frozenset({"added", "ok", "killed", "switched"})
+_SWARM_ERROR_STATUSES: frozenset[str] = frozenset({"error", "failed", "denied", "rejected"})
+
+
+def _parse_positive_seq(val: Any) -> int | None:
+    """Parse a positive board sequence number from an int or numeric string."""
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            parsed = int(s)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _extract_seq_from_result(result_text: str) -> int | None:
+    """Extract the highest positive board sequence number from structured JSON tool output."""
+    best = 0
+    for obj in _extract_json_objects_from_text(result_text):
+        for key in ("seq", "brief_seq", "message_seq", "board_seq", "head", "last_post_seq", "lastPostSeq"):
+            val = _parse_positive_seq(obj.get(key))
+            if val is not None and val > best:
+                best = val
+        raw_seqs = obj.get("seqs")
+        if isinstance(raw_seqs, list):
+            for item in raw_seqs:
+                val = _parse_positive_seq(item)
+                if val is not None and val > best:
+                    best = val
+        raw_msgs = obj.get("messages")
+        if isinstance(raw_msgs, list):
+            for item in raw_msgs:
+                if isinstance(item, dict):
+                    val = _parse_positive_seq(item.get("seq"))
+                    if val is not None and val > best:
+                        best = val
+        raw_members = obj.get("members")
+        if isinstance(raw_members, list):
+            for item in raw_members:
+                if isinstance(item, dict):
+                    for key in ("seq", "brief_seq", "last_post_seq", "lastPostSeq"):
+                        val = _parse_positive_seq(item.get(key))
+                        if val is not None and val > best:
+                            best = val
+    return best if best > 0 else None
+
+
+def _is_swarm_tool_error(status_upper: str, is_error: bool, text: str) -> bool:
+    """Return True when a swarm tool result represents a failed, rejected, or denied execution."""
+    if is_error or status_upper == "ERROR":
+        return True
+    objs = _extract_json_objects_from_text(text)
+    if objs:
+        for obj in objs:
+            obj_status = str(obj.get("status") or "").strip().lower()
+            if (
+                obj.get("error")
+                or obj.get("ok") is False
+                or obj.get("success") is False
+                or obj_status in _SWARM_ERROR_STATUSES
+            ):
+                return True
+        stripped_low = text.lstrip().lower()
+        if not stripped_low.startswith(("tool call denied by pre-tool hook:", "encountered error in")):
+            for obj in objs:
+                if "error" in obj:
+                    continue
+                obj_status = str(obj.get("status") or "").strip().lower()
+                if (
+                    obj_status in _SWARM_OK_STATUSES
+                    or isinstance(obj.get("messages"), list)
+                    or isinstance(obj.get("members"), list)
+                    or _parse_positive_seq(obj.get("seq")) is not None
+                    or (isinstance(obj.get("name"), str) and isinstance(obj.get("state"), str))
+                ):
+                    return False
+    low = text.lower()
+    return (
+        "tool call denied by pre-tool hook:" in low
+        or "encountered error in" in low
+        or "failed to add" in low
+        or "cannot add" in low
+        or "already exists" in low
+        or "invalid worker" in low
+        or "quota exceeded" in low
+        or "rate limit" in low
+    )
+
+
+def _parse_swarm_spawn_names(call_args: dict[str, Any], result_text: str) -> list[str]:
+    """Resolve spawned non-coordinator worker names from swarm(action='add') args and result JSON."""
+    names: list[str] = []
+    for obj in _extract_json_objects_from_text(result_text):
+        raw_names = obj.get("names")
+        if isinstance(raw_names, list):
+            for item in raw_names:
+                s = str(item or "").strip().lower()
+                if s and s != "coordinator" and s not in names:
+                    names.append(s)
+        raw_members = obj.get("members")
+        if isinstance(raw_members, list):
+            for item in raw_members:
+                if isinstance(item, dict):
+                    s = str(item.get("name") or "").strip().lower()
+                    if s and s != "coordinator" and s not in names:
+                        names.append(s)
+        raw_single = obj.get("name")
+        if isinstance(raw_single, str) and raw_single.strip():
+            s = raw_single.strip().lower()
+            if s != "coordinator" and s not in names:
+                names.append(s)
+    if names:
+        return names
+
+    base = str(call_args.get("name") or "").strip().lower()
+    if not base or base == "coordinator":
+        return []
+    raw_tasks = call_args.get("tasks")
+    raw_n = call_args.get("n")
+    if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
+        return [f"{base}-{idx}" for idx in range(1, len(raw_tasks) + 1)]
+    if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 1:
+        return [f"{base}-{idx}" for idx in range(1, min(raw_n, 64) + 1)]
+    return [base]
+
+
+def _is_swarm_tool_name(tname: str) -> bool:
+    low = tname.strip().lower()
+    return low == "swarm" or low.endswith(("__swarm", "/swarm", ".swarm"))
+
+
+def _is_read_board_tool(tname: str) -> bool:
+    low = tname.strip().lower()
+    return low == "read_board" or low.endswith(("__read_board", "/read_board", ".read_board"))
+
+
+def _reconstruct_swarm_state(
+    parsed_rows: list[dict[str, Any]],
+    has_generic_rows: bool,
+    *,
+    initial_member_states: dict[str, str] | None = None,
+) -> tuple[dict[str, str], bool]:
+    """Reconstruct non-coordinator member states and detect same-turn swarm(add)+swarm_wait."""
+    member_states: dict[str, str] = dict(initial_member_states) if initial_member_states else {}
+    seeded_names: set[str] = set(member_states.keys())
+    confirmed_in_transcript: set[str] = set()
+    member_last_active_seq: dict[str, int] = {}
+    member_last_inactive_seq: dict[str, int] = {}
+    member_seen_done_seqs: dict[str, set[int]] = {}
+    known_board_head = 0
+    same_turn_add = False
+
+    def _note_head(seq: int | None) -> None:
+        nonlocal known_board_head
+        if seq is not None and seq > known_board_head:
+            known_board_head = seq
+
+    def _wake_mentioned(
+        raw_text: str,
+        active_seq: int,
+        *,
+        only_if_in: set[str] | None = None,
+    ) -> None:
+        txt = strip_code_spans(raw_text)
+        for match in _SWARM_MENTION_RE.finditer(txt):
+            mentioned = match.group(1).strip().lower()
+            targets: list[str]
+            if mentioned == "all":
+                targets = [m for m, st in list(member_states.items()) if st != "killed"]
+            elif mentioned != "coordinator":
+                if mentioned in member_states and member_states[mentioned] != "killed":
+                    targets = [mentioned]
+                else:
+                    targets = [
+                        m
+                        for m, st in list(member_states.items())
+                        if m.startswith(f"{mentioned}-") and st != "killed"
+                    ]
+            else:
+                targets = []
+            for m_name in targets:
+                if only_if_in is not None:
+                    if member_states.get(m_name) == "working":
+                        if active_seq > member_last_active_seq.get(m_name, 0):
+                            member_last_active_seq[m_name] = active_seq
+                        continue
+                    if m_name not in only_if_in or active_seq <= member_last_inactive_seq.get(m_name, 0):
+                        continue
+                member_states[m_name] = "working"
+                if active_seq > member_last_active_seq.get(m_name, 0):
+                    member_last_active_seq[m_name] = active_seq
+
+    # Map Claude Code tool_use_id -> (is_error, expanded_text) for matching tool_result blocks.
+    cc_results: dict[str, tuple[bool, str]] = {}
+    for obj in parsed_rows:
+        row_type = str(obj.get("type") or "").strip()
+        raw_msg = obj.get("message")
+        msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "user" or row_type == "user":
+            content = msg.get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if (
+                        isinstance(blk, dict)
+                        and str(blk.get("type") or "").strip().lower() == "tool_result"
+                    ):
+                        tid = str(blk.get("tool_use_id") or "").strip()
+                        if tid:
+                            txt = _expand_truncated_tool_output(_flatten_content_text(blk.get("content")))
+                            cc_results[tid] = (bool(blk.get("is_error")), txt)
+
+    def _apply_status_payload(result_text: str) -> None:
+        for res_obj in _extract_json_objects_from_text(result_text):
+            head = _parse_positive_seq(res_obj.get("head"))
+            _note_head(head)
+            members = res_obj.get("members")
+            if not isinstance(members, list):
+                continue
+            seen_in_status: set[str] = set()
+            for m in members:
+                if not isinstance(m, dict):
+                    continue
+                m_name = str(m.get("name") or "").strip().lower()
+                if not m_name or m_name == "coordinator":
+                    continue
+                seen_in_status.add(m_name)
+                confirmed_in_transcript.add(m_name)
+                m_last_post = _parse_positive_seq(
+                    m.get("last_post_seq") or m.get("lastPostSeq") or m.get("last_seq")
+                )
+                _note_head(m_last_post)
+                obs_seq = max(head or 0, m_last_post or 0, known_board_head)
+                m_state = str(m.get("state") or "").strip().lower()
+                if bool(m.get("killed")) or m_state == "killed":
+                    member_states[m_name] = "killed"
+                    if obs_seq > member_last_inactive_seq.get(m_name, 0):
+                        member_last_inactive_seq[m_name] = obs_seq
+                elif m_state:
+                    member_states[m_name] = m_state
+                    if m_state == "working":
+                        if obs_seq > member_last_active_seq.get(m_name, 0):
+                            member_last_active_seq[m_name] = obs_seq
+                    elif obs_seq > member_last_inactive_seq.get(m_name, 0):
+                        member_last_inactive_seq[m_name] = obs_seq
+            for stale_seed in list(seeded_names):
+                if stale_seed not in seen_in_status and stale_seed not in confirmed_in_transcript:
+                    member_states.pop(stale_seed, None)
+
+    def _apply_board_payload(result_text: str) -> None:
+        for res_obj in _extract_json_objects_from_text(result_text):
+            head = _parse_positive_seq(res_obj.get("head"))
+            _note_head(head)
+            if isinstance(res_obj.get("members"), list):
+                _apply_status_payload(result_text)
+            messages = res_obj.get("messages")
+            if not isinstance(messages, list):
+                continue
+            indexed_msgs: list[tuple[int, int, dict[str, Any]]] = []
+            for idx, msg_obj in enumerate(messages):
+                if not isinstance(msg_obj, dict):
+                    continue
+                m_seq = _parse_positive_seq(msg_obj.get("seq"))
+                _note_head(m_seq)
+                indexed_msgs.append((m_seq or 0, idx, msg_obj))
+            indexed_msgs.sort(key=lambda item: (item[0], item[1]))
+            done_in_this_call: set[str] = set()
+            for m_seq_int, _, msg_obj in indexed_msgs:
+                msg_seq = m_seq_int if m_seq_int > 0 else None
+                agent = str(msg_obj.get("agent") or "").strip().lower()
+                if not agent:
+                    continue
+                m_text = str(msg_obj.get("text") or "")
+                if agent == "coordinator":
+                    if msg_seq is not None:
+                        _wake_mentioned(m_text, msg_seq, only_if_in=done_in_this_call)
+                    continue
+                low_head = m_text[:300].lower()
+                if "[done]" in low_head and member_states.get(agent) != "killed":
+                    last_active = member_last_active_seq.get(agent, 0)
+                    seen_done = member_seen_done_seqs.setdefault(agent, set())
+                    if msg_seq is not None:
+                        if msg_seq <= last_active or msg_seq in seen_done:
+                            continue
+                        seen_done.add(msg_seq)
+                        if msg_seq > member_last_inactive_seq.get(agent, 0):
+                            member_last_inactive_seq[agent] = msg_seq
+                    elif last_active > 0:
+                        continue
+                    confirmed_in_transcript.add(agent)
+                    done_in_this_call.add(agent)
+                    member_states[agent] = "waiting"
+
+    def _apply_completed_call(
+        tname: str,
+        call_args: dict[str, Any],
+        res_status: str,
+        res_is_err: bool,
+        res_text: str,
+    ) -> None:
+        nonlocal known_board_head
+        if _is_swarm_tool_name(tname):
+            act = str(call_args.get("action") or "").strip().lower()
+            if act == "status":
+                if not _is_swarm_tool_error(res_status, res_is_err, res_text):
+                    _apply_status_payload(res_text)
+            elif act == "add":
+                if not _is_swarm_tool_error(res_status, res_is_err, res_text):
+                    add_seq = _extract_seq_from_result(res_text)
+                    if add_seq is not None:
+                        _note_head(add_seq)
+                        eff_add_seq = add_seq
+                    elif known_board_head > 0:
+                        known_board_head += 1
+                        eff_add_seq = known_board_head
+                    else:
+                        eff_add_seq = 0
+                    for spawned in _parse_swarm_spawn_names(call_args, res_text):
+                        confirmed_in_transcript.add(spawned)
+                        member_states[spawned] = "working"
+                        if eff_add_seq > member_last_active_seq.get(spawned, 0):
+                            member_last_active_seq[spawned] = eff_add_seq
+                else:
+                    for failed_name in _parse_swarm_spawn_names(call_args, res_text):
+                        if failed_name in seeded_names and failed_name not in confirmed_in_transcript:
+                            member_states.pop(failed_name, None)
+            elif act == "kill" and not _is_swarm_tool_error(res_status, res_is_err, res_text):
+                killed_name = str(call_args.get("name") or "").strip().lower()
+                if killed_name and killed_name != "coordinator":
+                    confirmed_in_transcript.add(killed_name)
+                    member_states[killed_name] = "killed"
+        elif _is_post_message_tool(tname):
+            if not _is_swarm_tool_error(res_status, res_is_err, res_text):
+                post_seq = _extract_seq_from_result(res_text)
+                if post_seq is not None:
+                    _note_head(post_seq)
+                    eff_post_seq = post_seq
+                else:
+                    known_board_head += 1
+                    eff_post_seq = known_board_head
+                _wake_mentioned(str(call_args.get("text") or ""), eff_post_seq)
+        elif _is_read_board_tool(tname) and not _is_swarm_tool_error(res_status, res_is_err, res_text):
+            _apply_board_payload(res_text)
+
+    last_planner_idx = -1
+    for idx, obj in enumerate(parsed_rows):
+        rt = str(obj.get("type") or "").strip().upper()
+        raw_msg = obj.get("message")
+        msg = raw_msg if isinstance(raw_msg, dict) else obj
+        role = str(msg.get("role") or "").strip().lower()
+        if rt == "PLANNER_RESPONSE" or role == "assistant" or rt == "ASSISTANT":
+            last_planner_idx = idx
+
+    for row_idx, obj in enumerate(parsed_rows):
+        row_type = str(obj.get("type") or "").strip()
+        row_type_up = row_type.upper()
+        raw_msg = obj.get("message")
+        msg = raw_msg if isinstance(raw_msg, dict) else obj
+        role = str(msg.get("role") or "").strip().lower()
+
+        if row_type_up == "SYSTEM_MESSAGE":
+            sys_txt = _flatten_content_text(obj.get("content"))
+            for notify_match in _SWARM_BOARD_NOTIFY_RE.finditer(sys_txt):
+                _note_head(_parse_positive_seq(notify_match.group(1)))
+            continue
+
+        if row_type_up == "PLANNER_RESPONSE":
+            calls = _extract_row_tool_calls(obj)
+            if not calls:
+                continue
+            gen_rows: list[dict[str, Any]] = []
+            for nxt in parsed_rows[row_idx + 1 :]:
+                ntype = str(nxt.get("type") or "").strip().upper()
+                if ntype in ("PLANNER_RESPONSE", "USER_INPUT", "SYSTEM_MESSAGE"):
+                    break
+                if ntype == "GENERIC":
+                    gen_rows.append(nxt)
+            is_inflight = _is_inflight_antigravity_planner_row(parsed_rows, row_idx, has_generic_rows)
+            has_add_in_batch = any(
+                _is_swarm_tool_name(tn) and str(ca.get("action") or "").strip().lower() == "add"
+                for tn, ca in calls
+            )
+            has_wait_in_batch = any(is_swarm_wait_tool(tn) for tn, _ in calls)
+            if (
+                row_idx == last_planner_idx
+                and has_add_in_batch
+                and (is_inflight or has_wait_in_batch)
+                and (is_inflight or len(gen_rows) < len(calls) or not has_generic_rows)
+            ):
+                same_turn_add = True
+            if is_inflight:
+                continue
+            for call_idx, (tname, call_args) in enumerate(calls):
+                if call_idx < len(gen_rows):
+                    g_obj = gen_rows[call_idx]
+                    g_status = str(g_obj.get("status") or "").strip().upper()
+                    g_text = _expand_truncated_tool_output(_flatten_content_text(g_obj.get("content")))
+                    _apply_completed_call(tname, call_args, g_status, g_status == "ERROR", g_text)
+                elif not has_generic_rows:
+                    _apply_completed_call(tname, call_args, "DONE", False, "")
+        elif role == "assistant" or row_type == "assistant":
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            cc_calls: list[tuple[str, dict[str, Any], str]] = []
+            for blk in content:
+                if not isinstance(blk, dict) or str(blk.get("type") or "").strip().lower() != "tool_use":
+                    continue
+                tname = str(blk.get("name") or "").strip()
+                if not tname:
+                    continue
+                raw_a = blk.get("input") if "input" in blk else blk.get("args")
+                tid = str(blk.get("id") or "").strip()
+                cc_calls.append((tname, _parse_args_dict(raw_a) or {}, tid))
+            if not cc_calls:
+                continue
+            has_add_cc = any(
+                _is_swarm_tool_name(tn) and str(ca.get("action") or "").strip().lower() == "add"
+                for tn, ca, _ in cc_calls
+            )
+            has_wait_cc = any(is_swarm_wait_tool(tn) for tn, _, _ in cc_calls)
+            unresolved_wait = any(
+                is_swarm_wait_tool(tn) and (not tid or tid not in cc_results)
+                for tn, _, tid in cc_calls
+            )
+            if row_idx == last_planner_idx and has_add_cc and (has_wait_cc and unresolved_wait):
+                same_turn_add = True
+            for tname, call_args, tid in cc_calls:
+                if tid and tid in cc_results:
+                    is_err, res_txt = cc_results[tid]
+                    _apply_completed_call(tname, call_args, "ERROR" if is_err else "DONE", is_err, res_txt)
+                elif not tid and row_idx != last_planner_idx:
+                    _apply_completed_call(tname, call_args, "DONE", False, "")
+
+    return member_states, same_turn_add
+
+
+def handle_swarm_wait(
+    args: dict[str, Any],
+    last_input: str = "",
+    transcript_path: str = "",
+    cfg: RouterConfig | None = None,
+    *,
+    conv_id: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Prevent silent coordinator swarm_wait deadlocks (same-turn add or zero active working workers)."""
+    del args
+    if extract_turn_flags(last_input) & (BYPASS_TURN_FLAGS | EMPTY_WAIT_OVERRIDE_FLAGS):
+        return ALLOW
+
+    if not transcript_path and not conv_id.strip():
+        return ALLOW
+
+    if transcript_path and is_swarm_or_kernel_transcript(transcript_path):
+        return ALLOW
+
+    conf = cfg or RouterConfig.default()
+    cur_now = time.time() if now is None else now
+    conv_key = conv_id.strip() or transcript_path.strip()
+
+    target: Path | None = None
+    target_size = 0
+    if transcript_path:
+        p = Path(transcript_path).expanduser()
+        full_p = p.with_name("transcript_full.jsonl")
+        cand = full_p if full_p.is_file() else p
+        if cand.is_file():
+            try:
+                target_size = int(cand.stat().st_size)
+                if target_size > 0:
+                    target = cand
+            except OSError:
+                target = None
+
+    # Check worker_roster.json batch tracking for same-turn swarm(add) + swarm_wait even if
+    # Antigravity has not yet flushed the trailing PLANNER_RESPONSE to disk.
+    roster_raw: dict[str, Any] = {}
+    try:
+        rf = worker_roster_state_path()
+        if rf.is_file():
+            loaded = json.loads(rf.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                roster_raw = loaded
+    except (OSError, ValueError):
+        roster_raw = {}
+
+    if conv_key and target is not None:
+        batch_meta = roster_raw.get(f"{conv_key}:__batch__")
+        if isinstance(batch_meta, dict):
+            last_add_batch = str(batch_meta.get("last_add_batch_id") or "")
+            last_add_salt = str(batch_meta.get("last_add_turn_salt") or "")
+            raw_add_size = batch_meta.get("last_add_size")
+            raw_add_ts = batch_meta.get("last_add_ts")
+            add_ts = float(raw_add_ts) if isinstance(raw_add_ts, (int, float)) else 0.0
+            add_size = int(raw_add_size) if isinstance(raw_add_size, int) else -1
+            cur_salt, cur_batch = latest_turn_and_batch_context(transcript_path)
+            if (
+                last_add_batch
+                and cur_batch == last_add_batch
+                and cur_salt == last_add_salt
+                and add_size >= 0
+                and target_size <= add_size
+                and 0.0 <= (cur_now - add_ts) <= 15.0
+            ):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "Eutectic [swarm.wait_same_turn_add_denied]: cannot call swarm_wait in the "
+                        "same parallel tool batch as swarm(action='add'). Let swarm(action='add') "
+                        "complete on this turn so worker spawn errors are observed, then call "
+                        "swarm_wait on the next turn (or pass [allow-empty-wait])."
+                    ),
+                }
+
+    if target is None:
+        return ALLOW
+
+    start_offset = 0
+    try:
+        with target.open("rb") as fh:
+            if target_size > 8_388_608:
+                start_offset = target_size - 8_388_608
+                fh.seek(start_offset)
+                chunk = fh.read().decode("utf-8", errors="ignore")
+                lines = chunk.splitlines()[1:]
+            else:
+                lines = fh.read().decode("utf-8", errors="ignore").splitlines()
+    except OSError:
+        return ALLOW
+
+    parsed_rows: list[dict[str, Any]] = []
+    has_generic_rows = False
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("type") or "").strip().upper() == "GENERIC":
+            has_generic_rows = True
+        parsed_rows.append(obj)
+
+    if not parsed_rows:
+        return ALLOW
+
+    # When tail-reading a > 8 MB transcript, seed active non-killed roster members
+    # recorded for this conversation before replaying the tail window.
+    seed_states: dict[str, str] = {}
+    if start_offset > 0 and conv_key and roster_raw:
+        prefix = f"{conv_key}:"
+        ttl = conf.thresholds.state_ttl_seconds
+        active_roster: dict[str, str] = {}
+        all_roster_names: set[str] = set()
+        for k, v in roster_raw.items():
+            if not k.startswith(prefix) or not isinstance(v, dict):
+                continue
+            w_name = k[len(prefix) :].strip().lower()
+            if not w_name or w_name.startswith("__") or w_name == "coordinator":
+                continue
+            raw_ts = v.get("ts")
+            if (
+                isinstance(raw_ts, (int, float))
+                and not isinstance(raw_ts, bool)
+                and (cur_now - float(raw_ts)) > ttl
+            ):
+                continue
+            all_roster_names.add(w_name)
+            st = str(v.get("state") or "").strip().lower()
+            if st == "killed" or bool(v.get("killed")):
+                continue
+            active_roster[w_name] = st or "working"
+        for w_name, st in active_roster.items():
+            if any(
+                other.startswith(f"{w_name}-") and other[len(w_name) + 1 :].isdigit()
+                for other in all_roster_names
+            ):
+                continue
+            seed_states[w_name] = st
+
+    member_states, same_turn_add = _reconstruct_swarm_state(
+        parsed_rows,
+        has_generic_rows,
+        initial_member_states=seed_states,
+    )
+
+    if same_turn_add:
+        return {
+            "decision": "deny",
+            "reason": (
+                "Eutectic [swarm.wait_same_turn_add_denied]: swarm_wait was called in the same "
+                "parallel tool batch as swarm(action='add'). Finish spawning workers first so any "
+                "add error is visible, then call swarm_wait on the next turn (or pass [allow-empty-wait])."
+            ),
+        }
+
+    # Reconcile worker_roster.json kills recorded for this conversation when transcript lacks them.
+    if conv_key and roster_raw:
+        prefix = f"{conv_key}:"
+        ttl = conf.thresholds.state_ttl_seconds
+        for k, v in roster_raw.items():
+            if not k.startswith(prefix) or not isinstance(v, dict):
+                continue
+            w_name = k[len(prefix) :].strip().lower()
+            if not w_name or w_name.startswith("__") or w_name == "coordinator":
+                continue
+            raw_ts = v.get("ts")
+            if isinstance(raw_ts, (int, float)) and (cur_now - float(raw_ts)) > ttl:
+                continue
+            if (
+                (str(v.get("state") or "").strip().lower() == "killed" or bool(v.get("killed")))
+                and w_name not in member_states
+            ):
+                member_states[w_name] = "killed"
+
+    # Fail open on tail-truncated transcripts when neither tail nor roster observes any swarm members.
+    if start_offset > 0 and not member_states:
+        return ALLOW
+
+    active_working = sorted(m for m, st in member_states.items() if st == "working")
+    if not active_working:
+        if member_states:
+            summary = ", ".join(f"{m}={st}" for m, st in sorted(member_states.items())[:8])
+            state_note = f"known workers: {summary}"
+        else:
+            state_note = "no active non-coordinator workers found (check whether swarm(add) failed)"
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Eutectic [swarm.wait_without_active_worker_denied]: zero non-coordinator workers "
+                f"are currently working ({state_note}). Calling swarm_wait now would deadlock "
+                "indefinitely. Spawn or @mention a worker via swarm(action='add') or post_message "
+                "before waiting (or pass [allow-empty-wait])."
+            ),
+        }
+    return ALLOW
+
+
+def _find_git_root_for_path(target_path: str) -> Path | None:
+    """Walk upward from target_path to locate the nearest git repository/worktree root."""
+    if not target_path:
+        return None
+    try:
+        p = Path(target_path).expanduser()
+        cur = p if p.is_dir() else p.parent
+        for _ in range(8):
+            if (cur / ".git").exists():
+                return cur
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+    except OSError:
+        return None
+    return None
+
+
+def _estimate_edit_arg_delta(call_args: dict[str, Any]) -> tuple[int, int]:
+    """Estimate (added_lines, deleted_lines) from an edit/write tool call argument dict."""
+    edits = call_args.get("Edits") or call_args.get("ReplacementChunks")
+    if isinstance(edits, list):
+        add_tot = 0
+        del_tot = 0
+        for item in edits:
+            if not isinstance(item, dict):
+                continue
+            old_s = str(item.get("Target") or item.get("TargetContent") or item.get("old_string") or "")
+            new_s = str(
+                item.get("Replacement") or item.get("ReplacementContent") or item.get("new_string") or ""
+            )
+            add_tot += len(new_s.splitlines())
+            del_tot += len(old_s.splitlines())
+        return add_tot, del_tot
+    old_s = str(
+        call_args.get("Target")
+        or call_args.get("TargetContent")
+        or call_args.get("old_string")
+        or ""
+    )
+    new_s = str(
+        call_args.get("Replacement")
+        or call_args.get("ReplacementContent")
+        or call_args.get("new_string")
+        or call_args.get("Content")
+        or call_args.get("CodeContent")
+        or call_args.get("content")
+        or ""
+    )
+    return len(new_s.splitlines()), len(old_s.splitlines())
+
+
+_FAILED_EDIT_RESULT_MARKERS: tuple[str, ...] = (
+    "tool call denied by pre-tool hook:",
+    "encountered error in",
+    "no edits were applied",
+    "target content not found",
+    "old_string not found",
+)
+
+
+def _is_failed_edit_result_text(text: str) -> bool:
+    """Return True when tool result text indicates an edit was denied or failed without applying."""
+    if not text:
+        return False
+    low = text.lower()
+    return any(marker in low for marker in _FAILED_EDIT_RESULT_MARKERS)
+
+
+def _extract_tool_call_items_with_ids(obj: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Extract (tool_call_id, tool_name, args_dict) from a Gemini CLI TOOL_CALL row."""
+    raw_calls = obj.get("tool_calls") or obj.get("toolCalls")
+    call_items: list[Any] = raw_calls if isinstance(raw_calls, list) else [obj]
+    out: list[tuple[str, str, dict[str, Any]]] = []
+    for tc in call_items:
+        if not isinstance(tc, dict):
+            continue
+        raw_fn = tc.get("function")
+        fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else tc
+        tname = str(fn.get("name") or tc.get("tool_name") or "").strip()
+        if not tname:
+            continue
+        tid = str(
+            tc.get("tool_call_id")
+            or tc.get("tool_use_id")
+            or tc.get("call_id")
+            or tc.get("id")
+            or fn.get("id")
+            or ""
+        ).strip()
+        raw_a: Any = None
+        for container in (fn, tc):
+            if "args" in container:
+                raw_a = container.get("args")
+                break
+            if "arguments" in container:
+                raw_a = container.get("arguments")
+                break
+            if "input" in container:
+                raw_a = container.get("input")
+                break
+        out.append((tid, tname, _parse_args_dict(raw_a) or {}))
+    return out
+
+
+_WORKER_DIFF_BASELINE_TTL_SECONDS: float = 7.0 * 24.0 * 3600.0
+_WORKER_DIFF_BASELINE_MAX_FILES: int = 256
+
+
+def _resolve_worker_baseline_conv_id(conv_id: str, transcript_path: str) -> str:
+    """Return a non-placeholder conversation ID for per-worker diff baseline isolation."""
+    cand = conv_id.strip() if conv_id else ""
+    if cand and cand.lower() != "default":
+        return cand
+    return _transcript_conv_id(transcript_path)
+
+
+def _resolve_git_root_for_worker(
+    target_path: str = "",
+    cwd: str = "",
+    workspace_paths: Sequence[str] = (),
+) -> Path | None:
+    """Resolve the git repository/worktree root from target path, cwd, or workspace paths."""
+    candidates: list[str] = []
+    if target_path:
+        candidates.append(target_path)
+        if cwd:
+            tp = Path(target_path).expanduser()
+            if not tp.is_absolute():
+                candidates.append(str(Path(cwd).expanduser() / tp))
+    if cwd:
+        candidates.append(cwd)
+    for wp in workspace_paths:
+        if isinstance(wp, str) and wp.strip():
+            candidates.append(wp.strip())
+    for cand in candidates:
+        root = _find_git_root_for_path(cand)
+        if root is not None:
+            try:
+                return root.resolve()
+            except OSError:
+                return root
+    return None
+
+
+def _repo_relative_path(target_path: str, git_root: Path) -> str:
+    """Return canonical POSIX path of target_path relative to git_root, or '' if outside."""
+    if not target_path:
+        return ""
+    try:
+        resolved_root = git_root.resolve()
+        p = Path(target_path).expanduser()
+        resolved_target = p.resolve() if p.is_absolute() else (resolved_root / p).resolve()
+        rel = resolved_target.relative_to(resolved_root)
+        return _canonicalize_path(rel.as_posix())
+    except (OSError, ValueError):
+        return ""
+
+
+def _paths_refer_to_same_file(path_a: str, path_b: str, git_root: Path | None) -> bool:
+    """Return True when two canonicalized paths identify the same file."""
+    if not path_a or not path_b:
+        return False
+    if path_a == path_b:
+        return True
+    if git_root is not None:
+        rel_a = _repo_relative_path(path_a, git_root)
+        rel_b = _repo_relative_path(path_b, git_root)
+        if rel_a and rel_b and rel_a == rel_b:
+            return True
+    return False
+
+
+def _collect_git_working_tree_diff_stats(
+    git_root: Path,
+) -> tuple[int, dict[str, int], set[str]] | None:
+    """Return (net_source_loc, per_file_churn, dirty_files) from git diff --numstat HEAD."""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--numstat", "--no-renames", "HEAD", "--"],
+            cwd=str(git_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+
+    git_net_source = 0
+    file_churn: dict[str, int] = {}
+    dirty_files: set[str] = set()
+    for row in proc.stdout.splitlines():
+        parts = row.split("\t", 2)
+        if len(parts) != 3 or parts[0] == "-" or parts[1] == "-":
+            continue
+        try:
+            a_loc = int(parts[0])
+            d_loc = int(parts[1])
+        except ValueError:
+            continue
+        rel_f = _canonicalize_path(parts[2].strip())
+        if not rel_f or Path(rel_f).suffix.lower() in DOC_EXTENSIONS:
+            continue
+        if not _is_locked_test_path(rel_f):
+            git_net_source += a_loc - d_loc
+        file_churn[rel_f] = file_churn.get(rel_f, 0) + a_loc + d_loc
+        dirty_files.add(rel_f)
+    return git_net_source, file_churn, dirty_files
+
+
+def _read_state_hmac_key_bytes(key_path: Path) -> bytes | None:
+    """Read and validate an existing hex-encoded 32-byte HMAC key, rejecting symlinks."""
+    try:
+        if key_path.is_symlink() or not key_path.is_file():
+            return None
+        raw_text = key_path.read_text(encoding="utf-8").strip()
+        if len(raw_text) < 64:
+            return None
+        key_bytes = bytes.fromhex(raw_text)
+        return key_bytes if len(key_bytes) >= 32 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _load_or_create_state_hmac_key(*, create: bool) -> bytes | None:
+    """Load the out-of-band 0600 HMAC key, creating it atomically if create=True and absent."""
+    key_path = state_hmac_key_path()
+    try:
+        if key_path.is_symlink():
+            return None
+    except OSError:
+        return None
+
+    if key_path.is_file():
+        return _read_state_hmac_key_bytes(key_path)
+    if not create:
+        return None
+
+    try:
+        parent = key_path.parent
+        parent_existed = parent.exists()
+        parent.mkdir(parents=True, exist_ok=True)
+        if not parent_existed or parent.name == "eutectic":
+            with contextlib.suppress(OSError):
+                os.chmod(parent, 0o700)
+    except OSError:
+        return None
+
+    key_bytes = secrets.token_bytes(32)
+    key_hex = f"{key_bytes.hex()}\n"
+    tmp_name = ""
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{key_path.name}_",
+            suffix=".tmp",
+            dir=str(key_path.parent),
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(key_hex)
+            fh.flush()
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_name, 0o600)
+
+        try:
+            os.link(tmp_name, key_path)
+            with contextlib.suppress(OSError):
+                os.chmod(key_path, 0o600)
+            return key_bytes
+        except FileExistsError:
+            return _read_state_hmac_key_bytes(key_path)
+        except OSError:
+            # Fallback for filesystems without hard-link support.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            try:
+                excl_fd = os.open(str(key_path), flags, 0o600)
+                with os.fdopen(excl_fd, "w", encoding="utf-8") as efh:
+                    efh.write(key_hex)
+                    efh.flush()
+                with contextlib.suppress(OSError):
+                    os.chmod(key_path, 0o600)
+                return key_bytes
+            except FileExistsError:
+                return _read_state_hmac_key_bytes(key_path)
+            except OSError:
+                return None
+    except OSError:
+        return None
+    finally:
+        if tmp_name:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+
+
+def _canonical_worker_diff_baseline_payload(
+    *,
+    conversation_id: str,
+    repo_root: str,
+    baseline_net_source_loc: int,
+    baseline_file_churn: dict[str, int],
+    baseline_dirty_files: list[str],
+    created_at_epoch: int | float,
+) -> bytes:
+    """Serialize baseline snapshot fields into deterministic canonical JSON bytes for HMAC."""
+    payload = {
+        "conversation_id": conversation_id,
+        "repo_root": repo_root,
+        "baseline_net_source_loc": baseline_net_source_loc,
+        "baseline_file_churn": {k: baseline_file_churn[k] for k in sorted(baseline_file_churn)},
+        "baseline_dirty_files": sorted(baseline_dirty_files),
+        "created_at_epoch": created_at_epoch,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+
+
+def _compute_worker_diff_baseline_hmac(
+    key: bytes,
+    *,
+    conversation_id: str,
+    repo_root: str,
+    baseline_net_source_loc: int,
+    baseline_file_churn: dict[str, int],
+    baseline_dirty_files: list[str],
+    created_at_epoch: int | float,
+) -> str:
+    """Compute hex-encoded HMAC-SHA256 over the canonical baseline snapshot fields."""
+    msg = _canonical_worker_diff_baseline_payload(
+        conversation_id=conversation_id,
+        repo_root=repo_root,
+        baseline_net_source_loc=baseline_net_source_loc,
+        baseline_file_churn=baseline_file_churn,
+        baseline_dirty_files=baseline_dirty_files,
+        created_at_epoch=created_at_epoch,
+    )
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _worker_diff_baseline_path(conv_id: str, repo_root: Path) -> Path:
+    """Return the deterministic cache path for a (conversation_id, repo_root) baseline snapshot."""
+    try:
+        resolved_root = str(repo_root.resolve())
+    except OSError:
+        resolved_root = str(repo_root)
+    digest = hashlib.sha256(f"{conv_id}\0{resolved_root}".encode("utf-8", "ignore")).hexdigest()[:24]
+    return worker_diff_baselines_dir() / f"{digest}.json"
+
+
+def _read_worker_diff_baseline_file(
+    baseline_path: Path,
+    conv_id: str,
+    repo_root: Path,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Read and HMAC-verify an existing baseline file; fail closed on missing/invalid signature."""
+    try:
+        if baseline_path.is_symlink():
+            return True, None
+    except OSError:
+        return True, None
+    if not baseline_path.is_file():
+        return False, None
+    try:
+        resolved_root = str(repo_root.resolve())
+    except OSError:
+        resolved_root = str(repo_root)
+    try:
+        raw = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True, None
+    if not isinstance(raw, dict):
+        return True, None
+    if raw.get("conversation_id") != conv_id or raw.get("repo_root") != resolved_root:
+        return True, None
+    raw_net = raw.get("baseline_net_source_loc")
+    raw_churn = raw.get("baseline_file_churn")
+    raw_dirty = raw.get("baseline_dirty_files")
+    raw_created_epoch = raw.get("created_at_epoch")
+    raw_sig = raw.get("hmac_sha256")
+    if (
+        not isinstance(raw_net, int)
+        or isinstance(raw_net, bool)
+        or not isinstance(raw_churn, dict)
+        or not isinstance(raw_dirty, list)
+        or not isinstance(raw_created_epoch, (int, float))
+        or isinstance(raw_created_epoch, bool)
+        or not math.isfinite(float(raw_created_epoch))
+        or not isinstance(raw_sig, str)
+        or not _HEX_SHA256_RE.match(raw_sig)
+    ):
+        return True, None
+    norm_churn: dict[str, int] = {}
+    for k, v in raw_churn.items():
+        if not (isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0):
+            return True, None
+        norm_key = _canonicalize_path(k)
+        if not norm_key or norm_key != k:
+            return True, None
+        norm_churn[norm_key] = v
+    norm_dirty_set: set[str] = set()
+    for item in raw_dirty:
+        if not isinstance(item, str) or not item.strip():
+            return True, None
+        norm_item = _canonicalize_path(item)
+        if not norm_item or norm_item != item:
+            return True, None
+        norm_dirty_set.add(norm_item)
+    norm_dirty = sorted(norm_dirty_set)
+    if norm_dirty != raw_dirty:
+        return True, None
+
+    hmac_key = _load_or_create_state_hmac_key(create=False)
+    if hmac_key is None:
+        return True, None
+    expected_sig = _compute_worker_diff_baseline_hmac(
+        hmac_key,
+        conversation_id=conv_id,
+        repo_root=resolved_root,
+        baseline_net_source_loc=raw_net,
+        baseline_file_churn=norm_churn,
+        baseline_dirty_files=norm_dirty,
+        created_at_epoch=raw_created_epoch,
+    )
+    if not hmac.compare_digest(raw_sig, expected_sig):
+        return True, None
+
+    return True, {
+        "conversation_id": conv_id,
+        "repo_root": resolved_root,
+        "baseline_net_source_loc": raw_net,
+        "baseline_file_churn": norm_churn,
+        "baseline_dirty_files": norm_dirty,
+        "created_at_epoch": raw_created_epoch,
+        "created_at": raw.get("created_at", raw_created_epoch),
+        "hmac_sha256": raw_sig,
+    }
+
+
+def _prune_worker_diff_baselines(
+    baselines_dir: Path,
+    keep_path: Path,
+    now: float,
+) -> None:
+    """Remove expired or excess baseline snapshot files so cache stays bounded."""
+    try:
+        entries: list[tuple[float, Path]] = []
+        for cand in baselines_dir.glob("*.json"):
+            if cand == keep_path:
+                continue
+            try:
+                st = cand.stat()
+            except OSError:
+                continue
+            if (now - st.st_mtime) > _WORKER_DIFF_BASELINE_TTL_SECONDS:
+                with contextlib.suppress(OSError):
+                    cand.unlink()
+                continue
+            entries.append((st.st_mtime, cand))
+        max_others = max(0, _WORKER_DIFF_BASELINE_MAX_FILES - 1)
+        if len(entries) > max_others:
+            entries.sort(key=lambda item: item[0])
+            for _, stale_path in entries[: len(entries) - max_others]:
+                with contextlib.suppress(OSError):
+                    stale_path.unlink()
+    except OSError:
+        pass
+
+
+def _is_baseline_safe_readonly_tool(tool_name: str) -> bool:
+    """Return True only for known non-mutating tools safe prior to baseline capture."""
+    t = tool_name.strip()
+    if not t:
+        return False
+    return t in _ALL_READ_TOOLS or _is_read_board_tool(t) or is_swarm_wait_tool(t)
+
+
+def _parse_transcript_for_diff_guard(
+    transcript_path: str,
+) -> tuple[list[dict[str, Any]], bool, bool, dict[str, tuple[bool, str]]] | None:
+    """Load transcript JSONL rows and result indices; return None on unreadable file."""
+    if not transcript_path:
+        return [], False, False, {}
+    p = Path(transcript_path).expanduser()
+    full_p = p.with_name("transcript_full.jsonl")
+    target_tr = full_p if full_p.is_file() else p
+    if not target_tr.is_file():
+        return [], False, False, {}
+
+    parsed_rows: list[dict[str, Any]] = []
+    try:
+        with target_tr.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    parsed_rows.append(obj)
+    except OSError:
+        return None
+
+    has_generic_rows = False
+    has_tool_result_rows = False
+    cc_results: dict[str, tuple[bool, str]] = {}
+    for obj in parsed_rows:
+        row_type = str(obj.get("type") or "").strip()
+        row_type_up = row_type.upper()
+        if row_type_up == "GENERIC":
+            has_generic_rows = True
+            continue
+        if row_type_up in ("TOOL_RESULT", "TOOL_OUTPUT"):
+            has_tool_result_rows = True
+            continue
+        raw_msg = obj.get("message")
+        msg_scan: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
+        role_scan = str(msg_scan.get("role") or "").strip().lower()
+        if role_scan == "user" or row_type == "user":
+            content_scan = msg_scan.get("content")
+            if isinstance(content_scan, list):
+                for blk in content_scan:
+                    if (
+                        isinstance(blk, dict)
+                        and str(blk.get("type") or "").strip().lower() == "tool_result"
+                    ):
+                        tid = str(blk.get("tool_use_id") or "").strip()
+                        if tid:
+                            res_txt = _expand_truncated_tool_output(
+                                _flatten_content_text(blk.get("content"))
+                            )
+                            cc_results[tid] = (bool(blk.get("is_error")), res_txt)
+
+    has_result_rows = has_generic_rows or has_tool_result_rows or bool(cc_results)
+    return parsed_rows, has_generic_rows, has_result_rows, cc_results
+
+
+def _transcript_allows_new_diff_baseline(
+    parsed_rows: list[dict[str, Any]],
+    has_generic_rows: bool,
+    has_result_rows: bool,
+    cc_results: dict[str, tuple[bool, str]],
+) -> bool:
+    """Return True iff transcript proves zero prior completed mutating/unverified turns."""
+    pending_ag_calls: list[tuple[str, dict[str, Any]]] = []
+    pending_ag_idx = 0
+    pending_tool_calls: deque[tuple[str, str]] = deque()
+
+    for row_idx, obj in enumerate(parsed_rows):
+        row_type = str(obj.get("type") or "").strip()
+        row_type_up = row_type.upper()
+        if row_type_up == "CHECKPOINT":
+            return False
+        if row_type_up in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            pending_ag_calls = []
+            pending_ag_idx = 0
+            pending_tool_calls.clear()
+            continue
+        if row_type_up == "GENERIC":
+            paired_tool = ""
+            if pending_ag_idx < len(pending_ag_calls):
+                paired_tool = pending_ag_calls[pending_ag_idx][0]
+            pending_ag_idx += 1
+            if not _is_baseline_safe_readonly_tool(paired_tool):
+                return False
+            continue
+        if row_type_up in ("TOOL_RESULT", "TOOL_OUTPUT"):
+            res_tid = str(
+                obj.get("tool_call_id")
+                or obj.get("tool_use_id")
+                or obj.get("call_id")
+                or obj.get("id")
+                or ""
+            ).strip()
+            pt_name = ""
+            matched_pending = False
+            if res_tid:
+                for p_idx, (cand_tid, cand_name) in enumerate(pending_tool_calls):
+                    if cand_tid == res_tid:
+                        pt_name = cand_name
+                        del pending_tool_calls[p_idx]
+                        matched_pending = True
+                        break
+            if not matched_pending and pending_tool_calls:
+                _, pt_name = pending_tool_calls.popleft()
+            if not pt_name:
+                pt_name = str(obj.get("tool_name") or obj.get("name") or "").strip()
+            if not _is_baseline_safe_readonly_tool(pt_name):
+                return False
+            continue
+
+        raw_msg = obj.get("message")
+        msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "user" or row_type == "user":
+            pending_ag_calls = []
+            pending_ag_idx = 0
+            pending_tool_calls.clear()
+            continue
+        if row_type_up == "PLANNER_RESPONSE":
+            calls = _extract_row_tool_calls(obj)
+            pending_ag_calls = list(calls)
+            pending_ag_idx = 0
+            if _is_inflight_antigravity_planner_row(parsed_rows, row_idx, has_generic_rows):
+                continue
+            if not calls:
+                return False
+            if not has_result_rows:
+                for tname, _ in calls:
+                    if not _is_baseline_safe_readonly_tool(tname):
+                        return False
+            continue
+        if row_type_up == "TOOL_CALL":
+            items = _extract_tool_call_items_with_ids(obj)
+            for tid, tname, _ in items:
+                pending_tool_calls.append((tid, tname))
+            if not has_result_rows and row_idx < len(parsed_rows) - 1:
+                for _, tname, _ in items:
+                    if not _is_baseline_safe_readonly_tool(tname):
+                        return False
+            continue
+        if role == "assistant" or row_type == "assistant":
+            content_asst = msg.get("content")
+            if isinstance(content_asst, list):
+                has_tool_use = False
+                for blk in content_asst:
+                    if not isinstance(blk, dict):
+                        continue
+                    if str(blk.get("type") or "").strip().lower() != "tool_use":
+                        continue
+                    has_tool_use = True
+                    tname = str(blk.get("name") or "").strip()
+                    tid = str(blk.get("id") or "").strip()
+                    completed = (tid in cc_results) if tid else (not has_result_rows)
+                    if completed and not _is_baseline_safe_readonly_tool(tname):
+                        return False
+                if not has_tool_use and row_idx < len(parsed_rows) - 1:
+                    return False
+            elif row_idx < len(parsed_rows) - 1:
+                return False
+    return True
+
+
+def _resolve_or_capture_worker_diff_baseline(
+    conv_id: str,
+    git_root: Path,
+    *,
+    parsed_rows: list[dict[str, Any]],
+    has_generic_rows: bool,
+    has_result_rows: bool,
+    cc_results: dict[str, tuple[bool, str]],
+    current_stats: tuple[int, dict[str, int], set[str]] | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Load an existing baseline or record a Turn-0 baseline if zero mutating tools completed."""
+    if not conv_id:
+        return None
+    baseline_path = _worker_diff_baseline_path(conv_id, git_root)
+    exists, loaded = _read_worker_diff_baseline_file(baseline_path, conv_id, git_root)
+    if exists:
+        return loaded
+
+    if not _transcript_allows_new_diff_baseline(
+        parsed_rows, has_generic_rows, has_result_rows, cc_results
+    ):
+        return None
+
+    stats = current_stats if current_stats is not None else _collect_git_working_tree_diff_stats(git_root)
+    if stats is None:
+        return None
+    base_net, base_churn, base_dirty = stats
+    cur_now = time.time() if now is None else now
+    try:
+        resolved_root = str(git_root.resolve())
+    except OSError:
+        resolved_root = str(git_root)
+    hmac_key = _load_or_create_state_hmac_key(create=True)
+    if hmac_key is None:
+        return None
+    norm_churn = {
+        _canonicalize_path(k): v
+        for k, v in base_churn.items()
+        if _canonicalize_path(k) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    }
+    norm_dirty = sorted({_canonicalize_path(item) for item in base_dirty if _canonicalize_path(item)})
+    sig = _compute_worker_diff_baseline_hmac(
+        hmac_key,
+        conversation_id=conv_id,
+        repo_root=resolved_root,
+        baseline_net_source_loc=base_net,
+        baseline_file_churn=norm_churn,
+        baseline_dirty_files=norm_dirty,
+        created_at_epoch=cur_now,
+    )
+    snapshot: dict[str, Any] = {
+        "version": 2,
+        "conversation_id": conv_id,
+        "repo_root": resolved_root,
+        "created_at_epoch": cur_now,
+        "created_at": cur_now,
+        "baseline_net_source_loc": base_net,
+        "baseline_file_churn": norm_churn,
+        "baseline_dirty_files": norm_dirty,
+        "hmac_sha256": sig,
+    }
+    try:
+        baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(baseline_path.parent, 0o700)
+        atomic_write_json(baseline_path, snapshot)
+        with contextlib.suppress(OSError):
+            os.chmod(baseline_path, 0o600)
+        _prune_worker_diff_baselines(baseline_path.parent, baseline_path, cur_now)
+    except OSError:
+        return None
+    return snapshot
+
+
+def ensure_worker_diff_baseline(
+    conv_id: str,
+    transcript_path: str,
+    *,
+    target_path: str = "",
+    cwd: str = "",
+    workspace_paths: Sequence[str] = (),
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Capture or return a Turn-0 dirty-working-tree baseline for a worker session."""
+    effective_conv_id = _resolve_worker_baseline_conv_id(conv_id, transcript_path)
+    if not effective_conv_id:
+        return None
+    if not is_swarm_or_kernel_transcript(transcript_path, cwd=cwd):
+        return None
+    git_root = _resolve_git_root_for_worker(
+        target_path=target_path,
+        cwd=cwd,
+        workspace_paths=workspace_paths,
+    )
+    if git_root is None:
+        return None
+
+    baseline_path = _worker_diff_baseline_path(effective_conv_id, git_root)
+    exists, loaded = _read_worker_diff_baseline_file(baseline_path, effective_conv_id, git_root)
+    if exists:
+        return loaded
+
+    parsed = _parse_transcript_for_diff_guard(transcript_path)
+    if parsed is None:
+        return None
+    parsed_rows, has_generic_rows, has_result_rows, cc_results = parsed
+    return _resolve_or_capture_worker_diff_baseline(
+        effective_conv_id,
+        git_root,
+        parsed_rows=parsed_rows,
+        has_generic_rows=has_generic_rows,
+        has_result_rows=has_result_rows,
+        cc_results=cc_results,
+        now=now,
+    )
+
+
+def check_worker_diff_blast_radius(
+    args: dict[str, Any],
+    last_input: str,
+    transcript_path: str,
+    cfg: RouterConfig | None = None,
+    *,
+    conv_id: str = "",
+    cwd: str = "",
+) -> dict[str, Any] | None:
+    """Circuit-break runaway diff blast radius or single-file thrash on ALL workers (including builder_xhigh/[ratchet])."""
+    conf = cfg or RouterConfig.default()
+    th = conf.thresholds
+    if (
+        th.max_worker_diff_net_loc <= 0
+        and th.max_worker_single_file_edits <= 0
+        and th.max_worker_single_file_churn <= 0
+    ):
+        return None
+    if not transcript_path:
+        return None
+
+    turn_flags = extract_turn_flags(last_input)
+    if turn_flags & (BYPASS_TURN_FLAGS | LARGE_DIFF_OVERRIDE_FLAGS):
+        return None
+    if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
+        return None
+
+    target_path = str(
+        args.get("Path")
+        or args.get("TargetFile")
+        or args.get("file_path")
+        or args.get("notebook_path")
+        or args.get("path")
+        or ""
+    )
+    normalized_target = _canonicalize_path(target_path)
+    if _is_non_worktree_gemini_state_path(normalized_target):
+        return None
+    if Path(normalized_target).suffix.lower() in DOC_EXTENSIONS:
+        return None
+
+    if not is_swarm_or_kernel_transcript(transcript_path, cwd=cwd):
+        return None
+
+    # Check worker header / latest wakeup for [allow-large-diff] or [allow-long-worker]
+    head_text = _read_worker_header_text(transcript_path)
+    header_tags, _ = _extract_header_role_tags(head_text)
+    if header_tags & LARGE_DIFF_OVERRIDE_FLAGS:
+        return None
+    worker_name = _extract_worker_name_from_header(head_text)
+    worker_conv_id = _transcript_conv_id(transcript_path)
+    effective_conv_id = _resolve_worker_baseline_conv_id(conv_id, transcript_path)
+
+    p = Path(transcript_path).expanduser()
+    full_p = p.with_name("transcript_full.jsonl")
+    target_tr = full_p if full_p.is_file() else p
+    if not target_tr.is_file():
+        return None
+
+    parsed = _parse_transcript_for_diff_guard(transcript_path)
+    if parsed is None:
+        return None
+    parsed_rows, has_generic_rows, has_result_rows, cc_results = parsed
+
+    override_flags = LARGE_DIFF_OVERRIDE_FLAGS | LONG_WORKER_OVERRIDE_FLAGS
+    latest_override = False
+    saw_turn = False
+    pending_ag_calls: list[tuple[str, dict[str, Any]]] = []
+    pending_ag_idx = 0
+    pending_tool_calls: deque[tuple[str, str, dict[str, Any]]] = deque()
+    cc_tool_names: dict[str, str] = {}
+    seen_coord_seqs: set[int] = set()
+    same_file_edits = 0
+    per_file_churn: dict[str, int] = {}
+    per_file_net: dict[str, int] = {}
+    target_base = Path(normalized_target).name
+
+    def _record_edit_call(call_args: dict[str, Any]) -> None:
+        nonlocal same_file_edits
+        ep = _canonicalize_path(
+            str(
+                call_args.get("Path")
+                or call_args.get("TargetFile")
+                or call_args.get("file_path")
+                or call_args.get("notebook_path")
+                or call_args.get("path")
+                or ""
+            )
+        )
+        if not ep or Path(ep).suffix.lower() in DOC_EXTENSIONS:
+            return
+        add_l, del_l = _estimate_edit_arg_delta(call_args)
+        per_file_churn[ep] = per_file_churn.get(ep, 0) + add_l + del_l
+        if not _is_locked_test_path(ep):
+            per_file_net[ep] = per_file_net.get(ep, 0) + (add_l - del_l)
+        if normalized_target and (ep == normalized_target or Path(ep).name == target_base):
+            same_file_edits += 1
+
+    for row_idx, obj in enumerate(parsed_rows):
+        row_type = str(obj.get("type") or "").strip()
+        row_type_up = row_type.upper()
+        if row_type_up == "CHECKPOINT":
+            pending_ag_calls = []
+            pending_ag_idx = 0
+            pending_tool_calls.clear()
+            latest_override = False
+            continue
+        if row_type_up in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            pending_ag_calls = []
+            pending_ag_idx = 0
+            pending_tool_calls.clear()
+            txt = _flatten_content_text(obj.get("content"))
+            if txt:
+                sys_override = _extract_system_message_override(
+                    txt,
+                    override_flags,
+                    is_initial_turn=not saw_turn,
+                    worker_name=worker_name,
+                    worker_conv_id=worker_conv_id,
+                )
+                if sys_override is not None:
+                    latest_override = sys_override
+            continue
+        if row_type_up == "GENERIC":
+            paired_tool = ""
+            paired_args: dict[str, Any] = {}
+            if pending_ag_idx < len(pending_ag_calls):
+                paired_tool, paired_args = pending_ag_calls[pending_ag_idx]
+            pending_ag_idx += 1
+            status_up = str(obj.get("status") or "").strip().upper()
+            res_txt = _expand_truncated_tool_output(_flatten_content_text(obj.get("content")))
+            is_err = status_up == "ERROR" or _is_failed_edit_result_text(res_txt)
+            if _is_read_board_tool(paired_tool) and not is_err:
+                board_override = _extract_coordinator_board_override(
+                    res_txt,
+                    override_flags,
+                    seen_coord_seqs,
+                    worker_name=worker_name,
+                )
+                if board_override is not None:
+                    latest_override = board_override
+            elif paired_tool in _ALL_EDIT_TOOLS and not is_err:
+                _record_edit_call(paired_args)
+            continue
+        if row_type_up in ("TOOL_RESULT", "TOOL_OUTPUT"):
+            res_tid = str(
+                obj.get("tool_call_id")
+                or obj.get("tool_use_id")
+                or obj.get("call_id")
+                or obj.get("id")
+                or ""
+            ).strip()
+            pt_name = ""
+            pt_args: dict[str, Any] = {}
+            matched_pending = False
+            if res_tid:
+                for p_idx, (cand_tid, cand_name, cand_args) in enumerate(pending_tool_calls):
+                    if cand_tid == res_tid:
+                        pt_name = cand_name
+                        pt_args = cand_args
+                        del pending_tool_calls[p_idx]
+                        matched_pending = True
+                        break
+            if not matched_pending and pending_tool_calls:
+                _, pt_name, pt_args = pending_tool_calls.popleft()
+            if not pt_name:
+                pt_name = str(obj.get("tool_name") or obj.get("name") or "").strip()
+            status_up = str(obj.get("status") or "").strip().upper()
+            raw_out = (
+                obj.get("content")
+                if "content" in obj
+                else (obj.get("output") if "output" in obj else obj.get("result"))
+            )
+            res_txt = _expand_truncated_tool_output(_flatten_content_text(raw_out))
+            is_err = (
+                status_up in ("ERROR", "FAILED")
+                or bool(obj.get("is_error"))
+                or bool(obj.get("error"))
+                or _is_failed_edit_result_text(res_txt)
+            )
+            if _is_read_board_tool(pt_name) and not is_err:
+                board_override = _extract_coordinator_board_override(
+                    res_txt,
+                    override_flags,
+                    seen_coord_seqs,
+                    worker_name=worker_name,
+                )
+                if board_override is not None:
+                    latest_override = board_override
+            elif pt_name in _ALL_EDIT_TOOLS and not is_err:
+                _record_edit_call(pt_args)
+            continue
+        raw_msg = obj.get("message")
+        msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "user" or row_type == "user":
+            pending_ag_calls = []
+            pending_ag_idx = 0
+            pending_tool_calls.clear()
+            content = msg.get("content")
+            if isinstance(content, str):
+                user_override = _extract_system_message_override(
+                    content,
+                    override_flags,
+                    is_initial_turn=not saw_turn,
+                    worker_name=worker_name,
+                    worker_conv_id=worker_conv_id,
+                )
+                if user_override is not None:
+                    latest_override = user_override
+            elif isinstance(content, list):
+                has_tool_result = any(
+                    isinstance(blk, dict)
+                    and str(blk.get("type") or "").strip().lower() == "tool_result"
+                    for blk in content
+                )
+                if has_tool_result:
+                    board_override = _extract_cc_read_board_override(
+                        content,
+                        cc_tool_names,
+                        override_flags,
+                        seen_coord_seqs,
+                        worker_name=worker_name,
+                    )
+                    if board_override is not None:
+                        latest_override = board_override
+                else:
+                    txt_parts = [
+                        str(blk.get("text") or "")
+                        for blk in content
+                        if isinstance(blk, dict)
+                        and str(blk.get("type") or "").strip().lower() == "text"
+                    ]
+                    joined = "\n".join(txt_parts)
+                    if joined:
+                        user_override = _extract_system_message_override(
+                            joined,
+                            override_flags,
+                            is_initial_turn=not saw_turn,
+                            worker_name=worker_name,
+                            worker_conv_id=worker_conv_id,
+                        )
+                        if user_override is not None:
+                            latest_override = user_override
+            continue
+        if row_type_up == "PLANNER_RESPONSE":
+            saw_turn = True
+            calls = _extract_row_tool_calls(obj)
+            pending_ag_calls = list(calls)
+            pending_ag_idx = 0
+            if _is_inflight_antigravity_planner_row(parsed_rows, row_idx, has_generic_rows):
+                continue
+            if not has_result_rows:
+                for tname, call_args in calls:
+                    if tname in _ALL_EDIT_TOOLS:
+                        _record_edit_call(call_args)
+            continue
+        if row_type_up == "TOOL_CALL":
+            saw_turn = True
+            for tid, tname, call_args in _extract_tool_call_items_with_ids(obj):
+                pending_tool_calls.append((tid, tname, call_args))
+            continue
+        if role == "assistant" or row_type == "assistant":
+            saw_turn = True
+            _record_cc_tool_use_names(msg, cc_tool_names)
+            content_asst = msg.get("content")
+            if isinstance(content_asst, list):
+                for blk in content_asst:
+                    if not isinstance(blk, dict):
+                        continue
+                    if str(blk.get("type") or "").strip().lower() != "tool_use":
+                        continue
+                    tname = str(blk.get("name") or "").strip()
+                    if tname not in _ALL_EDIT_TOOLS:
+                        continue
+                    raw_a = blk.get("input") if "input" in blk else blk.get("args")
+                    call_args = _parse_args_dict(raw_a) or {}
+                    tid = str(blk.get("id") or "").strip()
+                    if tid:
+                        if tid not in cc_results:
+                            continue
+                        cc_is_err, cc_res_txt = cc_results[tid]
+                        if cc_is_err or _is_failed_edit_result_text(cc_res_txt):
+                            continue
+                        _record_edit_call(call_args)
+                    elif not has_result_rows:
+                        _record_edit_call(call_args)
+
+    if latest_override:
+        return None
+
+    # 1. Transcript-level single-file edit thrash check
+    if th.max_worker_single_file_edits > 0 and same_file_edits >= th.max_worker_single_file_edits:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Eutectic [worker.single_file_churn_exceeded]: '{target_base}' already received "
+                f"{same_file_edits} edits in this worker session (cap: {th.max_worker_single_file_edits}). "
+                "Stop single-file thrashing and post a compact status to @coordinator for a frontier "
+                "Stage 1 re-plan to reuse an existing first-class mechanism "
+                "(or pass [allow-large-diff] / [allow-long-worker])."
+            ),
+        }
+
+    # 2. Real working-tree git diff blast-radius & single-file churn check when inside a git repo
+    git_root = _resolve_git_root_for_worker(target_path=target_path, cwd=cwd)
+    transcript_accepted_target_churn = sum(
+        churn
+        for ep, churn in per_file_churn.items()
+        if _paths_refer_to_same_file(ep, normalized_target, git_root)
+    )
+    git_delta_target_churn = 0
+    git_delta_net_source = 0
+    if git_root is not None:
+        current_stats = _collect_git_working_tree_diff_stats(git_root)
+        if current_stats is not None:
+            cur_net_source, cur_file_churn, _ = current_stats
+            baseline = _resolve_or_capture_worker_diff_baseline(
+                effective_conv_id,
+                git_root,
+                parsed_rows=parsed_rows,
+                has_generic_rows=has_generic_rows,
+                has_result_rows=has_result_rows,
+                cc_results=cc_results,
+                current_stats=current_stats,
+            )
+            base_net_source = (
+                int(baseline["baseline_net_source_loc"]) if baseline is not None else 0
+            )
+            raw_base_churn = baseline["baseline_file_churn"] if baseline is not None else {}
+            base_file_churn: dict[str, int] = (
+                raw_base_churn if isinstance(raw_base_churn, dict) else {}
+            )
+
+            git_delta_net_source = max(0, cur_net_source - base_net_source)
+            target_rel = _repo_relative_path(target_path, git_root)
+            if target_rel:
+                cur_c = cur_file_churn.get(target_rel, 0)
+                base_c = base_file_churn.get(target_rel, 0)
+                git_delta_target_churn = max(0, cur_c - base_c)
+            elif target_base:
+                for rel_f, cur_c in cur_file_churn.items():
+                    if rel_f == target_base or rel_f.endswith(f"/{target_base}"):
+                        base_c = base_file_churn.get(rel_f, 0)
+                        git_delta_target_churn = max(
+                            git_delta_target_churn, max(0, cur_c - base_c)
+                        )
+
+            worker_target_churn = max(git_delta_target_churn, transcript_accepted_target_churn)
+            if th.max_worker_single_file_churn > 0 and worker_target_churn >= th.max_worker_single_file_churn:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Eutectic [worker.single_file_churn_exceeded]: working-tree churn on "
+                        f"'{target_base}' reached {worker_target_churn} lines "
+                        f"(cap: {th.max_worker_single_file_churn}). Stop expanding edits and "
+                        "escalate to @coordinator for a frontier Stage 1 re-plan to reuse an "
+                        "existing first-class mechanism (or pass [allow-large-diff] / [allow-long-worker])."
+                    ),
+                }
+            if th.max_worker_diff_net_loc > 0 and git_delta_net_source >= th.max_worker_diff_net_loc:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Eutectic [worker.diff_blast_radius_exceeded]: working-tree net source "
+                        f"diff reached +{git_delta_net_source} LOC (cap: {th.max_worker_diff_net_loc} LOC). "
+                        "Stop expanding the patch and escalate to @coordinator for a frontier "
+                        "Stage 1 re-plan to reuse an existing first-class mechanism "
+                        "(or pass [allow-large-diff] / [allow-long-worker])."
+                    ),
+                }
+
+    # 3. Transcript-estimated churn & net LOC check (includes canceling edits and proposed delta)
+    cur_add_l, cur_del_l = _estimate_edit_arg_delta(args)
+    est_target_churn = max(git_delta_target_churn, transcript_accepted_target_churn) + cur_add_l + cur_del_l
+    if th.max_worker_single_file_churn > 0 and est_target_churn >= th.max_worker_single_file_churn:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Eutectic [worker.single_file_churn_exceeded]: cumulative edit churn on "
+                f"'{target_base}' reached {est_target_churn} lines (cap: {th.max_worker_single_file_churn}). "
+                "Stop thrashing this file and escalate to @coordinator for a frontier Stage 1 re-plan "
+                "to reuse an existing first-class mechanism (or pass [allow-large-diff] / [allow-long-worker])."
+            ),
+        }
+    cur_net_source = 0 if _is_locked_test_path(normalized_target) else (cur_add_l - cur_del_l)
+    transcript_net_source = sum(per_file_net.values())
+    base_projected_net = (
+        max(git_delta_net_source, transcript_net_source)
+        if git_delta_net_source > 0
+        else transcript_net_source
+    )
+    est_net_source = base_projected_net + cur_net_source
+    if th.max_worker_diff_net_loc > 0 and est_net_source >= th.max_worker_diff_net_loc:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Eutectic [worker.diff_blast_radius_exceeded]: cumulative worker source diff "
+                f"reached +{est_net_source} LOC (cap: {th.max_worker_diff_net_loc} LOC). "
+                "Stop expanding the patch and escalate to @coordinator for a frontier Stage 1 re-plan "
+                "to reuse an existing first-class mechanism (or pass [allow-large-diff] / [allow-long-worker])."
             ),
         }
     return None
@@ -3244,6 +7029,8 @@ def handle_read_or_executor_op(
     now: float | None = None,
     *,
     tool_name: str = "read_file",
+    cwd: str = "",
+    workspace_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Gate worker read horizons, duplicate reads, heavy parent reads, and heavy Executor drift."""
     turn_flags = extract_turn_flags(last_input)
@@ -3251,7 +7038,18 @@ def handle_read_or_executor_op(
         return ALLOW
 
     conf = cfg or RouterConfig.default()
-    is_worker = is_swarm_or_kernel_transcript(transcript_path)
+    is_worker = is_swarm_or_kernel_transcript(transcript_path, cwd=cwd)
+    if is_worker:
+        tamper_deny = check_worker_control_plane_state_tamper(
+            args,
+            last_input,
+            transcript_path,
+            conf,
+            tool_name=tool_name,
+            cwd=cwd,
+        )
+        if tamper_deny is not None:
+            return tamper_deny
     if is_worker and (tool_name in _ALL_READ_TOOLS or tool_name in _ALL_SHELL_TOOLS):
         horizon_deny = check_worker_context_horizon(
             args,
@@ -3267,8 +7065,31 @@ def handle_read_or_executor_op(
         dup_deny = check_unchanged_duplicate_read(args, last_input, transcript_path, conf)
         if dup_deny is not None:
             return dup_deny
+    elif tool_name in _ALL_SHELL_TOOLS or _is_command_tool(tool_name):
+        dup_sh_deny = check_unchanged_duplicate_shell(args, last_input, transcript_path, conf)
+        if dup_sh_deny is not None:
+            return dup_sh_deny
 
     if is_worker:
+        worker_target = str(
+            args.get("Path")
+            or args.get("TargetFile")
+            or args.get("SearchPath")
+            or args.get("DirectoryPath")
+            or args.get("file_path")
+            or args.get("dir_path")
+            or args.get("directory")
+            or args.get("path")
+            or ""
+        )
+        ensure_worker_diff_baseline(
+            conv_id,
+            transcript_path,
+            target_path=worker_target,
+            cwd=cwd,
+            workspace_paths=workspace_paths,
+            now=now,
+        )
         return ALLOW
 
     if turn_flags & PARENT_READ_OVERRIDE_FLAGS:
@@ -3294,8 +7115,6 @@ def handle_read_or_executor_op(
         return ALLOW
 
     is_exec = is_parent_executor(model_name, conf)
-    if tool_name == "run_command" and not is_exec:
-        return ALLOW
     if tool_name not in EXECUTOR_OP_TOOLS:
         return ALLOW
 
@@ -3308,6 +7127,10 @@ def handle_read_or_executor_op(
         return ALLOW
 
     if is_exec:
+        if tool_name in READ_TOOLS and _is_exempt_parent_status_read(
+            args, normalized_target, th.max_status_read_lines
+        ):
+            return ALLOW
         if th.max_executor_ops_heavy <= 0 or th.max_executor_ops_batches_heavy <= 0:
             return ALLOW
         count_field = "exec_count"
@@ -3315,8 +7138,14 @@ def handle_read_or_executor_op(
         max_ops = th.max_executor_ops_heavy
         max_batches = th.max_executor_ops_batches_heavy
         deny_rule_id = "executor.parent_drift_denied"
-    elif tool_name in READ_TOOLS and _is_architect_or_gemini_parent(model_name, conf):
-        if _is_exempt_parent_status_read(args, normalized_target, th.max_status_read_lines):
+    elif (tool_name in READ_TOOLS or tool_name in SHELL_TOOLS) and _is_architect_or_gemini_parent(
+        model_name, conf
+    ):
+        if tool_name in READ_TOOLS and _is_exempt_parent_status_read(
+            args, normalized_target, th.max_status_read_lines
+        ):
+            return ALLOW
+        if tool_name in SHELL_TOOLS and _is_exempt_parent_shell_command(_extract_cmd_from_args(args)):
             return ALLOW
         if th.max_parent_reads_heavy <= 0 or th.max_parent_read_batches_heavy <= 0:
             return ALLOW
@@ -3446,11 +7275,24 @@ def handle_edit(
     transcript_path: str,
     cfg: RouterConfig | None = None,
     now: float | None = None,
+    *,
+    cwd: str = "",
 ) -> dict[str, Any]:
     """Enforce worker horizon/POLA/test-lock/trajectory guards and parent inline code/doc edit caps."""
     turn_flags = extract_turn_flags(last_input)
     if turn_flags & BYPASS_TURN_FLAGS:
         return ALLOW
+
+    tamper_deny = check_worker_control_plane_state_tamper(
+        args,
+        last_input,
+        transcript_path,
+        cfg,
+        tool_name="edit_file",
+        cwd=cwd,
+    )
+    if tamper_deny is not None:
+        return tamper_deny
 
     if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
         return ALLOW
@@ -3467,29 +7309,40 @@ def handle_edit(
     if _is_non_worktree_gemini_state_path(normalized_target):
         return ALLOW
 
-    horizon_deny = check_worker_context_horizon(args, last_input, transcript_path, cfg)
-    if horizon_deny is not None:
-        return horizon_deny
+    if is_swarm_or_kernel_transcript(transcript_path, cwd=cwd):
+        horizon_deny = check_worker_context_horizon(args, last_input, transcript_path, cfg)
+        if horizon_deny is not None:
+            return horizon_deny
 
-    pola_deny = check_worker_readonly_pola(args, last_input, transcript_path, cfg, tool_name="edit_file")
-    if pola_deny is not None:
-        return pola_deny
+        pola_deny = check_worker_readonly_pola(args, last_input, transcript_path, cfg, tool_name="edit_file")
+        if pola_deny is not None:
+            return pola_deny
 
-    test_lock_deny = check_worker_test_lock(args, last_input, transcript_path, cfg)
-    if test_lock_deny is not None:
-        return test_lock_deny
+        test_lock_deny = check_worker_test_lock(args, last_input, transcript_path, cfg)
+        if test_lock_deny is not None:
+            return test_lock_deny
 
-    traj_deny = check_worker_edit_trajectory(args, model_name, transcript_path, cfg)
-    if traj_deny is not None:
-        return traj_deny
+        blast_deny = check_worker_diff_blast_radius(
+            args,
+            last_input,
+            transcript_path,
+            cfg,
+            conv_id=conv_id,
+            cwd=cwd,
+        )
+        if blast_deny is not None:
+            return blast_deny
+
+        traj_deny = check_worker_edit_trajectory(args, model_name, transcript_path, cfg)
+        if traj_deny is not None:
+            return traj_deny
+
+        return ALLOW
 
     if turn_flags & INLINE_EDIT_TURN_FLAGS:
         return ALLOW
 
     if not is_gemini_parent(model_name):
-        return ALLOW
-
-    if is_swarm_or_kernel_transcript(transcript_path):
         return ALLOW
 
     if _is_exempt_agent_config_path(normalized_target):

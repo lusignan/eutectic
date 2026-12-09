@@ -1248,7 +1248,8 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                     self.assertIsNone(exp_explicit_forensic.overwrite_model)
                     self.assertEqual(exp_explicit_forensic.effective_model, cfg.models.forensic)
 
-                    # Exhausted mode: falls back to Architect dyad reviewer and honors max_prose_audit_rounds.
+                    # Exhausted mode: falls back to Architect dyad reviewer across parallel Stage 4 audits
+                    # without incrementing prose_audit_rounds or overflowing to Builder (Builder != Auditor).
                     conv_cross = f"conv-cross-{tag}-{preset}"
                     exp_ex1 = explain_swarm_route(
                         {"action": "add", "name": "reviewer-1", "model": "", "brief": audit_brief},
@@ -1284,8 +1285,13 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                         gemini_quota_override=0.90,
                         conv_id=conv_cross,
                     )
-                    self.assertEqual(exp_ex3.rule_id, "carbon.prose_audit_cap_redirect")
-                    self.assertEqual(exp_ex3.overwrite_model, cfg.models.builder_xhigh)
+                    self.assertEqual(exp_ex3.rule_id, "cross_audit.dyad_fallback")
+                    self.assertEqual(exp_ex3.overwrite_model, cfg.models.architect)
+                    self.assertEqual(exp_ex3.effective_model, cfg.models.architect)
+                    self.assertNotIn(
+                        exp_ex3.effective_model,
+                        {cfg.models.builder_xhigh, cfg.models.builder_high},
+                    )
 
                     # [architect-builder-only] exclusivity locks [cross-audit]/[triad-audit] to Architect.
                     exp_excl = explain_swarm_route(
@@ -1388,8 +1394,8 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         untagged_grunt_brief = "Run pytest and compileall on frozen checkout."
         builder_brief = "@core-builder [builder]\nImplement schema parser in src/parser.py."
 
-        # 1. claude-code [cross-audit]: rounds 1-2 on opus, intervening [grunt] on sonnet does NOT reset,
-        # round 3 redirects to sonnet, intervening [builder] resets count so opus is allowed again.
+        # 1. claude-code [cross-audit]: parallel Stage 4 cross-audits stay on opus and never
+        # overflow to sonnet (preserving Builder != Auditor asymmetry).
         conv_cross = "conv-cc-cross-cap"
         for idx in (1, 2):
             exp_ok = explain_swarm_route(
@@ -1416,9 +1422,9 @@ class TestAlloyAndDyadRouting(RouterTestBase):
             claude_quota_override=0.60,
             conv_id=conv_cross,
         )
-        self.assertEqual(exp_cross3.rule_id, "carbon.prose_audit_cap_redirect")
-        self.assertEqual(exp_cross3.overwrite_model, "sonnet")
-        self.assertEqual(exp_cross3.effective_model, "sonnet")
+        self.assertEqual(exp_cross3.rule_id, "cross_audit.forensic")
+        self.assertIsNone(exp_cross3.overwrite_model)
+        self.assertEqual(exp_cross3.effective_model, "opus")
 
         exp_build = explain_swarm_route(
             {"action": "add", "name": "core-builder", "model": "sonnet", "brief": builder_brief},
@@ -2068,6 +2074,345 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         )
         self.assertEqual(exp_shard_sg.decision, "deny")
         self.assertEqual(exp_shard_sg.rule_id, "audit.model_switch_self_grade_denied")
+
+    def test_cross_audit_builder_asymmetry_and_prose_audit_round_isolation(self) -> None:
+        cfg = RouterConfig.default("antigravity")
+        conv = "conv-stage4-parallel-audits"
+        cross_brief = "@diff-audit [cross-audit]\nAudit git diff for semantic regressions; do NOT call edit_file."
+        arch_prose_brief = "@carbon-audit [architect]\nAdversarial audit of calibration invariants; do NOT call edit_file."
+        arch_diff_brief = "@diff-review [architect]\nAudit git diff of src/query.py; do NOT call edit_file."
+        builder_models = {cfg.models.builder_xhigh, cfg.models.builder_high}
+
+        # 1. Three consecutive parallel [cross-audit] dispatches under claude_exhausted=True stay on
+        #    Architect (cross_audit.dyad_fallback), never overflow to Builder, and do NOT increment prose_audit_rounds.
+        for idx in (1, 2, 3):
+            exp = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": f"diff-audit-{idx}",
+                    "model": cfg.models.forensic,
+                    "brief": cross_brief,
+                },
+                cfg=cfg,
+                claude_quota_override=0.0,
+                gemini_quota_override=0.90,
+                conv_id=conv,
+            )
+            self.assertEqual(exp.rule_id, "cross_audit.dyad_fallback")
+            self.assertEqual(exp.effective_model, cfg.models.architect)
+            self.assertEqual(exp.overwrite_model, cfg.models.architect)
+            self.assertNotIn(exp.effective_model, builder_models)
+
+        prose_state = (
+            json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+            if self.prose_rounds_path.exists()
+            else {}
+        )
+        self.assertEqual(prose_state.get(conv, {}).get("count", 0), 0)
+
+        # 2. Even after 2 pre-build [architect] prose rounds saturate max_prose_audit_rounds=2,
+        #    [cross-audit], [triad-audit], and Stage 4 [architect] git diff audits MUST NEVER overflow to Builder.
+        for idx in (1, 2):
+            exp_p = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": f"carbon-audit-{idx}",
+                    "model": cfg.models.architect,
+                    "brief": arch_prose_brief,
+                },
+                cfg=cfg,
+                claude_quota_override=0.0,
+                gemini_quota_override=0.90,
+                conv_id=conv,
+            )
+            self.assertEqual(exp_p.rule_id, "carbon.explicit_authorized")
+
+        prose_after_arch = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+        self.assertEqual(prose_after_arch[conv]["count"], 2)
+
+        for tag in ("[cross-audit]", "[triad-audit]"):
+            for gem_q in (0.90, 0.01):
+                exp_ca = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "post-build-audit",
+                        "model": cfg.models.forensic,
+                        "brief": f"@post-build-audit {tag}\nAudit git diff; do NOT call edit_file.",
+                    },
+                    cfg=cfg,
+                    claude_quota_override=0.0,
+                    gemini_quota_override=gem_q,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp_ca.rule_id, "cross_audit.dyad_fallback")
+                self.assertEqual(exp_ca.effective_model, cfg.models.architect)
+                self.assertNotIn(exp_ca.effective_model, builder_models)
+
+            exp_excl = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": "post-build-excl",
+                    "model": cfg.models.forensic,
+                    "brief": f"@post-build-excl {tag}\nAudit git diff; do NOT call edit_file.",
+                },
+                last_input="[carbon-neon] Lock stack.",
+                cfg=cfg,
+                claude_quota_override=0.0,
+                gemini_quota_override=0.90,
+                conv_id=conv,
+            )
+            self.assertEqual(exp_excl.rule_id, "exclusivity.carbon")
+            self.assertEqual(exp_excl.effective_model, cfg.models.architect)
+            self.assertNotIn(exp_excl.effective_model, builder_models)
+
+        # Stage 4 [architect] git diff audit under exhausted forensic also preserves Builder != Auditor.
+        exp_arch_diff = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "diff-review",
+                "model": cfg.models.architect,
+                "brief": arch_diff_brief,
+            },
+            cfg=cfg,
+            claude_quota_override=0.0,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_arch_diff.rule_id, "carbon.explicit_authorized")
+        self.assertEqual(exp_arch_diff.effective_model, cfg.models.architect)
+        self.assertNotIn(exp_arch_diff.effective_model, builder_models)
+
+        # Healthy pre-build [architect] prose loop still overflows to Forensic (preserving Builder != Auditor).
+        exp_arch_healthy_cap = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "carbon-audit-3",
+                "model": cfg.models.architect,
+                "brief": arch_prose_brief,
+            },
+            cfg=cfg,
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_arch_healthy_cap.rule_id, "carbon.prose_audit_cap_redirect")
+        self.assertEqual(exp_arch_healthy_cap.effective_model, cfg.models.forensic)
+
+    def test_untagged_stage4_diff_audit_preserves_architect_at_prose_cap(self) -> None:
+        cfg = RouterConfig.default("antigravity")
+        conv = "conv-untagged-stage4-diff-cap"
+        arch_prose_brief = "@carbon-audit [architect]\nAdversarial audit of calibration invariants; do NOT call edit_file."
+        untagged_diff_brief = (
+            "Stage 4 clean-room read-only audit of the bug fixes (git diff -- src/ tests/). "
+            "Do NOT edit files or run mutating commands."
+        )
+        builder_models = {cfg.models.builder_xhigh, cfg.models.builder_high}
+
+        # Saturate consecutive_prose_rounds=2 with pre-build Architect prose audits.
+        for idx in (1, 2):
+            exp_pre = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": f"prose-audit-{idx}",
+                    "model": cfg.models.architect,
+                    "brief": arch_prose_brief,
+                },
+                cfg=cfg,
+                claude_quota_override=0.0,
+                gemini_quota_override=0.90,
+                conv_id=conv,
+            )
+            self.assertEqual(exp_pre.rule_id, "carbon.explicit_authorized")
+
+        prose_state = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+        self.assertEqual(prose_state[conv]["count"], 2)
+
+        # Untagged Stage 4 diff audit requesting Architect stays on Architect (NEVER Builder XHigh)
+        # under exhausted Claude, healthy Claude, and [carbon-neon] exclusivity.
+        for label, claude_q, last_in, expected_rule in (
+            ("exhausted", 0.0, "", "carbon.explicit_authorized"),
+            ("healthy", 0.60, "", "carbon.explicit_authorized"),
+            ("exclusivity", 0.0, "[carbon-neon] Lock stack.", "exclusivity.carbon"),
+        ):
+            with self.subTest(regime=label):
+                exp = explain_swarm_route(
+                    {
+                        "action": "add",
+                        "name": "audit-diff",
+                        "model": cfg.models.architect,
+                        "brief": untagged_diff_brief,
+                    },
+                    last_input=last_in,
+                    cfg=cfg,
+                    claude_quota_override=claude_q,
+                    gemini_quota_override=0.90,
+                    conv_id=conv,
+                )
+                self.assertEqual(exp.rule_id, expected_rule)
+                self.assertEqual(exp.effective_model, cfg.models.architect)
+                self.assertIsNone(exp.overwrite_model)
+                self.assertNotIn(exp.effective_model, builder_models)
+
+        # Untagged Stage 4 diff audit requesting Forensic (Opus) with claude_exhausted=True
+        # fails over to Architect (gemini-4-carbon-high), NEVER Builder XHigh.
+        exp_opus_exh = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "audit-diff-opus",
+                "model": cfg.models.forensic,
+                "brief": untagged_diff_brief,
+            },
+            cfg=cfg,
+            claude_quota_override=0.0,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_opus_exh.rule_id, "claude.exhausted_failover")
+        self.assertEqual(exp_opus_exh.effective_model, cfg.models.architect)
+        self.assertEqual(exp_opus_exh.overwrite_model, cfg.models.architect)
+        self.assertNotIn(exp_opus_exh.effective_model, builder_models)
+
+        # claude-code preset (architect == forensic == "opus"): untagged Stage 4 diff audits on opus
+        # at prose_rounds=2 stay on opus (NEVER overflowing to sonnet Builder), both via
+        # carbon.explicit_authorized and via opus.gated (root-cause diff audit).
+        cc_cfg = RouterConfig.default("claude-code")
+        conv_cc = "conv-cc-untagged-stage4-diff-cap"
+        for idx in (1, 2):
+            explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": f"cc-prose-{idx}",
+                    "model": "opus",
+                    "brief": arch_prose_brief,
+                },
+                cfg=cc_cfg,
+                claude_quota_override=0.60,
+                conv_id=conv_cc,
+            )
+        exp_cc_diff = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "cc-diff-audit",
+                "model": "opus",
+                "brief": untagged_diff_brief,
+            },
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_cc,
+        )
+        self.assertEqual(exp_cc_diff.rule_id, "carbon.explicit_authorized")
+        self.assertEqual(exp_cc_diff.effective_model, "opus")
+        self.assertIsNone(exp_cc_diff.overwrite_model)
+
+        exp_cc_rc_diff = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "cc-rc-diff-audit",
+                "model": "opus",
+                "brief": "Stage 4 clean-room root cause audit of git diff -- src/ tests/. Do NOT edit files.",
+            },
+            cfg=cc_cfg,
+            claude_quota_override=0.60,
+            conv_id=conv_cc,
+        )
+        self.assertEqual(exp_cc_rc_diff.rule_id, "opus.gated")
+        self.assertEqual(exp_cc_rc_diff.effective_model, "opus")
+        self.assertIsNone(exp_cc_rc_diff.overwrite_model)
+
+    def test_post_build_clean_room_audits_without_literal_git_diff_stay_on_architect(self) -> None:
+        cfg = RouterConfig.default("antigravity")
+        conv = "conv-stage4-broad-clean-room-cap"
+        arch_prose_brief = "@carbon-audit [architect]\nAdversarial audit of calibration invariants; do NOT call edit_file."
+        builder_models = {cfg.models.builder_xhigh, cfg.models.builder_high}
+
+        # Saturate consecutive_prose_rounds=2 with pre-build Architect prose audits.
+        for idx in (1, 2):
+            exp_pre = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": f"prose-pre-{idx}",
+                    "model": cfg.models.architect,
+                    "brief": arch_prose_brief,
+                },
+                cfg=cfg,
+                claude_quota_override=0.0,
+                gemini_quota_override=0.90,
+                conv_id=conv,
+            )
+            self.assertEqual(exp_pre.rule_id, "carbon.explicit_authorized")
+
+        prose_state = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
+        self.assertEqual(prose_state[conv]["count"], 2)
+
+        stage4_briefs = (
+            "Stage 4 clean-room diff audit of src/eutectic/. Do NOT edit files.",
+            "Clean-room Stage 4 re-verification of the fixes in src/eutectic/quota.py. Do NOT edit files.",
+            "Stage 4 clean-room audit of the uncommitted changes in src/.",
+            "Clean-room audit of the implementation in X after build",
+        )
+        regimes = (
+            ("architect_exhausted", cfg.models.architect, 0.0, "", "carbon.explicit_authorized", None),
+            ("architect_excl_healthy", cfg.models.architect, 0.60, "[carbon-neon] Lock stack.", "exclusivity.carbon", None),
+            ("architect_excl_exhausted", cfg.models.architect, 0.0, "[carbon-neon] Lock stack.", "exclusivity.carbon", None),
+            ("forensic_exhausted", cfg.models.forensic, 0.0, "", "claude.exhausted_failover", cfg.models.architect),
+            ("forensic_excl_healthy", cfg.models.forensic, 0.60, "[carbon-neon] Lock stack.", "exclusivity.carbon", cfg.models.architect),
+            ("forensic_excl_exhausted", cfg.models.forensic, 0.0, "[carbon-neon] Lock stack.", "exclusivity.carbon", cfg.models.architect),
+        )
+        for brief in stage4_briefs:
+            for label, req_model, claude_q, last_in, expected_rule, expected_ow in regimes:
+                with self.subTest(regime=label, brief=brief):
+                    exp = explain_swarm_route(
+                        {
+                            "action": "add",
+                            "name": "audit-eutectic-fixes-2",
+                            "model": req_model,
+                            "brief": brief,
+                        },
+                        last_input=last_in,
+                        cfg=cfg,
+                        claude_quota_override=claude_q,
+                        gemini_quota_override=0.90,
+                        conv_id=conv,
+                    )
+                    self.assertEqual(exp.rule_id, expected_rule)
+                    self.assertEqual(exp.effective_model, cfg.models.architect)
+                    self.assertEqual(exp.overwrite_model, expected_ow)
+                    self.assertNotIn(exp.effective_model, builder_models)
+
+        # Tagged [forensic] clean-room audit with omitted model under [carbon-neon] also routes to Architect.
+        exp_tag_excl = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "audit-forensic-tag",
+                "model": "",
+                "brief": "@audit-forensic-tag [forensic]\nStage 4 clean-room diff audit of src/eutectic/. Do NOT edit files.",
+            },
+            last_input="[carbon-neon] Lock stack.",
+            cfg=cfg,
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_tag_excl.rule_id, "exclusivity.carbon")
+        self.assertEqual(exp_tag_excl.effective_model, cfg.models.architect)
+        self.assertEqual(exp_tag_excl.overwrite_model, cfg.models.architect)
+
+        # Non-audit coding task requesting Forensic (Opus) under [carbon-neon] still routes to Builder XHigh.
+        exp_code_excl = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "feature-dev",
+                "model": cfg.models.forensic,
+                "brief": "Implement schema migration and concurrency dispatcher in src/db.py.",
+            },
+            last_input="[carbon-neon] Lock stack.",
+            cfg=cfg,
+            claude_quota_override=0.60,
+            gemini_quota_override=0.90,
+            conv_id=conv,
+        )
+        self.assertEqual(exp_code_excl.rule_id, "exclusivity.neon")
+        self.assertEqual(exp_code_excl.effective_model, cfg.models.builder_xhigh)
 
 
 if __name__ == "__main__":

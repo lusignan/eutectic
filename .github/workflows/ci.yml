@@ -75,6 +75,10 @@ jobs:
         run: |
           python benchmarks/bench_router.py --assert-p50-ms 10.0 --assert-p99-ms 100.0
 
+      - name: Run suite dispatch benchmark with p50/p99 and replay gates
+        run: |
+          python benchmarks/bench_suite_dispatch.py --warm-iterations 400 --cold-iterations 3 --assert-p50-ms 15.0 --assert-p99-ms 120.0 --assert-replay
+
   typecheck:
     name: Lint & Strict Type Check (ruff + mypy)
     runs-on: ubuntu-latest
@@ -98,4 +102,4 @@ jobs:
 
       - name: Run mypy --strict
         run: |
-          mypy --strict src hooks
+          mypy --strict src hooks benchmarks

@@ -684,7 +684,7 @@ class TestV030Mechanisms(RouterTestBase):
         )
         self.assertIsNone(check_unchanged_duplicate_read({"Path": str(big_file)}, "", str(tr)))
 
-        # Intervening shell mentioning basename resets duplicate read guard
+        # Read-only shell mentioning basename does NOT clear prior reads; mutating shell DOES reset it.
         tr.write_text(
             read_row
             + "\n"
@@ -695,6 +695,27 @@ class TestV030Mechanisms(RouterTestBase):
                     "created_at": iso_utc(self.t0 + 5.0),
                     "tool_calls": [
                         {"name": "run_command", "args": {"CommandLine": f"python3 -m py_compile {big_file.name}"}}
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        deny_ro_shell = check_unchanged_duplicate_read({"Path": str(big_file)}, "", str(tr))
+        self.assertIsNotNone(deny_ro_shell)
+        assert deny_ro_shell is not None
+        self.assertIn("[read.unchanged_duplicate_denied]", deny_ro_shell["reason"])
+
+        tr.write_text(
+            read_row
+            + "\n"
+            + json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso_utc(self.t0 + 5.0),
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": f"touch {big_file.name}"}}
                     ],
                 }
             )
@@ -2777,6 +2798,17 @@ class TestV030Mechanisms(RouterTestBase):
             "command -v rm",
             "find . -name '*.py' | xargs wc -l",
             "diff <(git show HEAD:src/a.py) src/a.py",
+            "python3 - <<'PY'\nval = 2 > 1 and 3 >= 2\nprint(val)\nPY",
+            "python3 - <<-'PY'\n\tval = 10 > 5\n\tprint(val)\n\tPY",
+            'python3 - <<"PY"\nprint(4 >= 3)\nPY',
+            "python3 - <<\\PY\nprint(5 > 4)\nPY",
+            "cat <<'EOF'\n$(rm -rf src/a.py)\nhello > not_a_redirect\nEOF",
+            "cat <<EOF\nhello > still_stdin\nEOF",
+            "cat <<< '2 > 1'",
+            "cat <<'EOF' > /tmp/readonly_ok.txt\nhello\nEOF",
+            "node <<'JS'\nconsole.log(2 > 1);\nJS",
+            "bash <<'SH'\ngit status\nSH",
+            "echo $((1 << 2))",
         )
         for cmd in allowed_cmds:
             with self.subTest(allowed_cmd=cmd):
@@ -2789,6 +2821,31 @@ class TestV030Mechanisms(RouterTestBase):
                     }
                 )
                 self.assertEqual(res, {"decision": "allow"}, f"Unexpected POLA deny for: {cmd}")
+
+        denied_heredoc_cmds = (
+            "cat <<'EOF' > out.txt\nhello\nEOF",
+            "python3 - <<'PY'\nprint(1)\n",
+            "cat <<EOF\n$(rm -rf src/a.py)\nEOF",
+            "cat <<EOF\n`echo pwn > src/pwn.txt`\nEOF",
+            "python3 - <<'PY'\nopen('src/x.py', 'w').write('x')\nPY",
+            "python3 <<'PY'\nfrom pathlib import Path\nPath('src/x.py').write_text('x')\nPY",
+            "node <<'JS'\nrequire('fs').writeFileSync('src/x.js', 'x');\nJS",
+            "bash <<'SH'\nrm -rf src/a.py\nSH",
+            "sh <<'SH'\necho hi > src/out.txt\nSH",
+            "zsh <<'SH'\ngit commit -m x\nSH",
+        )
+        for cmd in denied_heredoc_cmds:
+            with self.subTest(denied_heredoc_cmd=cmd):
+                res = decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": self.models.builder_high,
+                        "transcriptPath": str(scout_tr),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                    }
+                )
+                self.assertEqual(res["decision"], "deny", f"Expected POLA deny for heredoc: {cmd}")
+                self.assertIn("[worker.readonly_pola_denied]", res["reason"])
 
     def test_replay_weekly_gemini_window_override_prevents_late_cycle_tier_b_demotion(self) -> None:
         base_cfg = RouterConfig.default()
@@ -5041,6 +5098,106 @@ class TestLegacyBackwardCompatibility(RouterTestBase):
                 called,
                 [("execution_governor", str(repo)), ("eutectic", str(repo))],
             )
+
+    def test_brain_scratch_workspaces_enforced_under_worker_horizon_and_pola(self) -> None:
+        """Code/experiment workspaces under /brain/<conv-id>/scratch/ are governed by horizon and POLA caps."""
+        builder_tr = self.tmp_dir / "builder_scratch_horizon.jsonl"
+        builder_rows = [
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w-build [builder]\nFix solver."}),
+            *[
+                json.dumps({"step_index": i + 1, "type": "PLANNER_RESPONSE", "content": f"turn-{i}"})
+                for i in range(50)
+            ],
+        ]
+        builder_tr.write_text("\n".join(builder_rows) + "\n", encoding="utf-8")
+
+        scout_tr = self.tmp_dir / "scout_scratch_horizon.jsonl"
+        scout_rows = [
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w-scout [scout]\nInspect code."}),
+            *[
+                json.dumps({"step_index": i + 1, "type": "PLANNER_RESPONSE", "content": f"turn-{i}"})
+                for i in range(20)
+            ],
+        ]
+        scout_tr.write_text("\n".join(scout_rows) + "\n", encoding="utf-8")
+
+        scratch_paths = (
+            "/workspace/.gemini/antigravity/brain/conv-abc/scratch/bench/pkg/query.py",
+            "/tmp/brain/conv-abc/scratch/exp/run.py",
+            "/workspace/.gemini/antigravity/brain/conv-abc/scratch",
+        )
+        for scratch_path in scratch_paths:
+            with self.subTest(scratch_path=scratch_path):
+                # Builder at cap=50 is denied for read_file, edit_file, and decide() on /brain/.../scratch/
+                for tool in ("read_file", "edit_file", "write_file"):
+                    deny_b = check_worker_context_horizon(
+                        {"Path": scratch_path}, "", str(builder_tr), tool_name=tool
+                    )
+                    self.assertIsNotNone(deny_b)
+                    assert deny_b is not None
+                    self.assertEqual(deny_b["decision"], "deny")
+                    self.assertIn("[worker.context_horizon_exceeded]", deny_b["reason"])
+                    self.assertIn("(cap: 50)", deny_b["reason"])
+
+                res_edit = decide(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "modelName": self.models.builder_xhigh,
+                        "conversationId": "w-build",
+                        "transcriptPath": str(builder_tr),
+                        "toolCall": {"name": "edit_file", "args": {"Path": scratch_path}},
+                    }
+                )
+                self.assertEqual(res_edit["decision"], "deny")
+                self.assertIn("[worker.context_horizon_exceeded]", res_edit["reason"])
+
+                # Scout at cap=20 is denied for read_file on /brain/.../scratch/
+                deny_s = check_worker_context_horizon(
+                    {"Path": scratch_path}, "", str(scout_tr), tool_name="read_file"
+                )
+                self.assertIsNotNone(deny_s)
+                assert deny_s is not None
+                self.assertEqual(deny_s["decision"], "deny")
+                self.assertIn("(cap: 20)", deny_s["reason"])
+
+                # Read-only scout is ALSO blocked by POLA from mutating /brain/.../scratch/
+                pola_deny = check_worker_readonly_pola(
+                    {"Path": scratch_path}, "", str(scout_tr), tool_name="edit_file"
+                )
+                self.assertIsNotNone(pola_deny)
+                assert pola_deny is not None
+                self.assertIn("[worker.readonly_pola_denied]", pola_deny["reason"])
+
+        # Non-handoff run_command in builder at cap=50 is denied
+        cmd_deny = check_worker_context_horizon(
+            {"CommandLine": "python3 -m unittest"}, "", str(builder_tr), tool_name="run_command"
+        )
+        self.assertIsNotNone(cmd_deny)
+        assert cmd_deny is not None
+        self.assertIn("[worker.context_horizon_exceeded]", cmd_deny["reason"])
+
+        # Genuine brain artifacts and non-scratch subdirs (images/, .system_generated/, .user_uploaded/) remain exempt
+        exempt_paths = (
+            "/workspace/.gemini/antigravity/brain/conv-abc/implementation_plan.md",
+            "/workspace/.gemini/antigravity/brain/conv-abc/plan.json",
+            "/workspace/.gemini/antigravity/brain/conv-abc/images/diagram.png",
+            "/workspace/.gemini/antigravity/brain/conv-abc/.system_generated/logs/transcript.jsonl",
+            "/workspace/.gemini/antigravity/brain/conv-abc/.user_uploaded/capture.png",
+            "/tmp/brain/conv-abc/notes.md",
+            "/repo/.gemini/rules.md",
+        )
+        for exempt_path in exempt_paths:
+            with self.subTest(exempt_path=exempt_path):
+                self.assertIsNone(
+                    check_worker_context_horizon(
+                        {"Path": exempt_path}, "", str(builder_tr), tool_name="read_file"
+                    )
+                )
+                self.assertIsNone(
+                    check_worker_readonly_pola(
+                        {"Path": exempt_path}, "", str(scout_tr), tool_name="write_file"
+                    )
+                )
 
 
 if __name__ == "__main__":

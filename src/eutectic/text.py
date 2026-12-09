@@ -21,6 +21,10 @@ EXHAUSTED_FLAGS: frozenset[str] = frozenset({
     "[primary-exhausted]",
 })
 
+OPUS_EXHAUSTED_FLAGS: frozenset[str] = frozenset({
+    "[opus-exhausted]",
+})
+
 EXCLUSIVITY_FLAGS: frozenset[str] = frozenset({
     "[carbon-neon]",
     "[architect-builder-only]",
@@ -91,6 +95,14 @@ TEST_EDIT_OVERRIDE_FLAGS: frozenset[str] = frozenset({
     "[allow-test-edit]",
 })
 
+EMPTY_WAIT_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-empty-wait]",
+})
+
+LARGE_DIFF_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-large-diff]",
+})
+
 _WORKER_TAG_RE = re.compile(
     r"\[(?:grunt-low|grunt|q-scout|scout-low|scout|swarm-monitor"
     r"|neon-kernel|neon-research|neon-dyad|neon-high|neon"
@@ -99,20 +111,22 @@ _WORKER_TAG_RE = re.compile(
     r"|architect-build|architect-dyad|architect-builder-code|architect-builder-only|architect"
     r"|cross-audit|triad-audit|dyad|opus|forensic|sonnet"
     r"|locked-tests|ratchet"
-    r"|claude-exhausted|primary-exhausted"
+    r"|claude-exhausted|primary-exhausted|opus-exhausted"
     r"|allow-fork|allow-rationale|allow-red-audit|allow-spec-audit|allow-monitor|allow-long-worker"
-    r"|allow-stepdown|allow-reread|allow-worker-edit|allow-test-edit)\]",
+    r"|allow-stepdown|allow-reread|allow-worker-edit|allow-test-edit"
+    r"|allow-empty-wait|allow-large-diff)\]",
     re.IGNORECASE,
 )
 
 _TURN_FLAG_RE = re.compile(
     r"\[(?:allow-gemini|inline-gemini|allow-inline|bypass-eutectic|bypass-router"
-    r"|claude-exhausted|primary-exhausted"
+    r"|claude-exhausted|primary-exhausted|opus-exhausted"
     r"|carbon-neon-code|carbon-neon|architect-builder-code|architect-builder-only|dyad"
     r"|q-scout|scout-low|locked-tests|ratchet"
     r"|allow-fork|allow-rationale|allow-red-audit|allow-spec-audit"
     r"|allow-monitor|allow-schedule|allow-long-worker|allow-parent-reads"
-    r"|allow-stepdown|allow-reread|allow-worker-edit|allow-test-edit)\]",
+    r"|allow-stepdown|allow-reread|allow-worker-edit|allow-test-edit"
+    r"|allow-empty-wait|allow-large-diff)\]",
     re.IGNORECASE,
 )
 

@@ -25,38 +25,48 @@ from .guards import (
     _SWARM_TRANSCRIPT_MARKERS,
     _VERIFY_CMD_RE,
     _VERIFY_FAIL_RE,
+    _WORKER_HEADER_SCAN_BYTES,
     DOC_EXTENSIONS,
     EDIT_TOOLS,
     EXECUTOR_OP_TOOLS,
     READ_TOOLS,
     SHELL_TOOLS,
     _canonicalize_path,
+    _command_targets_locked_test_path,
+    _evaluate_worker_horizon_limits,
     _extract_cmd_from_args,
     _extract_header_role_tags,
     _extract_message_header_tags,
+    _extract_row_context_tokens,
+    _extract_system_message_override,
+    _extract_worker_name_from_header,
     _flatten_content_text,
     _infer_worker_role_max_turns,
     _is_architect_or_gemini_parent,
     _is_command_tool,
     _is_exempt_agent_config_path,
+    _is_exempt_parent_shell_command,
     _is_exempt_parent_status_read,
     _is_locked_test_path,
     _is_mutating_shell_command,
     _is_non_worktree_gemini_state_path,
     _is_post_message_tool,
     _is_readonly_worker_header,
+    _transcript_conv_id,
     handle_schedule,
     handle_subagent,
     handle_workflow,
     is_gemini_parent,
     is_handoff_git_command,
     is_parent_executor,
+    is_swarm_wait_tool,
 )
 from .quota import (
     _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS,
     _QUOTA_LOW_WARNING_RE,
     _SWARM_WORKER_CRASH_RE,
     QUOTA_ERROR_MARKERS,
+    _extract_system_alert_text,
     parse_iso_utc,
     parse_pct_fraction,
     parse_reset_timestamp,
@@ -122,6 +132,7 @@ _HAZARD_KEYS: tuple[str, ...] = (
     "test_lock_blocks",
     "task_poll_blocks",
     "edit_mismatch_blocks",
+    "swarm_wait_deadlock_blocks",
 )
 
 
@@ -392,25 +403,40 @@ class _ReplayQuotaState:
             )
             self.step_ts = step_ts
 
-            active_err_lock = (
+            new_claude_rem = max(claude_vals) if claude_vals else max(gpt_vals)
+            superseded_err = (
                 self.error_ts is not None
+                and step_ts > self.error_ts
+                and new_claude_rem > th.claude_exhausted_threshold
+            )
+            active_err_lock = (
+                not superseded_err
+                and self.error_ts is not None
                 and self.claude_rem <= th.claude_exhausted_threshold
                 and self.claude_reset_ts is not None
                 and self.claude_reset_ts > 0.0
                 and step_ts < self.claude_reset_ts
             )
             if not active_err_lock:
-                self.claude_rem = max(claude_vals) if claude_vals else max(gpt_vals)
-                self.claude_reset_ts = (
-                    max(claude_resets)
-                    if claude_resets
-                    else (max(gpt_resets) if (not claude_vals and gpt_resets) else None)
-                )
+                self.claude_rem = new_claude_rem
+                if superseded_err:
+                    self.claude_reset_ts = None
+                else:
+                    self.claude_reset_ts = (
+                        max(claude_resets)
+                        if claude_resets
+                        else (max(gpt_resets) if (not claude_vals and gpt_resets) else None)
+                    )
                 if gpt_vals:
                     self.gpt_rem = max(gpt_vals)
-                    self.gpt_reset_ts = max(gpt_resets) if gpt_resets else None
-                elif self.gpt_rem <= th.claude_exhausted_threshold and (
-                    self.gpt_reset_ts is None or step_ts >= self.gpt_reset_ts
+                    self.gpt_reset_ts = (
+                        None
+                        if (superseded_err and self.gpt_rem > th.claude_exhausted_threshold)
+                        else (max(gpt_resets) if gpt_resets else None)
+                    )
+                elif superseded_err or (
+                    self.gpt_rem <= th.claude_exhausted_threshold
+                    and (self.gpt_reset_ts is None or step_ts >= self.gpt_reset_ts)
                 ):
                     self.gpt_rem = 1.0
                     self.gpt_reset_ts = None
@@ -429,10 +455,13 @@ class _ReplayQuotaState:
         """Update in-memory quota state from SYSTEM_MESSAGE [quota] warnings or third-party 429 alerts."""
         if obj.get("source") not in ("SYSTEM", "", None):
             return
-        content_low = content.lower()
+        alert_text = _extract_system_alert_text(content)
+        if not alert_text:
+            return
+        content_low = alert_text.lower()
 
         if "[quota]" in content_low:
-            for m_q in _QUOTA_LOW_WARNING_RE.finditer(content):
+            for m_q in _QUOTA_LOW_WARNING_RE.finditer(alert_text):
                 rem = parse_pct_fraction(m_q.group(2))
                 if rem is None:
                     continue
@@ -464,7 +493,7 @@ class _ReplayQuotaState:
         has_err_marker = any(m in content_low for m in QUOTA_ERROR_MARKERS)
         is_third_party_err = has_err_marker and "third-party quota reached" in content_low
         if not is_third_party_err and has_err_marker:
-            for m_crash in _SWARM_WORKER_CRASH_RE.finditer(content):
+            for m_crash in _SWARM_WORKER_CRASH_RE.finditer(alert_text):
                 if any(tok in content_low for tok in _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS):
                     is_third_party_err = True
                     break
@@ -478,7 +507,7 @@ class _ReplayQuotaState:
                             break
 
         if is_third_party_err:
-            err_rst = parse_reset_timestamp(content, step_ts)
+            err_rst = parse_reset_timestamp(alert_text, step_ts)
             self.claude_rem = 0.0
             self.claude_reset_ts = err_rst
             self.gpt_rem = 0.0
@@ -511,6 +540,8 @@ def _classify_role_slot(exp: RouteExplanation, conf: RouterConfig) -> str:
     bh = m.builder_high.lower()
     gh = m.grunt_high.lower()
     gl = m.grunt_low.lower()
+    fbx = m.failover_builder_xhigh.lower()
+    fbh = m.failover_builder_high.lower()
     fgh = m.failover_grunt_high.lower()
     fgl = m.failover_grunt_low.lower()
     forensic = m.forensic.lower()
@@ -520,6 +551,12 @@ def _classify_role_slot(exp: RouteExplanation, conf: RouterConfig) -> str:
 
     if rid in ("cross_audit.forensic", "opus.gated") and eff_low == forensic:
         return "forensic"
+    if rid == "cross_audit.sonnet_fallback" and eff_low == gh:
+        return "grunt_high"
+    if rid == "builder.claude_failover_xhigh" and eff_low == fbx:
+        return "builder_xhigh"
+    if rid == "builder.claude_failover_high" and eff_low == fbh:
+        return "builder_high"
     if rid == "carbon.prose_audit_cap_redirect" and eff_low == forensic and forensic != arch:
         return "forensic"
     if rid == "scout.tag_quarantined_low" and eff_low == fgl:
@@ -547,6 +584,7 @@ def _classify_role_slot(exp: RouteExplanation, conf: RouterConfig) -> str:
         "exclusivity.carbon",
         "carbon.explicit_authorized",
         "carbon.tag_authorized",
+        "cross_audit.architect",
         "cross_audit.dyad_fallback",
     ) and eff_low == arch:
         return "architect"
@@ -750,6 +788,7 @@ def _replay_single_file(
         return
 
     conv_key = str(path)
+    worker_conv_id = _transcript_conv_id(conv_key)
     prose_state: dict[str, dict[str, Any]] = {}
     roster_state: dict[str, dict[str, Any]] = {}
     qstate = _ReplayQuotaState()
@@ -758,6 +797,7 @@ def _replay_single_file(
     active_model_name = ""
     last_ts = file_mtime
     transcript_bytes_so_far = 0
+    worker_fork_byte_offset = 0
 
     batch_idx = 0
     code_count = 0
@@ -770,7 +810,20 @@ def _replay_single_file(
     exec_batches: list[str] = []
 
     worker_turns = 0
+    worker_latest_context_tokens = 0
     worker_allow_long = False
+    worker_allow_long_grant_turns = 0
+    worker_allow_long_grant_bytes = 0
+    worker_allow_long_grant_ctx = 0
+
+    def _set_worker_allow_long(granted: bool) -> None:
+        nonlocal worker_allow_long, worker_allow_long_grant_turns
+        nonlocal worker_allow_long_grant_bytes, worker_allow_long_grant_ctx
+        worker_allow_long = granted
+        if granted:
+            worker_allow_long_grant_turns = worker_turns
+            worker_allow_long_grant_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
+            worker_allow_long_grant_ctx = worker_latest_context_tokens
     consecutive_failures = 0
     pending_claude_verify_ids: set[str] = set()
     pending_agy_calls: deque[tuple[str, bool]] = deque()
@@ -856,17 +909,26 @@ def _replay_single_file(
             return False
         cmd = _extract_cmd_from_args(op_args)
         role_max_turns = _infer_worker_role_max_turns(head_text, conf)
-        if (
-            not (turn_flags & LONG_WORKER_OVERRIDE_FLAGS)
-            and not is_handoff_git_command(cmd)
-            and role_max_turns > 0
-            and worker_turns >= role_max_turns
-            and not worker_allow_long
-        ):
-            acc.prevented_hazards["worker_horizon_cap_blocks"] += 1
-            acc.rule_counts["worker.context_horizon_exceeded"] = (
-                acc.rule_counts.get("worker.context_horizon_exceeded", 0) + 1
+        worker_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
+        horizon_hit = (
+            _evaluate_worker_horizon_limits(
+                turn_count=worker_turns,
+                role_max_turns=role_max_turns,
+                transcript_bytes=worker_bytes,
+                latest_context_tokens=worker_latest_context_tokens,
+                allow_long_active=worker_allow_long,
+                allow_long_grant_turns=worker_allow_long_grant_turns,
+                allow_long_grant_bytes=worker_allow_long_grant_bytes,
+                allow_long_grant_context_tokens=worker_allow_long_grant_ctx,
+                cfg=conf,
             )
+            if (not is_handoff_git_command(cmd) and role_max_turns > 0)
+            else None
+        )
+        if horizon_hit is not None:
+            rule_id, _ = horizon_hit
+            acc.prevented_hazards["worker_horizon_cap_blocks"] += 1
+            acc.rule_counts[rule_id] = acc.rule_counts.get(rule_id, 0) + 1
             return True
         if (
             readonly_worker_role
@@ -876,6 +938,17 @@ def _replay_single_file(
             acc.prevented_hazards["pola_readonly_blocks"] += 1
             acc.rule_counts["worker.readonly_pola_denied"] = (
                 acc.rule_counts.get("worker.readonly_pola_denied", 0) + 1
+            )
+            return True
+        if (
+            ((turn_flags | header_flags) & TEST_LOCK_TAGS)
+            and not ((turn_flags | header_flags) & TEST_EDIT_OVERRIDE_FLAGS)
+            and _is_mutating_shell_command(cmd)
+            and _command_targets_locked_test_path(cmd)
+        ):
+            acc.prevented_hazards["test_lock_blocks"] += 1
+            acc.rule_counts["worker.test_lock_denied"] = (
+                acc.rule_counts.get("worker.test_lock_denied", 0) + 1
             )
             return True
         return False
@@ -907,17 +980,30 @@ def _replay_single_file(
         normalized_target = _canonicalize_path(target_path)
 
         if is_worker_flag:
-            if tname in (READ_TOOLS | CLAUDE_CODE_READ_TOOLS) and not (
-                turn_flags & LONG_WORKER_OVERRIDE_FLAGS
-            ):
+            if tname in (READ_TOOLS | CLAUDE_CODE_READ_TOOLS):
                 if _is_non_worktree_gemini_state_path(normalized_target):
                     return
                 role_max_turns = _infer_worker_role_max_turns(head_text, conf)
-                if role_max_turns > 0 and worker_turns >= role_max_turns and not worker_allow_long:
-                    acc.prevented_hazards["worker_horizon_cap_blocks"] += 1
-                    acc.rule_counts["worker.context_horizon_exceeded"] = (
-                        acc.rule_counts.get("worker.context_horizon_exceeded", 0) + 1
+                worker_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
+                horizon_hit = (
+                    _evaluate_worker_horizon_limits(
+                        turn_count=worker_turns,
+                        role_max_turns=role_max_turns,
+                        transcript_bytes=worker_bytes,
+                        latest_context_tokens=worker_latest_context_tokens,
+                        allow_long_active=worker_allow_long,
+                        allow_long_grant_turns=worker_allow_long_grant_turns,
+                        allow_long_grant_bytes=worker_allow_long_grant_bytes,
+                        allow_long_grant_context_tokens=worker_allow_long_grant_ctx,
+                        cfg=conf,
                     )
+                    if role_max_turns > 0
+                    else None
+                )
+                if horizon_hit is not None:
+                    rule_id, _ = horizon_hit
+                    acc.prevented_hazards["worker_horizon_cap_blocks"] += 1
+                    acc.rule_counts[rule_id] = acc.rule_counts.get(rule_id, 0) + 1
             return
 
         if turn_flags & PARENT_READ_OVERRIDE_FLAGS:
@@ -958,6 +1044,10 @@ def _replay_single_file(
 
         is_exec = is_parent_executor(active_model_name, conf)
         if is_exec and tname in EXECUTOR_OP_TOOLS:
+            if tname in READ_TOOLS and _is_exempt_parent_status_read(
+                op_args, normalized_target, th.max_status_read_lines
+            ):
+                return
             if th.max_executor_ops_heavy <= 0 or th.max_executor_ops_batches_heavy <= 0:
                 return
             new_count = exec_count + 1
@@ -972,8 +1062,14 @@ def _replay_single_file(
                 )
             return
 
-        if not is_exec and tname in READ_TOOLS and _is_architect_or_gemini_parent(active_model_name, conf):
-            if _is_exempt_parent_status_read(op_args, normalized_target, th.max_status_read_lines):
+        if not is_exec and (tname in READ_TOOLS or tname in SHELL_TOOLS) and _is_architect_or_gemini_parent(
+            active_model_name, conf
+        ):
+            if tname in READ_TOOLS and _is_exempt_parent_status_read(
+                op_args, normalized_target, th.max_status_read_lines
+            ):
+                return
+            if tname in SHELL_TOOLS and _is_exempt_parent_shell_command(_extract_cmd_from_args(op_args)):
                 return
             if th.max_parent_reads_heavy <= 0 or th.max_parent_read_batches_heavy <= 0:
                 return
@@ -1009,16 +1105,26 @@ def _replay_single_file(
 
         if is_worker_flag:
             role_max_turns = _infer_worker_role_max_turns(head_text, conf)
-            if (
-                role_max_turns > 0
-                and worker_turns >= role_max_turns
-                and not worker_allow_long
-                and not (turn_flags & LONG_WORKER_OVERRIDE_FLAGS)
-            ):
-                acc.prevented_hazards["worker_horizon_cap_blocks"] += 1
-                acc.rule_counts["worker.context_horizon_exceeded"] = (
-                    acc.rule_counts.get("worker.context_horizon_exceeded", 0) + 1
+            worker_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
+            horizon_hit = (
+                _evaluate_worker_horizon_limits(
+                    turn_count=worker_turns,
+                    role_max_turns=role_max_turns,
+                    transcript_bytes=worker_bytes,
+                    latest_context_tokens=worker_latest_context_tokens,
+                    allow_long_active=worker_allow_long,
+                    allow_long_grant_turns=worker_allow_long_grant_turns,
+                    allow_long_grant_bytes=worker_allow_long_grant_bytes,
+                    allow_long_grant_context_tokens=worker_allow_long_grant_ctx,
+                    cfg=conf,
                 )
+                if role_max_turns > 0
+                else None
+            )
+            if horizon_hit is not None:
+                rule_id, _ = horizon_hit
+                acc.prevented_hazards["worker_horizon_cap_blocks"] += 1
+                acc.rule_counts[rule_id] = acc.rule_counts.get(rule_id, 0) + 1
                 return
             if readonly_worker_role and not ((turn_flags | header_flags) & WORKER_EDIT_OVERRIDE_FLAGS):
                 acc.prevented_hazards["pola_readonly_blocks"] += 1
@@ -1162,7 +1268,7 @@ def _replay_single_file(
 
     try:
         with path.open("rb") as fh:
-            head_bytes = fh.read(4096)
+            head_bytes = fh.read(_WORKER_HEADER_SCAN_BYTES)
             head_text = head_bytes.decode("utf-8", errors="ignore")
             is_worker = _detect_head_is_worker(head_bytes, path)
             header_flags, _ = _extract_header_role_tags(head_text)
@@ -1171,6 +1277,7 @@ def _replay_single_file(
             acc.files_scanned += 1
 
             for raw_line in fh:
+                line_start_bytes = transcript_bytes_so_far
                 transcript_bytes_so_far += len(raw_line)
                 line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line:
@@ -1183,8 +1290,15 @@ def _replay_single_file(
                     continue
 
                 acc.total_steps += 1
-                if bool(obj.get("isSidechain")):
+                if not is_worker and bool(obj.get("isSidechain")):
                     is_worker = True
+                    worker_fork_byte_offset = line_start_bytes
+                    worker_turns = 0
+                    worker_latest_context_tokens = 0
+                    _set_worker_allow_long(False)
+                    head_text = line[:_WORKER_HEADER_SCAN_BYTES]
+                    header_flags, _ = _extract_header_role_tags(head_text)
+                    readonly_worker_role = _is_readonly_worker_header(head_text)
 
                 raw_ts = obj.get("created_at") or obj.get("timestamp")
                 if isinstance(raw_ts, str) and raw_ts.strip():
@@ -1205,13 +1319,22 @@ def _replay_single_file(
                 # Claude Code user rows (distinguishing real prompts from tool_result rows)
                 if role == "user" or row_type == "user":
                     content = msg.get("content")
+                    if not is_worker and "<swarm_worker>" in _flatten_content_text(content).lower():
+                        is_worker = True
+                        worker_fork_byte_offset = line_start_bytes
+                        worker_turns = 0
+                        worker_latest_context_tokens = 0
+                        _set_worker_allow_long(False)
+                        head_text = line[:_WORKER_HEADER_SCAN_BYTES]
+                        header_flags, _ = _extract_header_role_tags(head_text)
+                        readonly_worker_role = _is_readonly_worker_header(head_text)
                     if isinstance(content, str):
                         last_user_input = content
                         _reset_turn_edits()
                         _reset_task_polls()
                         if "@" in content or worker_turns == 0:
-                            worker_allow_long = bool(
-                                _extract_message_header_tags(content) & LONG_WORKER_OVERRIDE_FLAGS
+                            _set_worker_allow_long(
+                                bool(_extract_message_header_tags(content) & LONG_WORKER_OVERRIDE_FLAGS)
                             )
                         if "@" in content:
                             consecutive_failures = 0
@@ -1249,9 +1372,11 @@ def _replay_single_file(
                             _reset_turn_edits()
                             _reset_task_polls()
                             if "@" in last_user_input or worker_turns == 0:
-                                worker_allow_long = bool(
-                                    _extract_message_header_tags(last_user_input)
-                                    & LONG_WORKER_OVERRIDE_FLAGS
+                                _set_worker_allow_long(
+                                    bool(
+                                        _extract_message_header_tags(last_user_input)
+                                        & LONG_WORKER_OVERRIDE_FLAGS
+                                    )
                                 )
                     continue
 
@@ -1260,6 +1385,9 @@ def _replay_single_file(
                     batch_idx += 1
                     if is_worker:
                         worker_turns += 1
+                        row_ctx = _extract_row_context_tokens(obj, msg)
+                        if row_ctx > 0:
+                            worker_latest_context_tokens = row_ctx
                     content = msg.get("content")
                     if isinstance(content, list):
                         for blk in content:
@@ -1343,29 +1471,62 @@ def _replay_single_file(
                                 )
                     continue
 
+                # Antigravity CHECKPOINT clears sticky [allow-long-worker]
+                if row_type_upper == "CHECKPOINT":
+                    worker_latest_context_tokens = 0
+                    _set_worker_allow_long(False)
+                    continue
+
                 # Antigravity USER_INPUT
                 if row_type_upper == "USER_INPUT":
                     txt = _flatten_content_text(obj.get("content"))
                     last_user_input = txt
                     _reset_turn_edits()
                     _reset_task_polls()
+                    sys_override = _extract_system_message_override(
+                        txt,
+                        LONG_WORKER_OVERRIDE_FLAGS,
+                        is_initial_turn=(worker_turns == 0),
+                        worker_name=_extract_worker_name_from_header(head_text),
+                        worker_conv_id=worker_conv_id,
+                    )
+                    if sys_override is not None:
+                        _set_worker_allow_long(sys_override)
                     if "@" in txt:
-                        worker_allow_long = bool(
-                            _extract_message_header_tags(txt) & LONG_WORKER_OVERRIDE_FLAGS
-                        )
                         consecutive_failures = 0
                         pending_agy_calls.clear()
                         pending_claude_verify_ids.clear()
-                    elif worker_turns == 0 and (
-                        _extract_message_header_tags(txt) & LONG_WORKER_OVERRIDE_FLAGS
-                    ):
-                        worker_allow_long = True
                     continue
 
                 # Antigravity SYSTEM_MESSAGE
                 if row_type_upper == "SYSTEM_MESSAGE":
                     txt = _flatten_content_text(obj.get("content"))
                     _reset_task_polls()
+                    txt_low = txt.lower()
+                    is_fork_assignment = (
+                        not is_worker
+                        and (
+                            "you have just started. your assignment" in txt_low
+                            or "<swarm_worker>" in txt_low
+                            or "you are a worker" in txt_low
+                        )
+                    ) or (
+                        is_worker
+                        and line_start_bytes > 0
+                        and "you have just started. your assignment" in txt_low
+                    )
+                    if is_fork_assignment:
+                        is_worker = True
+                        worker_fork_byte_offset = line_start_bytes
+                        worker_turns = 0
+                        worker_latest_context_tokens = 0
+                        _set_worker_allow_long(False)
+                        consecutive_failures = 0
+                        pending_agy_calls.clear()
+                        pending_claude_verify_ids.clear()
+                        head_text = line[:_WORKER_HEADER_SCAN_BYTES]
+                        header_flags, _ = _extract_header_role_tags(head_text)
+                        readonly_worker_role = _is_readonly_worker_header(head_text)
                     qstate.ingest_system_quota_error(
                         obj,
                         txt,
@@ -1374,17 +1535,19 @@ def _replay_single_file(
                         conv_key=conv_key,
                         conf=agy_cfg,
                     )
+                    sys_override = _extract_system_message_override(
+                        txt,
+                        LONG_WORKER_OVERRIDE_FLAGS,
+                        is_initial_turn=(worker_turns == 0),
+                        worker_name=_extract_worker_name_from_header(head_text),
+                        worker_conv_id=worker_conv_id,
+                    )
+                    if sys_override is not None:
+                        _set_worker_allow_long(sys_override)
                     if "@" in txt:
-                        worker_allow_long = bool(
-                            _extract_message_header_tags(txt) & LONG_WORKER_OVERRIDE_FLAGS
-                        )
                         consecutive_failures = 0
                         pending_agy_calls.clear()
                         pending_claude_verify_ids.clear()
-                    elif worker_turns == 0 and (
-                        _extract_message_header_tags(txt) & LONG_WORKER_OVERRIDE_FLAGS
-                    ):
-                        worker_allow_long = True
                     continue
 
                 # Antigravity POST_MESSAGE
@@ -1399,6 +1562,9 @@ def _replay_single_file(
                         batch_idx += 1
                         if is_worker:
                             worker_turns += 1
+                            row_ctx = _extract_row_context_tokens(obj, msg)
+                            if row_ctx > 0:
+                                worker_latest_context_tokens = row_ctx
                         pending_agy_calls.clear()
                     raw_calls = obj.get("tool_calls") or obj.get("toolCalls")
                     calls: list[Any]
@@ -1410,6 +1576,31 @@ def _replay_single_file(
                         calls = []
 
                     turn_flags = extract_turn_flags(last_user_input)
+                    batch_has_swarm_add = False
+                    for tc_i in calls:
+                        if not isinstance(tc_i, dict):
+                            continue
+                        raw_fn_i = tc_i.get("function")
+                        fn_i: dict[str, Any] = raw_fn_i if isinstance(raw_fn_i, dict) else tc_i
+                        tname_i = str(fn_i.get("name") or tc_i.get("tool_name") or "").strip()
+                        if not is_swarm_control_tool(tname_i):
+                            continue
+                        raw_a_i = (
+                            fn_i.get("args")
+                            if "args" in fn_i
+                            else (
+                                fn_i.get("arguments")
+                                if "arguments" in fn_i
+                                else (tc_i.get("args") if "args" in tc_i else tc_i.get("arguments"))
+                            )
+                        )
+                        parsed_a_i = _parse_tool_args(raw_a_i)
+                        if (
+                            parsed_a_i is not None
+                            and str(parsed_a_i.get("action") or "").strip().lower() == "add"
+                        ):
+                            batch_has_swarm_add = True
+                            break
                     for tc in calls:
                         if not isinstance(tc, dict):
                             continue
@@ -1452,6 +1643,12 @@ def _replay_single_file(
 
                         if is_mt:
                             _simulate_manage_task(parsed_a, agy_cfg)
+                        elif is_swarm_wait_tool(tname):
+                            if not is_worker and batch_has_swarm_add and not (turn_flags & BYPASS_TURN_FLAGS):
+                                acc.prevented_hazards["swarm_wait_deadlock_blocks"] += 1
+                                acc.rule_counts["swarm.wait_same_turn_add_denied"] = (
+                                    acc.rule_counts.get("swarm.wait_same_turn_add_denied", 0) + 1
+                                )
                         elif is_swarm_control_tool(tname):
                             _simulate_swarm_dispatch(parsed_a, agy_cfg)
                         elif tname == "invoke_subagent":

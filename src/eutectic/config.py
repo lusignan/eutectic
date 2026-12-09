@@ -5,7 +5,7 @@ import contextlib
 import json
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -255,6 +255,8 @@ _MODEL_FIELDS: frozenset[str] = frozenset({
     "hydrogen_high",
     "hydrogen_low",
     "opus",
+    "failover_builder_xhigh",
+    "failover_builder_high",
 })
 
 _MODEL_ROLE_ALIASES: dict[str, str] = {
@@ -265,16 +267,33 @@ _MODEL_ROLE_ALIASES: dict[str, str] = {
     "grunt_low": "sonnet_low",
     "failover_grunt_high": "hydrogen_high",
     "failover_grunt_low": "hydrogen_low",
+    "failover_builder_xhigh": "failover_builder_xhigh",
+    "failover_builder_high": "failover_builder_high",
     "forensic": "opus",
 }
 
 _KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset({
     "preset",
+    "optimization_objective",
     "exclusivity",
     "models",
+    "model_efficiency_profiles",
     "thresholds",
+    "tokens_per_turn",
     *_KEYWORD_FIELDS,
 })
+
+_VALID_OPTIMIZATION_OBJECTIVES: frozenset[str] = frozenset({
+    "quota_arbitrage",
+    "api_cost",
+})
+
+PRESET_OPTIMIZATION_OBJECTIVES: dict[str, str] = {
+    "antigravity": "quota_arbitrage",
+    "cost-optimal": "api_cost",
+    "claude-code": "quota_arbitrage",
+    "multi-provider": "quota_arbitrage",
+}
 
 _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_inline_edits_lean",
@@ -289,6 +308,13 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "max_worker_edit_mismatches",
     "max_worker_turns",
     "max_worker_transcript_bytes",
+    "allow_long_worker_turn_increment",
+    "allow_long_worker_byte_increment",
+    "hard_max_worker_turns",
+    "hard_max_worker_transcript_bytes",
+    "max_worker_context_tokens",
+    "allow_long_worker_context_token_increment",
+    "hard_max_worker_context_tokens",
     "max_scout_worker_turns",
     "max_auditor_worker_turns",
     "max_grunt_worker_turns",
@@ -310,11 +336,18 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "transcript_quota_scan_bytes",
     "opus_spec_len_max",
     "state_ttl_seconds",
+    "max_shell_output_advisory_bytes",
+    "max_worker_diff_net_loc",
+    "max_worker_single_file_edits",
+    "max_worker_single_file_churn",
+    "audit_packet_blast_radius_loc",
+    "short_task_max_brief_chars",
 })
 
 _FLOAT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "quota_cache_ttl_seconds",
     "legacy_exhausted_grace_seconds",
+    "capacity_429_cooldown_seconds",
     "claude_exhausted_threshold",
     "gemini_min_fallback_quota",
     "gemini_healthy_specialist_quota",
@@ -337,6 +370,8 @@ class ModelPool:
     hydrogen_high: str = "gemini-4-hydrogen-high"
     hydrogen_low: str = "gemini-4-hydrogen-low"
     opus: str = "claude-opus-5-5-high"
+    failover_builder_xhigh: str = "gemini-4-neon-xhigh"
+    failover_builder_high: str = "gemini-4-neon-high"
 
     @property
     def architect(self) -> str:
@@ -379,8 +414,387 @@ class ModelPool:
         return self.opus
 
 
+@dataclass(frozen=True)
+class ModelEfficiencyProfile:
+    """Empirical turn count, output verbosity, and nominal API pricing profile for a model."""
+
+    model_id: str
+    empirical_turns_ratio: float
+    empirical_output_tokens_per_turn: float
+    input_usd_per_mtok: float
+    cached_input_usd_per_mtok: float
+    output_usd_per_mtok: float
+
+
+MODEL_EFFICIENCY_PROFILES: dict[str, ModelEfficiencyProfile] = {
+    "claude-sonnet-5-5-high": ModelEfficiencyProfile(
+        model_id="claude-sonnet-5-5-high",
+        empirical_turns_ratio=1.00,
+        empirical_output_tokens_per_turn=1_200.0,
+        input_usd_per_mtok=3.00,
+        cached_input_usd_per_mtok=0.30,
+        output_usd_per_mtok=15.00,
+    ),
+    "claude-sonnet-5-5-low": ModelEfficiencyProfile(
+        model_id="claude-sonnet-5-5-low",
+        empirical_turns_ratio=0.85,
+        empirical_output_tokens_per_turn=650.0,
+        input_usd_per_mtok=3.00,
+        cached_input_usd_per_mtok=0.30,
+        output_usd_per_mtok=15.00,
+    ),
+    "claude-opus-5-5-high": ModelEfficiencyProfile(
+        model_id="claude-opus-5-5-high",
+        empirical_turns_ratio=0.95,
+        empirical_output_tokens_per_turn=1_600.0,
+        input_usd_per_mtok=15.00,
+        cached_input_usd_per_mtok=1.50,
+        output_usd_per_mtok=75.00,
+    ),
+    "gemini-4-neon-xhigh": ModelEfficiencyProfile(
+        model_id="gemini-4-neon-xhigh",
+        empirical_turns_ratio=1.90,
+        empirical_output_tokens_per_turn=3_800.0,
+        input_usd_per_mtok=2.00,
+        cached_input_usd_per_mtok=0.20,
+        output_usd_per_mtok=12.00,
+    ),
+    "gemini-4-neon-high": ModelEfficiencyProfile(
+        model_id="gemini-4-neon-high",
+        empirical_turns_ratio=1.45,
+        empirical_output_tokens_per_turn=2_400.0,
+        input_usd_per_mtok=2.00,
+        cached_input_usd_per_mtok=0.20,
+        output_usd_per_mtok=12.00,
+    ),
+    "gemini-4-carbon-high": ModelEfficiencyProfile(
+        model_id="gemini-4-carbon-high",
+        empirical_turns_ratio=1.15,
+        empirical_output_tokens_per_turn=2_200.0,
+        input_usd_per_mtok=15.00,
+        cached_input_usd_per_mtok=1.50,
+        output_usd_per_mtok=75.00,
+    ),
+    "gemini-4-hydrogen-xhigh": ModelEfficiencyProfile(
+        model_id="gemini-4-hydrogen-xhigh",
+        empirical_turns_ratio=1.55,
+        empirical_output_tokens_per_turn=2_200.0,
+        input_usd_per_mtok=0.80,
+        cached_input_usd_per_mtok=0.08,
+        output_usd_per_mtok=4.00,
+    ),
+    "gemini-4-hydrogen-high": ModelEfficiencyProfile(
+        model_id="gemini-4-hydrogen-high",
+        empirical_turns_ratio=1.25,
+        empirical_output_tokens_per_turn=1_400.0,
+        input_usd_per_mtok=0.80,
+        cached_input_usd_per_mtok=0.08,
+        output_usd_per_mtok=4.00,
+    ),
+    "gemini-4-hydrogen-low": ModelEfficiencyProfile(
+        model_id="gemini-4-hydrogen-low",
+        empirical_turns_ratio=1.00,
+        empirical_output_tokens_per_turn=700.0,
+        input_usd_per_mtok=0.30,
+        cached_input_usd_per_mtok=0.03,
+        output_usd_per_mtok=2.50,
+    ),
+    "sonnet": ModelEfficiencyProfile(
+        model_id="sonnet",
+        empirical_turns_ratio=1.00,
+        empirical_output_tokens_per_turn=1_200.0,
+        input_usd_per_mtok=3.00,
+        cached_input_usd_per_mtok=0.30,
+        output_usd_per_mtok=15.00,
+    ),
+    "claude-sonnet-4-5": ModelEfficiencyProfile(
+        model_id="claude-sonnet-4-5",
+        empirical_turns_ratio=1.00,
+        empirical_output_tokens_per_turn=1_200.0,
+        input_usd_per_mtok=3.00,
+        cached_input_usd_per_mtok=0.30,
+        output_usd_per_mtok=15.00,
+    ),
+    "opus": ModelEfficiencyProfile(
+        model_id="opus",
+        empirical_turns_ratio=0.95,
+        empirical_output_tokens_per_turn=1_600.0,
+        input_usd_per_mtok=15.00,
+        cached_input_usd_per_mtok=1.50,
+        output_usd_per_mtok=75.00,
+    ),
+    "claude-opus-4-6": ModelEfficiencyProfile(
+        model_id="claude-opus-4-6",
+        empirical_turns_ratio=0.95,
+        empirical_output_tokens_per_turn=1_600.0,
+        input_usd_per_mtok=15.00,
+        cached_input_usd_per_mtok=1.50,
+        output_usd_per_mtok=75.00,
+    ),
+    "haiku": ModelEfficiencyProfile(
+        model_id="haiku",
+        empirical_turns_ratio=1.10,
+        empirical_output_tokens_per_turn=700.0,
+        input_usd_per_mtok=0.80,
+        cached_input_usd_per_mtok=0.08,
+        output_usd_per_mtok=4.00,
+    ),
+    "claude-haiku-4-5": ModelEfficiencyProfile(
+        model_id="claude-haiku-4-5",
+        empirical_turns_ratio=1.10,
+        empirical_output_tokens_per_turn=700.0,
+        input_usd_per_mtok=0.80,
+        cached_input_usd_per_mtok=0.08,
+        output_usd_per_mtok=4.00,
+    ),
+    "o3": ModelEfficiencyProfile(
+        model_id="o3",
+        empirical_turns_ratio=1.10,
+        empirical_output_tokens_per_turn=2_400.0,
+        input_usd_per_mtok=10.00,
+        cached_input_usd_per_mtok=2.50,
+        output_usd_per_mtok=40.00,
+    ),
+    "gemini-2.5-pro": ModelEfficiencyProfile(
+        model_id="gemini-2.5-pro",
+        empirical_turns_ratio=1.60,
+        empirical_output_tokens_per_turn=2_800.0,
+        input_usd_per_mtok=1.25,
+        cached_input_usd_per_mtok=0.31,
+        output_usd_per_mtok=10.00,
+    ),
+    "gemini-2.5-flash": ModelEfficiencyProfile(
+        model_id="gemini-2.5-flash",
+        empirical_turns_ratio=1.15,
+        empirical_output_tokens_per_turn=1_000.0,
+        input_usd_per_mtok=0.30,
+        cached_input_usd_per_mtok=0.075,
+        output_usd_per_mtok=2.50,
+    ),
+}
+
+_EFFICIENCY_DISPLAY_ALIASES: dict[str, str] = {
+    "gemini 4 neon (xhigh)": "gemini-4-neon-xhigh",
+    "gemini 4 neon (high)": "gemini-4-neon-high",
+    "orchestrator (neon)": "gemini-4-neon-high",
+    "gemini-pro-orchestrator-neon": "gemini-4-neon-high",
+    "gemini 4 carbon (high)": "gemini-4-carbon-high",
+    "orchestrator (carbon)": "gemini-4-carbon-high",
+    "gemini-pro-orchestrator": "gemini-4-carbon-high",
+    "gemini 4 hydrogen (xhigh)": "gemini-4-hydrogen-xhigh",
+    "gemini 4 hydrogen (high)": "gemini-4-hydrogen-high",
+    "gemini 4 hydrogen (low)": "gemini-4-hydrogen-low",
+}
+
+
+def model_family(model_id: str) -> str:
+    """Return canonical provider family ('claude', 'gemini', 'openai', or 'other') for a model ID."""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return "other"
+    if any(tok in low for tok in ("claude", "sonnet", "opus", "haiku")):
+        return "claude"
+    if any(tok in low for tok in ("gemini", "carbon", "neon", "hydrogen", "argon")):
+        return "gemini"
+    if low.startswith(("gpt-", "o1", "o3", "o4")) or "openai" in low:
+        return "openai"
+    return "other"
+
+
+def get_model_efficiency_profile(
+    model_id: str,
+    profiles: Mapping[str, ModelEfficiencyProfile] | None = None,
+) -> ModelEfficiencyProfile | None:
+    """Look up the empirical efficiency profile for a model ID or display alias."""
+    norm = (model_id or "").strip().lower()
+    if not norm:
+        return None
+    canonical = _EFFICIENCY_DISPLAY_ALIASES.get(norm, norm)
+    table = MODEL_EFFICIENCY_PROFILES if profiles is None else profiles
+    if canonical in table:
+        return table[canonical]
+    if norm in table:
+        return table[norm]
+    if profiles is not None and canonical in MODEL_EFFICIENCY_PROFILES:
+        return MODEL_EFFICIENCY_PROFILES[canonical]
+    return None
+
+
+def effective_task_cost_usd(
+    model_id: str,
+    *,
+    baseline_turns: float = 20.0,
+    input_tokens_per_turn: float = 40_000.0,
+    cache_hit_rate: float = 0.80,
+    profiles: Mapping[str, ModelEfficiencyProfile] | None = None,
+    profile: ModelEfficiencyProfile | None = None,
+) -> float:
+    """Estimate effective API USD cost per resolved task accounting for turn ratio and output verbosity."""
+    prof = profile if profile is not None else get_model_efficiency_profile(model_id, profiles=profiles)
+    if prof is None:
+        return 0.0
+    turns = max(0.0, float(baseline_turns)) * max(0.0, prof.empirical_turns_ratio)
+    hit_rate = max(0.0, min(1.0, float(cache_hit_rate)))
+    total_input = turns * max(0.0, float(input_tokens_per_turn))
+    uncached_input = total_input * (1.0 - hit_rate)
+    cached_input = total_input * hit_rate
+    total_output = turns * max(0.0, prof.empirical_output_tokens_per_turn)
+    cost = (
+        (uncached_input / 1_000_000.0) * prof.input_usd_per_mtok
+        + (cached_input / 1_000_000.0) * prof.cached_input_usd_per_mtok
+        + (total_output / 1_000_000.0) * prof.output_usd_per_mtok
+    )
+    return round(cost, 6)
+
+
+def compare_effective_task_costs(
+    selected_model: str,
+    reference_models: Sequence[str] | str = (),
+    *,
+    baseline_turns: float = 20.0,
+    input_tokens_per_turn: float = 40_000.0,
+    cache_hit_rate: float = 0.80,
+    profiles: Mapping[str, ModelEfficiencyProfile] | None = None,
+) -> dict[str, Any]:
+    """Compare effective USD cost per resolved task across selected and reference models."""
+    norm_sel = (selected_model or "").strip().lower()
+    sel_canonical = _EFFICIENCY_DISPLAY_ALIASES.get(norm_sel, norm_sel)
+
+    if isinstance(reference_models, str):
+        refs: list[str] = [reference_models] if reference_models.strip() else []
+    else:
+        refs = [str(m).strip() for m in reference_models if str(m).strip()]
+
+    if not refs:
+        if sel_canonical in (
+            "claude-sonnet-5-5-high",
+            "claude-sonnet-5-5-low",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-high",
+        ):
+            refs = [
+                "claude-sonnet-5-5-high",
+                "claude-sonnet-5-5-low",
+                "gemini-4-neon-xhigh",
+                "gemini-4-neon-high",
+            ]
+        elif sel_canonical in ("gemini-4-carbon-high", "claude-opus-5-5-high"):
+            refs = ["gemini-4-carbon-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"]
+        else:
+            refs = [
+                "claude-sonnet-5-5-high",
+                "gemini-4-neon-xhigh",
+                "gemini-4-hydrogen-xhigh",
+                "gemini-4-hydrogen-high",
+                "gemini-4-hydrogen-low",
+            ]
+
+    ordered_candidates: list[str] = []
+    seen: set[str] = set()
+    for cand in (selected_model, *refs):
+        c_norm = _EFFICIENCY_DISPLAY_ALIASES.get(cand.strip().lower(), cand.strip().lower())
+        if c_norm and c_norm not in seen:
+            seen.add(c_norm)
+            ordered_candidates.append(c_norm)
+
+    sel_cost = effective_task_cost_usd(
+        selected_model,
+        baseline_turns=baseline_turns,
+        input_tokens_per_turn=input_tokens_per_turn,
+        cache_hit_rate=cache_hit_rate,
+        profiles=profiles,
+    )
+
+    rows: list[dict[str, Any]] = []
+    for cand in ordered_candidates:
+        prof = get_model_efficiency_profile(cand, profiles=profiles)
+        if prof is None:
+            continue
+        cost = effective_task_cost_usd(
+            cand,
+            baseline_turns=baseline_turns,
+            input_tokens_per_turn=input_tokens_per_turn,
+            cache_hit_rate=cache_hit_rate,
+            profile=prof,
+        )
+        eff_turns = round(baseline_turns * prof.empirical_turns_ratio, 2)
+        eff_out_toks = round(eff_turns * prof.empirical_output_tokens_per_turn, 1)
+        rel = round(cost / sel_cost, 3) if sel_cost > 0.0 else 1.0
+        rows.append(
+            {
+                "model_id": prof.model_id,
+                "family": model_family(prof.model_id),
+                "nominal_input_usd_per_mtok": prof.input_usd_per_mtok,
+                "nominal_cached_input_usd_per_mtok": prof.cached_input_usd_per_mtok,
+                "nominal_output_usd_per_mtok": prof.output_usd_per_mtok,
+                "empirical_turns_ratio": prof.empirical_turns_ratio,
+                "empirical_output_tokens_per_turn": prof.empirical_output_tokens_per_turn,
+                "effective_turns": eff_turns,
+                "effective_output_tokens": eff_out_toks,
+                "effective_cost_usd": round(cost, 4),
+                "relative_to_selected": rel,
+            }
+        )
+
+    rows.sort(key=lambda item: (float(item["effective_cost_usd"]), str(item["model_id"])))
+    cheapest = str(rows[0]["model_id"]) if rows else sel_canonical
+
+    divergence_summary = ""
+    sel_row = next((r for r in rows if r["model_id"] == sel_canonical), None)
+    ordered_cheap = [sel_row, *[r for r in rows if r is not sel_row]] if sel_row is not None else rows
+    for cheap_row in ordered_cheap:
+        for exp_row in reversed(rows):
+            if (
+                float(cheap_row["effective_cost_usd"]) < float(exp_row["effective_cost_usd"])
+                and float(cheap_row["nominal_output_usd_per_mtok"])
+                > float(exp_row["nominal_output_usd_per_mtok"])
+            ):
+                ratio = (
+                    float(exp_row["effective_cost_usd"]) / float(cheap_row["effective_cost_usd"])
+                    if float(cheap_row["effective_cost_usd"]) > 0.0
+                    else 1.0
+                )
+                divergence_summary = (
+                    f"{cheap_row['model_id']} costs ${float(cheap_row['effective_cost_usd']):.4f}/task "
+                    f"vs {exp_row['model_id']} at ${float(exp_row['effective_cost_usd']):.4f}/task "
+                    f"({ratio:.2f}x): despite higher nominal $/MTok "
+                    f"(${float(cheap_row['nominal_output_usd_per_mtok']):.2f} vs "
+                    f"${float(exp_row['nominal_output_usd_per_mtok']):.2f} out), lower turn ratio "
+                    f"({float(cheap_row['empirical_turns_ratio']):.2f}x vs "
+                    f"{float(exp_row['empirical_turns_ratio']):.2f}x) and lower output verbosity "
+                    f"({int(cheap_row['empirical_output_tokens_per_turn'])} vs "
+                    f"{int(exp_row['empirical_output_tokens_per_turn'])} tok/turn) yield lower effective task cost."
+                )
+                break
+        if divergence_summary:
+            break
+
+    return {
+        "selected_model": sel_canonical,
+        "selected_effective_cost_usd": round(sel_cost, 4),
+        "baseline_turns": baseline_turns,
+        "input_tokens_per_turn": input_tokens_per_turn,
+        "cache_hit_rate": cache_hit_rate,
+        "cheapest_model": cheapest,
+        "divergence_summary": divergence_summary,
+        "models": rows,
+    }
+
+
 MODEL_PRESETS: dict[str, ModelPool] = {
     "antigravity": ModelPool(),
+    "cost-optimal": ModelPool(
+        carbon="gemini-4-carbon-high",
+        neon_xhigh="claude-sonnet-5-5-high",
+        neon_high="claude-sonnet-5-5-high",
+        sonnet_high="claude-sonnet-5-5-low",
+        sonnet_low="gemini-4-hydrogen-low",
+        hydrogen_high="gemini-4-hydrogen-high",
+        hydrogen_low="gemini-4-hydrogen-low",
+        opus="claude-opus-5-5-high",
+        failover_builder_xhigh="gemini-4-hydrogen-xhigh",
+        failover_builder_high="gemini-4-hydrogen-high",
+    ),
     "claude-code": ModelPool(
         carbon="opus",
         neon_xhigh="sonnet",
@@ -390,6 +804,8 @@ MODEL_PRESETS: dict[str, ModelPool] = {
         hydrogen_high="haiku",
         hydrogen_low="haiku",
         opus="opus",
+        failover_builder_xhigh="sonnet",
+        failover_builder_high="sonnet",
     ),
     "multi-provider": ModelPool(
         carbon="o3",
@@ -400,6 +816,8 @@ MODEL_PRESETS: dict[str, ModelPool] = {
         hydrogen_high="gemini-2.5-flash",
         hydrogen_low="gemini-2.5-flash",
         opus="claude-opus-4-6",
+        failover_builder_xhigh="o3",
+        failover_builder_high="gemini-2.5-pro",
     ),
 }
 
@@ -418,6 +836,7 @@ class Thresholds:
     state_ttl_seconds: int = 21600
     quota_cache_ttl_seconds: float = 30.0
     legacy_exhausted_grace_seconds: float = 1800.0
+    capacity_429_cooldown_seconds: float = 180.0
     claude_exhausted_threshold: float = 0.02
     gemini_min_fallback_quota: float = 0.02
     gemini_healthy_specialist_quota: float = 0.02
@@ -430,6 +849,13 @@ class Thresholds:
     max_worker_edit_mismatches: int = 2
     max_worker_turns: int = 50
     max_worker_transcript_bytes: int = 2_500_000
+    allow_long_worker_turn_increment: int = 25
+    allow_long_worker_byte_increment: int = 2_500_000
+    hard_max_worker_turns: int = 120
+    hard_max_worker_transcript_bytes: int = 12_582_912
+    max_worker_context_tokens: int = 220_000
+    allow_long_worker_context_token_increment: int = 40_000
+    hard_max_worker_context_tokens: int = 300_000
     max_scout_worker_turns: int = 20
     max_auditor_worker_turns: int = 24
     max_grunt_worker_turns: int = 25
@@ -450,6 +876,12 @@ class Thresholds:
     quota_rolling_window_seconds: float = 18000.0
     quota_weekly_window_seconds: float = 604800.0
     pace_deficit_gamma: float = 0.35
+    max_shell_output_advisory_bytes: int = 24_576
+    max_worker_diff_net_loc: int = 350
+    max_worker_single_file_edits: int = 12
+    max_worker_single_file_churn: int = 250
+    audit_packet_blast_radius_loc: int = 150
+    short_task_max_brief_chars: int = 240
 
 
 @dataclass(frozen=True)
@@ -459,6 +891,7 @@ class RouterConfig:
     models: ModelPool = ModelPool()
     thresholds: Thresholds = Thresholds()
     preset: str = "antigravity"
+    optimization_objective: str = "quota_arbitrage"
     light_grunt_keywords: tuple[str, ...] = DEFAULT_LIGHT_GRUNT_KEYWORDS
     plumbing_name_tokens: tuple[str, ...] = DEFAULT_PLUMBING_NAME_TOKENS
     plumbing_grunt_keywords: tuple[str, ...] = DEFAULT_PLUMBING_GRUNT_KEYWORDS
@@ -471,13 +904,45 @@ class RouterConfig:
     sources: tuple[str, ...] = ("defaults",)
     exclusivity: str = ""
     config_warnings: tuple[str, ...] = ()
+    tokens_per_turn: tuple[tuple[str, float], ...] = ()
+    model_efficiency_profiles: tuple[tuple[str, ModelEfficiencyProfile], ...] = ()
+
+    def efficiency_profiles_map(self) -> dict[str, ModelEfficiencyProfile]:
+        """Return default ModelEfficiencyProfile map merged with any configured overrides."""
+        merged = dict(MODEL_EFFICIENCY_PROFILES)
+        if self.model_efficiency_profiles:
+            merged.update(dict(self.model_efficiency_profiles))
+        return merged
+
+    def token_weight(self, slot_or_model: str) -> float:
+        """Return configured relative tokens_per_turn verbosity weight for a role slot or model ID."""
+        if not self.tokens_per_turn or not slot_or_model:
+            return 1.0
+        lookup = dict(self.tokens_per_turn)
+        norm = slot_or_model.strip().lower()
+        if norm in lookup:
+            return lookup[norm]
+        canonical = _MODEL_ROLE_ALIASES.get(norm, norm)
+        if canonical in lookup:
+            return lookup[canonical]
+        for role_alias, field_name in _MODEL_ROLE_ALIASES.items():
+            if getattr(self.models, field_name, "").strip().lower() == norm:
+                if role_alias in lookup:
+                    return lookup[role_alias]
+                if field_name in lookup:
+                    return lookup[field_name]
+        return 1.0
 
     @classmethod
     def default(cls, preset: str = "antigravity") -> RouterConfig:
         """Return a fresh default configuration instance for a named preset."""
         norm = preset.strip().lower() if preset else "antigravity"
         if norm in MODEL_PRESETS:
-            return cls(models=MODEL_PRESETS[norm], preset=norm)
+            return cls(
+                models=MODEL_PRESETS[norm],
+                preset=norm,
+                optimization_objective=PRESET_OPTIMIZATION_OBJECTIVES.get(norm, "quota_arbitrage"),
+            )
         return cls()
 
 
@@ -509,6 +974,7 @@ def _merge_override(
 ) -> RouterConfig:
     """Merge a validated JSON override dictionary into an immutable RouterConfig."""
     preset = cfg.preset
+    optimization_objective = cfg.optimization_objective
     models = cfg.models
     exclusivity = cfg.exclusivity
     warnings: list[str] = list(cfg.config_warnings)
@@ -531,11 +997,31 @@ def _merge_override(
                 if allow_preset_change:
                     preset = norm_preset
                     models = MODEL_PRESETS[norm_preset]
+                    optimization_objective = PRESET_OPTIMIZATION_OBJECTIVES.get(
+                        norm_preset, "quota_arbitrage"
+                    )
             else:
                 valid_presets = ", ".join(sorted(MODEL_PRESETS.keys()))
                 _warn(f"{source_label}: unknown preset '{raw_preset}' (valid: {valid_presets})")
         else:
             _warn(f"{source_label}: invalid preset value {raw_preset!r} (expected string)")
+
+    if "optimization_objective" in raw:
+        raw_obj = raw.get("optimization_objective")
+        if isinstance(raw_obj, str):
+            norm_obj = raw_obj.strip().lower().replace("-", "_")
+            if norm_obj in _VALID_OPTIMIZATION_OBJECTIVES:
+                if allow_preset_change or norm_obj == optimization_objective:
+                    optimization_objective = norm_obj
+            else:
+                valid_objs = ", ".join(sorted(_VALID_OPTIMIZATION_OBJECTIVES))
+                _warn(
+                    f"{source_label}: unknown optimization_objective '{raw_obj}' (valid: {valid_objs})"
+                )
+        else:
+            _warn(
+                f"{source_label}: invalid optimization_objective value {raw_obj!r} (expected string)"
+            )
 
     if "exclusivity" in raw:
         raw_excl = raw.get("exclusivity")
@@ -616,6 +1102,9 @@ def _merge_override(
                 ),
                 legacy_exhausted_grace_seconds=float_updates.get(
                     "legacy_exhausted_grace_seconds", thresholds.legacy_exhausted_grace_seconds
+                ),
+                capacity_429_cooldown_seconds=float_updates.get(
+                    "capacity_429_cooldown_seconds", thresholds.capacity_429_cooldown_seconds
                 ),
                 claude_exhausted_threshold=float_updates.get(
                     "claude_exhausted_threshold", thresholds.claude_exhausted_threshold
@@ -713,6 +1202,99 @@ def _merge_override(
                 pace_deficit_gamma=float_updates.get(
                     "pace_deficit_gamma", thresholds.pace_deficit_gamma
                 ),
+                max_shell_output_advisory_bytes=int_updates.get(
+                    "max_shell_output_advisory_bytes", thresholds.max_shell_output_advisory_bytes
+                ),
+                max_worker_diff_net_loc=int_updates.get(
+                    "max_worker_diff_net_loc", thresholds.max_worker_diff_net_loc
+                ),
+                max_worker_single_file_edits=int_updates.get(
+                    "max_worker_single_file_edits", thresholds.max_worker_single_file_edits
+                ),
+                max_worker_single_file_churn=int_updates.get(
+                    "max_worker_single_file_churn", thresholds.max_worker_single_file_churn
+                ),
+                audit_packet_blast_radius_loc=int_updates.get(
+                    "audit_packet_blast_radius_loc", thresholds.audit_packet_blast_radius_loc
+                ),
+                short_task_max_brief_chars=int_updates.get(
+                    "short_task_max_brief_chars", thresholds.short_task_max_brief_chars
+                ),
+            )
+
+    tokens_map: dict[str, float] = dict(cfg.tokens_per_turn)
+    if "tokens_per_turn" in raw:
+        raw_tpt = raw.get("tokens_per_turn")
+        if isinstance(raw_tpt, dict):
+            for raw_k, raw_v in raw_tpt.items():
+                if not isinstance(raw_k, str) or not raw_k.strip():
+                    continue
+                if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) and float(raw_v) > 0.0:
+                    tokens_map[raw_k.strip().lower()] = float(raw_v)
+                else:
+                    _warn(
+                        f"{source_label}: invalid tokens_per_turn value for '{raw_k}' "
+                        f"({raw_v!r}; expected positive number)"
+                    )
+        else:
+            _warn(f"{source_label}: invalid tokens_per_turn value {raw_tpt!r} (expected object)")
+
+    profiles_map: dict[str, ModelEfficiencyProfile] = dict(cfg.model_efficiency_profiles)
+    if "model_efficiency_profiles" in raw:
+        raw_profs = raw.get("model_efficiency_profiles")
+        if isinstance(raw_profs, dict):
+            for raw_mid, raw_entry in raw_profs.items():
+                if not isinstance(raw_mid, str) or not raw_mid.strip() or not isinstance(raw_entry, dict):
+                    _warn(f"{source_label}: invalid model_efficiency_profiles entry for '{raw_mid}'")
+                    continue
+                mid_norm = raw_mid.strip().lower()
+                base_prof = profiles_map.get(mid_norm) or MODEL_EFFICIENCY_PROFILES.get(mid_norm)
+                try:
+                    turns_ratio = float(
+                        raw_entry.get(
+                            "empirical_turns_ratio",
+                            base_prof.empirical_turns_ratio if base_prof else 1.0,
+                        )
+                    )
+                    out_tok = float(
+                        raw_entry.get(
+                            "empirical_output_tokens_per_turn",
+                            base_prof.empirical_output_tokens_per_turn if base_prof else 1_200.0,
+                        )
+                    )
+                    in_usd = float(
+                        raw_entry.get(
+                            "input_usd_per_mtok",
+                            base_prof.input_usd_per_mtok if base_prof else 3.0,
+                        )
+                    )
+                    cached_usd = float(
+                        raw_entry.get(
+                            "cached_input_usd_per_mtok",
+                            base_prof.cached_input_usd_per_mtok if base_prof else 0.3,
+                        )
+                    )
+                    out_usd = float(
+                        raw_entry.get(
+                            "output_usd_per_mtok",
+                            base_prof.output_usd_per_mtok if base_prof else 15.0,
+                        )
+                    )
+                    if turns_ratio <= 0.0 or out_tok < 0.0 or in_usd < 0.0 or cached_usd < 0.0 or out_usd < 0.0:
+                        raise ValueError("negative or non-positive profile metric")
+                    profiles_map[mid_norm] = ModelEfficiencyProfile(
+                        model_id=mid_norm,
+                        empirical_turns_ratio=turns_ratio,
+                        empirical_output_tokens_per_turn=out_tok,
+                        input_usd_per_mtok=in_usd,
+                        cached_input_usd_per_mtok=cached_usd,
+                        output_usd_per_mtok=out_usd,
+                    )
+                except (TypeError, ValueError):
+                    _warn(f"{source_label}: invalid numeric fields in model_efficiency_profiles['{raw_mid}']")
+        else:
+            _warn(
+                f"{source_label}: invalid model_efficiency_profiles value {raw_profs!r} (expected object)"
             )
 
     kw_updates: dict[str, tuple[str, ...]] = {}
@@ -725,9 +1307,12 @@ def _merge_override(
         models=models,
         thresholds=thresholds,
         preset=preset,
+        optimization_objective=optimization_objective,
         sources=(*cfg.sources, source_label),
         exclusivity=exclusivity,
         config_warnings=tuple(warnings),
+        tokens_per_turn=tuple(sorted(tokens_map.items())),
+        model_efficiency_profiles=tuple(sorted(profiles_map.items())),
         **kw_updates,
     )
 
@@ -923,8 +1508,32 @@ def load_config(
     preset_override: str = "",
     default_preset: str = "antigravity",
 ) -> RouterConfig:
-    """Load default RouterConfig merged with optional global, workspace, and preset overrides."""
-    norm_override = preset_override.strip().lower() if preset_override else ""
+    """Load default RouterConfig merged with optional global, workspace, env, and CLI preset overrides."""
+    norm_cli_override = preset_override.strip().lower() if preset_override else ""
+    env_preset_raw = _env_first("EUTECTIC_PRESET", "MODEL_ROUTER_PRESET")
+    norm_env_preset = env_preset_raw.strip().lower() if env_preset_raw else ""
+
+    extra_warnings: list[str] = []
+    extra_sources: list[str] = []
+    norm_override = ""
+    if norm_cli_override:
+        if norm_cli_override in MODEL_PRESETS:
+            norm_override = norm_cli_override
+        else:
+            valid_presets = ", ".join(sorted(MODEL_PRESETS.keys()))
+            extra_warnings.append(
+                f"preset_override: unknown preset '{preset_override}' (valid: {valid_presets})"
+            )
+    elif norm_env_preset:
+        if norm_env_preset in MODEL_PRESETS:
+            norm_override = norm_env_preset
+            extra_sources.append("env:EUTECTIC_PRESET")
+        else:
+            valid_presets = ", ".join(sorted(MODEL_PRESETS.keys()))
+            extra_warnings.append(
+                f"env:EUTECTIC_PRESET: unknown preset '{env_preset_raw}' (valid: {valid_presets})"
+            )
+
     has_preset_override = norm_override in MODEL_PRESETS
     if has_preset_override:
         initial_preset = norm_override
@@ -932,6 +1541,12 @@ def load_config(
         norm_default = default_preset.strip().lower() if default_preset else "antigravity"
         initial_preset = norm_default if norm_default in MODEL_PRESETS else "antigravity"
     cfg = RouterConfig.default(initial_preset)
+    if extra_warnings or extra_sources:
+        cfg = replace(
+            cfg,
+            sources=(*cfg.sources, *extra_sources),
+            config_warnings=(*cfg.config_warnings, *extra_warnings),
+        )
     seen_resolved: set[str] = set()
 
     ordered_paths: list[tuple[Path, bool]] = list(_global_config_candidates())
@@ -950,12 +1565,15 @@ def load_config(
             continue
         seen_resolved.add(key)
 
-        # When CLI explicitly specifies --preset, do not let an implicit global file for a different
-        # preset overwrite the requested preset's ModelPool.
+        # When CLI --preset or EUTECTIC_PRESET overrides the preset, do not let a file targeting a
+        # different preset overwrite the overridden preset's ModelPool.
         raw_preset = str(raw.get("preset") or "").strip().lower()
         allow_models = True
-        if has_preset_override and not is_explicit_or_workspace:
-            allow_models = raw_preset == norm_override
+        if has_preset_override:
+            if not is_explicit_or_workspace:
+                allow_models = raw_preset == norm_override
+            elif raw_preset and raw_preset != norm_override:
+                allow_models = False
 
         cfg = _merge_override(
             cfg,
@@ -1038,3 +1656,59 @@ def worker_roster_state_path() -> Path:
         "worker_roster.json",
         "eutectic_worker_roster",
     )
+
+
+def worker_diff_baselines_dir() -> Path:
+    """Return the cross-platform directory for per-worker working-tree diff baselines."""
+    for env_var in (
+        "EUTECTIC_CACHE_DIR",
+        "MODEL_ROUTER_CACHE_DIR",
+        "AGY_ROUTER_CACHE_DIR",
+    ):
+        custom = os.environ.get(env_var, "").strip()
+        if custom:
+            return Path(custom).expanduser() / "worker_diff_baselines"
+
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        return Path(plugin_data).expanduser() / "worker_diff_baselines"
+
+    try:
+        cache_dir = Path.home() / ".gemini" / "antigravity" / "cache" / "eutectic"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(cache_dir, 0o700)
+        if os.access(cache_dir, os.W_OK):
+            return cache_dir / "worker_diff_baselines"
+    except (OSError, RuntimeError):
+        pass
+
+    return Path(tempfile.gettempdir()) / f"eutectic_worker_diff_baselines_{_uid_tag()}"
+
+
+def state_hmac_key_path() -> Path:
+    """Return the out-of-band path for the control-plane state HMAC-SHA256 signing key."""
+    for env_var in (
+        "EUTECTIC_STATE_HMAC_KEY_PATH",
+        "MODEL_ROUTER_STATE_HMAC_KEY_PATH",
+        "AGY_ROUTER_STATE_HMAC_KEY_PATH",
+    ):
+        custom = os.environ.get(env_var, "").strip()
+        if custom:
+            return Path(custom).expanduser()
+
+    try:
+        home = Path.home()
+        cfg_dir = home / ".config" / "eutectic"
+        key_file = cfg_dir / "state_hmac.key"
+        if cfg_dir.is_dir():
+            if os.access(cfg_dir, os.W_OK) or key_file.is_file():
+                return key_file
+        elif (cfg_dir.parent.is_dir() and os.access(cfg_dir.parent, os.W_OK)) or (
+            home.is_dir() and os.access(home, os.W_OK)
+        ):
+            return key_file
+    except (OSError, RuntimeError):
+        pass
+
+    return Path(tempfile.gettempdir()) / f"eutectic_state_hmac_{_uid_tag()}.key"

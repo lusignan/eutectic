@@ -2,10 +2,14 @@
 """Single-interpreter in-process hook suite dispatcher across installed control-plane plugins."""
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import os
+import re
 import sys
+import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,8 +65,41 @@ SHELL_TOOLS: frozenset[str] = frozenset(
         "Bash",
         "bash",
         "shell",
+        "terminal",
     }
 )
+
+_SAFETY_STAGE_CONFIG_FILES: dict[str, tuple[str, ...]] = {
+    "git_ledger_rotate": (
+        ".agents/git-ledger-rotate.json",
+        ".agents/ledger-rotate.json",
+        ".agents/ledger.json",
+        ".git-ledger-rotate.json",
+    ),
+    "ledger": (
+        ".agents/git-ledger-rotate.json",
+        ".agents/ledger-rotate.json",
+        ".agents/ledger.json",
+        ".git-ledger-rotate.json",
+    ),
+    "ast_merge_gate": (
+        ".agents/ast-merge-gate.json",
+        ".agents/merge-gate.json",
+        ".agents/merge.json",
+        ".ast-merge-gate.json",
+    ),
+    "merge": (
+        ".agents/ast-merge-gate.json",
+        ".agents/merge-gate.json",
+        ".agents/merge.json",
+        ".ast-merge-gate.json",
+    ),
+    "vault": (
+        ".agents/vault.json",
+        ".agents/vault-guard.json",
+        ".vault-guard.json",
+    ),
+}
 
 _EMPTY_FAILOPEN_MARKERS: tuple[str, ...] = (
     '"PostToolUse"',
@@ -376,16 +413,267 @@ def _stage_applies(stage: StageSpec, event: str, tool_name: str) -> bool:
     return stage.tools is None or tool_name in stage.tools
 
 
-def _load_stage_callable(stage: StageSpec) -> StageCallable | None:
+def _suite_health_log_path() -> Path:
+    """Resolve JSONL path for suite dispatcher health diagnostics."""
+    custom = os.environ.get("EUTECTIC_HEALTH_LOG_PATH", "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        return Path(plugin_data).expanduser() / "suite_health.jsonl"
+    try:
+        cache_dir = Path.home() / ".gemini" / "antigravity" / "cache" / "eutectic"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if os.access(cache_dir, os.W_OK):
+            return cache_dir / "suite_health.jsonl"
+    except (OSError, RuntimeError):
+        pass
+    return Path(tempfile.gettempdir()) / "eutectic_suite_health.jsonl"
+
+
+_RULE_ID_RE = re.compile(r"\[([a-z][a-z0-9_]*\.[a-z0-9_.-]+)\]", re.IGNORECASE)
+
+
+def _trace_hooks_enabled() -> bool:
+    """Return True when EUTECTIC_TRACE_HOOKS enables unconditional hook telemetry logging."""
+    return os.environ.get("EUTECTIC_TRACE_HOOKS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _classify_telemetry_outcome(
+    resp: Mapping[str, Any],
+    intervening_stages: Sequence[str] = (),
+) -> tuple[str, bool, list[str]]:
+    """Classify a final composed hook response as (decision, is_intervention, rule_ids)."""
+    hso = resp.get("hookSpecificOutput")
+    hso_map: Mapping[str, Any] = hso if isinstance(hso, Mapping) else {}
+
+    blobs: list[str] = []
+    for key in ("reason", "warning"):
+        val = resp.get(key)
+        if isinstance(val, str) and val.strip():
+            blobs.append(val)
+    for key in ("permissionDecisionReason", "additionalContext"):
+        val = hso_map.get(key)
+        if isinstance(val, str) and val.strip():
+            blobs.append(val)
+
+    rule_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for blob in blobs:
+        for match in _RULE_ID_RE.findall(blob):
+            low = match.lower()
+            if low not in seen_ids:
+                seen_ids.add(low)
+                rule_ids.append(match)
+
+    raw_dec = str(resp.get("decision") or "").strip().lower()
+    hso_dec = str(hso_map.get("permissionDecision") or "").strip().lower()
+    if raw_dec in ("deny", "block", "continue") or hso_dec == "deny":
+        decision = "deny" if raw_dec != "block" else "block"
+        if not rule_ids and intervening_stages:
+            rule_ids = [f"{s}.{decision}" for s in intervening_stages]
+        return decision, True, rule_ids
+
+    has_modify = (
+        (isinstance(resp.get("overwrite"), Mapping) and bool(resp.get("overwrite")))
+        or resp.get("overwriteResult") is not None
+        or (isinstance(hso_map.get("updatedInput"), Mapping) and bool(hso_map.get("updatedInput")))
+        or (isinstance(hso_map.get("tool_input"), Mapping) and bool(hso_map.get("tool_input")))
+    )
+    if has_modify:
+        if not rule_ids and intervening_stages:
+            rule_ids = [f"{s}.modify" for s in intervening_stages]
+        return "modify", True, rule_ids
+
+    has_context = (
+        bool(hso_map.get("additionalContext"))
+        or (isinstance(resp.get("injectSteps"), list) and bool(resp.get("injectSteps")))
+        or bool(resp.get("reason"))
+        or bool(resp.get("warning"))
+        or bool(hso_map.get("permissionDecisionReason"))
+    )
+    if has_context:
+        if not rule_ids and intervening_stages:
+            rule_ids = [f"{s}.additionalContext" for s in intervening_stages]
+        return "additionalContext", True, rule_ids
+
+    return "allow", False, rule_ids
+
+
+def _record_suite_telemetry(
+    *,
+    cwd: str,
+    is_worker: bool,
+    event: str,
+    tool: str,
+    decision: str,
+    rule_ids: Sequence[str],
+) -> None:
+    """Append a concise JSONL telemetry record to suite_health.jsonl."""
+    rec: dict[str, Any] = {
+        "ts": round(time.time(), 3),
+        "cwd": cwd,
+        "is_worker": is_worker,
+        "event": event,
+        "tool": tool,
+        "decision": decision,
+        "rule_ids": list(rule_ids),
+    }
+    try:
+        log_path = _suite_health_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.is_file() and log_path.stat().st_size > 1_048_576:
+            with contextlib.suppress(OSError):
+                log_path.unlink()
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def _record_suite_diagnostic(
+    stage_name: str,
+    phase: str,
+    exc: BaseException | str,
+    *,
+    cwd: str = "",
+    fail_closed: bool = False,
+) -> None:
+    """Emit structured stderr diagnostic note and append JSONL record to suite health log."""
+    err_type = type(exc).__name__ if isinstance(exc, BaseException) else "StageError"
+    err_msg = str(exc)
+    with contextlib.suppress(OSError):
+        sys.stderr.write(
+            f"eutectic-suite [{phase}] stage={stage_name} fail_closed={fail_closed} "
+            f"{err_type}: {err_msg}\n"
+        )
+    rec = {
+        "ts": round(time.time(), 3),
+        "stage": stage_name,
+        "phase": phase,
+        "fail_closed": fail_closed,
+        "error_type": err_type,
+        "error": err_msg[:400],
+        "cwd": cwd,
+    }
+    try:
+        log_path = _suite_health_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.is_file() and log_path.stat().st_size > 1_048_576:
+            with contextlib.suppress(OSError):
+                log_path.unlink()
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def _safety_config_candidates_for_stage(stage_name: str) -> tuple[str, ...]:
+    """Return workspace config relative paths indicating an active safety stage."""
+    norm = stage_name.strip().lower().replace("-", "_")
+    if norm in _SAFETY_STAGE_CONFIG_FILES:
+        return _SAFETY_STAGE_CONFIG_FILES[norm]
+    if "vault" in norm:
+        return _SAFETY_STAGE_CONFIG_FILES["vault"]
+    if "ledger" in norm:
+        return _SAFETY_STAGE_CONFIG_FILES["ledger"]
+    if "merge" in norm:
+        return _SAFETY_STAGE_CONFIG_FILES["merge"]
+    return ()
+
+
+def _configured_safety_stage_config(
+    stage_name: str,
+    cwd: str = "",
+    workspace_paths: Sequence[str] = (),
+) -> Path | None:
+    """Return the workspace config path when a safety stage (vault/ledger/merge) is configured."""
+    rel_candidates = _safety_config_candidates_for_stage(stage_name)
+    if not rel_candidates:
+        return None
+    start_raw = cwd.strip() if cwd else ""
+    if not start_raw:
+        for wp in workspace_paths:
+            if isinstance(wp, str) and wp.strip():
+                start_raw = wp.strip()
+                break
+    if not start_raw:
+        return None
+    try:
+        start_path = Path(start_raw).expanduser()
+        if not start_path.exists():
+            return None
+        current = start_path.resolve() if start_path.is_dir() else start_path.parent.resolve()
+    except OSError:
+        return None
+
+    visited: set[Path] = set()
+    while current not in visited:
+        visited.add(current)
+        for rel in rel_candidates:
+            cand = current / rel
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+        git_entry = current / ".git"
+        try:
+            if git_entry.is_file():
+                # Follow git worktree pointer to main repository root as well.
+                first_ln = git_entry.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if first_ln and first_ln[0].lower().startswith("gitdir:"):
+                    raw_gd = first_ln[0].split(":", 1)[1].strip()
+                    gd_path = Path(raw_gd)
+                    gd = gd_path.resolve() if gd_path.is_absolute() else (current / gd_path).resolve()
+                    if gd.parent.name == "worktrees":
+                        main_repo = gd.parent.parent.parent.resolve()
+                        for rel in rel_candidates:
+                            mc = main_repo / rel
+                            if mc.is_file():
+                                return mc
+            if git_entry.exists():
+                break
+        except OSError:
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def _is_env_fail_closed_stage(stage_name: str) -> bool:
+    """Return True when EUTECTIC_SUITE_FAIL_CLOSED enables fail-closed mode for stage_name."""
+    raw = os.environ.get("EUTECTIC_SUITE_FAIL_CLOSED", "").strip().lower()
+    if not raw or raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "all", "*"):
+        return True
+    norm = stage_name.strip().lower().replace("-", "_")
+    requested = _expand_stage_names([raw])
+    return norm in requested
+
+
+def _load_stage_callable_checked(stage: StageSpec) -> tuple[StageCallable | None, BaseException | None]:
+    """Import a stage callable and return (callable_or_none, last_exception_or_none)."""
+    last_exc: BaseException | None = None
     for mod_name in (stage.module_name, *stage.fallback_modules):
         try:
             mod = importlib.import_module(mod_name)
-        except Exception:
+        except Exception as exc:
+            last_exc = exc
             continue
         fn = getattr(mod, stage.attr_name, None)
         if callable(fn):
-            return fn  # type: ignore[no-any-return]
-    return None
+            return fn, None
+        last_exc = AttributeError(f"{mod_name} missing callable '{stage.attr_name}'")
+    return None, last_exc
+
+
+def _load_stage_callable(stage: StageSpec) -> StageCallable | None:
+    fn, _ = _load_stage_callable_checked(stage)
+    return fn
 
 
 def _resolve_stage_override(
@@ -521,9 +809,16 @@ def _is_worker_session(payload: Mapping[str, Any]) -> bool:
         is_worker_fn = getattr(guards_mod, "is_swarm_or_kernel_transcript", None)
         if callable(resolve_fn) and callable(is_worker_fn):
             t_path = str(resolve_fn(dict(payload)) or "")
-            return bool(is_worker_fn(t_path))
-    except Exception:
-        pass
+            cwd = str(payload.get("cwd") or "")
+            return bool(is_worker_fn(t_path, cwd=cwd))
+    except Exception as exc:
+        _record_suite_diagnostic(
+            "suite_dispatch",
+            "worker_check",
+            exc,
+            cwd=str(payload.get("cwd") or ""),
+            fail_closed=False,
+        )
     return False
 
 
@@ -546,6 +841,22 @@ def dispatch_payload(
     working_payload = _clone_working_payload(payload)
     _normalize_workspace_cwd(working_payload)
 
+    working_cwd = str(working_payload.get("cwd") or "")
+    raw_ws = working_payload.get("workspacePaths")
+    working_ws: list[str] = (
+        [str(p) for p in raw_ws if isinstance(p, str)] if isinstance(raw_ws, list) else []
+    )
+
+    worker_flag_cache: bool | None = None
+
+    def _get_is_worker() -> bool:
+        nonlocal worker_flag_cache
+        if worker_flag_cache is None:
+            if stage_callables is not None:
+                ensure_suite_sys_path(env_roots=env_roots)
+            worker_flag_cache = _is_worker_session(working_payload)
+        return worker_flag_cache
+
     raw_skip = (
         [os.environ.get("EUTECTIC_SUITE_SKIP_STAGES", "")]
         if skip_stages is None
@@ -558,17 +869,38 @@ def dispatch_payload(
     )
     effective_skip = set(_expand_stage_names(raw_skip))
     root_skip_set = _expand_stage_names(raw_root_skip)
-    if root_skip_set:
-        if stage_callables is not None:
-            ensure_suite_sys_path(env_roots=env_roots)
-        if not _is_worker_session(working_payload):
-            effective_skip.update(root_skip_set)
+    if root_skip_set and not _get_is_worker():
+        effective_skip.update(root_skip_set)
 
     accumulated_overwrite: dict[str, Any] = {}
     accumulated_tool_input: dict[str, Any] | None = None
     accumulated_reasons: list[str] = []
     accumulated_contexts: list[str] = []
     accumulated_inject_steps: list[Any] = []
+    accumulated_overwrite_result: str | None = None
+    intervening_stages: list[str] = []
+
+    def _note_stage(stage_name: str) -> None:
+        if stage_name and stage_name not in intervening_stages:
+            intervening_stages.append(stage_name)
+
+    def _finalize(resp: dict[str, Any]) -> dict[str, Any]:
+        trace_on = _trace_hooks_enabled()
+        decision_label, is_intervention, rule_ids = _classify_telemetry_outcome(
+            resp, intervening_stages
+        )
+        if trace_on or is_intervention:
+            is_w = _get_is_worker()
+            if trace_on or (is_w and is_intervention):
+                _record_suite_telemetry(
+                    cwd=working_cwd,
+                    is_worker=is_w,
+                    event=event,
+                    tool=tool_name,
+                    decision=decision_label,
+                    rule_ids=rule_ids,
+                )
+        return resp
 
     for stage in stages:
         if stage.name in effective_skip:
@@ -576,13 +908,34 @@ def dispatch_payload(
         if not _stage_applies(stage, event, tool_name):
             continue
 
+        safety_cfg = _configured_safety_stage_config(stage.name, working_cwd, working_ws)
+        fail_closed_stage = safety_cfg is not None or _is_env_fail_closed_stage(stage.name)
+
         if stage_callables is not None:
             fn = _resolve_stage_override(stage, stage_callables)
             if fn is None:
                 continue
         else:
-            fn = _load_stage_callable(stage)
+            fn, load_exc = _load_stage_callable_checked(stage)
             if fn is None:
+                if load_exc is not None and (
+                    fail_closed_stage or not isinstance(load_exc, ModuleNotFoundError)
+                ):
+                    _record_suite_diagnostic(
+                        stage.name,
+                        "import",
+                        load_exc,
+                        cwd=working_cwd,
+                        fail_closed=fail_closed_stage,
+                    )
+                if fail_closed_stage and event in _PRE_TOOL_EVENTS:
+                    cfg_note = f" while '{safety_cfg.name}' is active" if safety_cfg else ""
+                    deny_msg = (
+                        f"Eutectic [suite.safety_stage_failed_closed]: configured safety stage "
+                        f"'{stage.name}' failed to load ({load_exc}){cfg_note}; refusing to fail open."
+                    )
+                    _note_stage(stage.name)
+                    return _finalize(_format_deny_response(harness, {}, deny_msg))
                 continue
 
         if harness == "gemini-cli" and not stage.native_gemini_cli:
@@ -594,7 +947,30 @@ def dispatch_payload(
 
         try:
             raw_resp = fn(stage_payload)
-        except Exception:
+        except Exception as exc:
+            _record_suite_diagnostic(
+                stage.name,
+                "runtime",
+                exc,
+                cwd=working_cwd,
+                fail_closed=fail_closed_stage,
+            )
+            if fail_closed_stage and event in _PRE_TOOL_EVENTS:
+                cfg_note = f" while '{safety_cfg.name}' is active" if safety_cfg else ""
+                deny_msg = (
+                    f"Eutectic [suite.safety_stage_failed_closed]: configured safety stage "
+                    f"'{stage.name}' raised {type(exc).__name__} ({exc}){cfg_note}; refusing to fail open."
+                )
+                _note_stage(stage.name)
+                return _finalize(_format_deny_response(harness, {}, deny_msg))
+            if fail_closed_stage and event in _STOP_EVENTS:
+                cfg_note = f" while '{safety_cfg.name}' is active" if safety_cfg else ""
+                deny_msg = (
+                    f"Eutectic [suite.safety_stage_failed_closed]: configured safety stage "
+                    f"'{stage.name}' raised {type(exc).__name__} ({exc}){cfg_note}; refusing to fail open."
+                )
+                _note_stage(stage.name)
+                return _finalize(_format_stop_block_response(harness, {"decision": "block", "reason": deny_msg}))
             continue
 
         if not isinstance(raw_resp, Mapping):
@@ -602,16 +978,19 @@ def dispatch_payload(
 
         # 1. Stop / SubagentStop / AfterAgent blocking short-circuits immediately.
         if event in _STOP_EVENTS and raw_resp.get("decision") in ("block", "continue", "deny"):
-            return _format_stop_block_response(harness, raw_resp)
+            _note_stage(stage.name)
+            return _finalize(_format_stop_block_response(harness, raw_resp))
 
         # 2. PreToolUse / BeforeTool deny short-circuits immediately.
         deny_reason = _extract_pretool_deny_reason(raw_resp)
         if deny_reason is not None:
-            return _format_deny_response(harness, raw_resp, deny_reason)
+            _note_stage(stage.name)
+            return _finalize(_format_deny_response(harness, raw_resp, deny_reason))
 
         # 3. Propagate Antigravity overwrite mutations into working payload and final output.
         overwrite = raw_resp.get("overwrite")
         if isinstance(overwrite, Mapping) and overwrite:
+            _note_stage(stage.name)
             accumulated_overwrite.update(overwrite)
             _merge_antigravity_args(working_payload, overwrite)
 
@@ -620,6 +999,7 @@ def dispatch_payload(
         if isinstance(hso, Mapping):
             hso_patch = _extract_hso_tool_input_patch(hso)
             if hso_patch:
+                _note_stage(stage.name)
                 if accumulated_tool_input is None:
                     raw_base = (
                         working_payload.get("tool_input")
@@ -629,38 +1009,73 @@ def dispatch_payload(
                     accumulated_tool_input = _decode_mapping(raw_base)
                 accumulated_tool_input.update(hso_patch)
                 _merge_tool_input(working_payload, accumulated_tool_input)
+            if hso.get("permissionDecisionReason") or hso.get("additionalContext"):
+                _note_stage(stage.name)
             _append_unique(accumulated_reasons, hso.get("permissionDecisionReason"))
             _append_unique(accumulated_contexts, hso.get("additionalContext"))
+        if raw_resp.get("reason") or raw_resp.get("warning"):
+            _note_stage(stage.name)
         _append_unique(accumulated_reasons, raw_resp.get("reason"))
         _append_unique(accumulated_reasons, raw_resp.get("warning"))
+        if isinstance(raw_resp.get("overwriteResult"), str):
+            _note_stage(stage.name)
+            accumulated_overwrite_result = str(raw_resp["overwriteResult"])
 
         # 5. Preserve Antigravity PreInvocation context injection steps.
         inject_steps = raw_resp.get("injectSteps")
         if isinstance(inject_steps, list) and inject_steps:
+            _note_stage(stage.name)
             accumulated_inject_steps.extend(inject_steps)
 
     # Emit final composed non-deny response for the detected harness and event.
-    if event in _POST_TOOL_EVENTS or event == "BeforeToolSelection" or event in _STOP_EVENTS:
-        return {}
+    if event in _POST_TOOL_EVENTS:
+        if harness == "claude-code" and accumulated_contexts:
+            return _finalize(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": " | ".join(accumulated_contexts),
+                    }
+                }
+            )
+        if harness == "gemini-cli" and accumulated_contexts:
+            return _finalize(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "AfterTool",
+                        "additionalContext": " | ".join(accumulated_contexts),
+                    }
+                }
+            )
+        if harness == "antigravity" and accumulated_overwrite_result is not None:
+            return _finalize({"overwriteResult": accumulated_overwrite_result})
+        return _finalize({})
+
+    if event == "BeforeToolSelection" or event in _STOP_EVENTS:
+        return _finalize({})
 
     if event in _PROMPT_EVENTS:
         if harness == "claude-code" and accumulated_contexts:
-            return {
-                "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": " | ".join(accumulated_contexts),
+            return _finalize(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit",
+                        "additionalContext": " | ".join(accumulated_contexts),
+                    }
                 }
-            }
+            )
         if harness == "gemini-cli" and accumulated_contexts:
-            return {
-                "hookSpecificOutput": {
-                    "hookEventName": "BeforeAgent",
-                    "additionalContext": " | ".join(accumulated_contexts),
+            return _finalize(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "BeforeAgent",
+                        "additionalContext": " | ".join(accumulated_contexts),
+                    }
                 }
-            }
+            )
         if harness == "antigravity" and accumulated_inject_steps:
-            return {"injectSteps": accumulated_inject_steps}
-        return {}
+            return _finalize({"injectSteps": accumulated_inject_steps})
+        return _finalize({})
 
     if harness == "gemini-cli":
         if (
@@ -668,7 +1083,7 @@ def dispatch_payload(
             and not accumulated_reasons
             and not accumulated_contexts
         ):
-            return {}
+            return _finalize({})
         gem_out: dict[str, Any] = {}
         if accumulated_tool_input is not None or accumulated_reasons:
             gem_out["decision"] = "allow"
@@ -681,11 +1096,11 @@ def dispatch_payload(
             if accumulated_contexts:
                 gem_hso["additionalContext"] = " | ".join(accumulated_contexts)
             gem_out["hookSpecificOutput"] = gem_hso
-        return gem_out
+        return _finalize(gem_out)
 
     if harness == "claude-code":
         if accumulated_tool_input is None and not accumulated_reasons and not accumulated_contexts:
-            return {}
+            return _finalize({})
         hso_out: dict[str, Any] = {"hookEventName": "PreToolUse"}
         if accumulated_tool_input is not None or accumulated_reasons:
             hso_out["permissionDecision"] = "allow"
@@ -695,14 +1110,14 @@ def dispatch_payload(
             hso_out["updatedInput"] = accumulated_tool_input
         if accumulated_contexts:
             hso_out["additionalContext"] = " | ".join(accumulated_contexts)
-        return {"hookSpecificOutput": hso_out}
+        return _finalize({"hookSpecificOutput": hso_out})
 
     ag_out: dict[str, Any] = {"decision": "allow"}
     if accumulated_overwrite:
         ag_out["overwrite"] = accumulated_overwrite
     if accumulated_reasons:
         ag_out["reason"] = " | ".join(accumulated_reasons)
-    return ag_out
+    return _finalize(ag_out)
 
 
 _USAGE_SUMMARY = """usage: suite_dispatch.py [-h] [--version] [--self-test]
@@ -818,7 +1233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if isinstance(parsed, dict)
                 else _fail_open_for_raw(raw)
             )
-    except Exception:
+    except Exception as exc:
+        _record_suite_diagnostic("suite_dispatch", "stdin", exc, fail_closed=False)
         out = _fail_open_for_raw(raw)
     sys.stdout.write(json.dumps(out) + "\n")
     return 0

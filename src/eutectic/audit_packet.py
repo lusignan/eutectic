@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +36,256 @@ _WEAK_TOLERANCE_THRESHOLDS: dict[str, float] = {
     "atol": 0.01,
     "rtol": 0.1,
 }
+_DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".mdx", ".rst", ".txt"})
+_DEFAULT_BLAST_RADIUS_NET_LOC = 150
+_MECHANISM_DRIFT_LOC_THRESHOLD = 80
+_DEFAULT_SINGLE_FILE_CHURN_WARN = 250
+_MISSING_ENV_MARKERS: tuple[str, ...] = (
+    "no module named",
+    "modulenotfounderror",
+    "command not found",
+    "pytest: not found",
+    "no tests ran",
+    "collected 0 items",
+)
+
+
+def detect_repo_python(work_dir: Path) -> str:
+    """Auto-detect repository virtualenv Python (.venv, venv, $VIRTUAL_ENV) with python3 fallback."""
+    candidates: list[Path] = [
+        work_dir / ".venv" / "bin" / "python",
+        work_dir / ".venv" / "Scripts" / "python.exe",
+        work_dir / "venv" / "bin" / "python",
+        work_dir / "venv" / "Scripts" / "python.exe",
+    ]
+    venv_env = os.environ.get("VIRTUAL_ENV", "").strip()
+    if venv_env:
+        vp = Path(venv_env).expanduser()
+        candidates.extend([vp / "bin" / "python", vp / "Scripts" / "python.exe"])
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return "python3"
+
+
+def _repo_uses_pytest(work_dir: Path, detected_python: str) -> bool:
+    """Return True when the repository virtualenv or config indicates pytest as the runner."""
+    if detected_python != "python3":
+        py_dir = Path(detected_python).parent
+        if (py_dir / "pytest").is_file() or (py_dir / "pytest.exe").is_file():
+            return True
+    if (work_dir / "pytest.ini").is_file() or (work_dir / "conftest.py").is_file():
+        return True
+    pyproject = work_dir / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            txt = pyproject.read_text(encoding="utf-8", errors="ignore")
+            if "[tool.pytest" in txt:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _recommend_verify_cmd(
+    work_dir: Path,
+    all_files: tuple[str, ...],
+    detected_python: str,
+) -> str:
+    """Build a deterministic runnable verification command using the detected repository Python."""
+    py_tok = shlex.quote(detected_python) if " " in detected_python else detected_python
+    changed_tests = [
+        rel
+        for rel in all_files
+        if rel.lower().endswith(".py") and _is_test_path(rel) and (work_dir / rel).is_file()
+    ]
+    use_pytest = _repo_uses_pytest(work_dir, detected_python)
+    if changed_tests:
+        quoted = " ".join(shlex.quote(rel) for rel in changed_tests[:8])
+        if use_pytest:
+            return f"{py_tok} -m pytest -q --tb=short {quoted}"
+        return f"{py_tok} -m unittest {quoted}"
+    tests_dir = work_dir / "tests"
+    if tests_dir.is_dir():
+        if use_pytest:
+            return f"{py_tok} -m pytest -q --tb=short"
+        return f"{py_tok} -m unittest discover -s tests -q"
+    changed_py = [
+        rel for rel in all_files if rel.lower().endswith(".py") and (work_dir / rel).is_file()
+    ]
+    if changed_py:
+        quoted = " ".join(shlex.quote(rel) for rel in changed_py[:12])
+        return f"{py_tok} -m py_compile {quoted}"
+    return ""
+
+
+def _compute_blast_radius(
+    raw_diff: str,
+    work_dir: Path,
+    untracked_files: list[str],
+    *,
+    net_loc_threshold: int = _DEFAULT_BLAST_RADIUS_NET_LOC,
+    single_file_churn_threshold: int = _DEFAULT_SINGLE_FILE_CHURN_WARN,
+) -> tuple[int, int, int, int, str, tuple[str, ...]]:
+    """Compute source added/deleted/net LOC, max single-file churn, and blast-radius warnings."""
+    per_file: dict[str, list[int]] = {}
+    current_file = ""
+    in_hunk = False
+    for line in raw_diff.splitlines():
+        if line.startswith("+++ "):
+            raw_path = line[4:].split("\t", 1)[0].strip()
+            if raw_path == "/dev/null":
+                current_file = ""
+            elif raw_path.startswith("b/"):
+                current_file = raw_path[2:]
+            else:
+                current_file = raw_path
+            in_hunk = False
+            continue
+        if not current_file:
+            continue
+        if _HUNK_HEADER_RE.match(line):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            counts = per_file.setdefault(current_file, [0, 0])
+            counts[0] += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            counts = per_file.setdefault(current_file, [0, 0])
+            counts[1] += 1
+
+    for rel in untracked_files:
+        full_file = work_dir / rel
+        if not full_file.is_file():
+            continue
+        try:
+            n_lines = len(full_file.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            continue
+        counts = per_file.setdefault(rel, [0, 0])
+        counts[0] += n_lines
+
+    source_added = 0
+    source_deleted = 0
+    max_churn = 0
+    max_churn_file = ""
+    for rel, (added, deleted) in sorted(per_file.items()):
+        suffix = Path(rel).suffix.lower()
+        is_doc = suffix in _DOC_EXTENSIONS
+        is_test = _is_test_path(rel)
+        if not is_doc and not is_test:
+            source_added += added
+            source_deleted += deleted
+        churn = added + deleted
+        if churn > max_churn:
+            max_churn = churn
+            max_churn_file = rel
+
+    net_source = source_added - source_deleted
+    warnings: list[str] = []
+    if net_loc_threshold > 0 and net_source > net_loc_threshold:
+        warnings.append(
+            f"Diff blast radius warning: net source change is +{net_source} LOC "
+            f"(+{source_added}/-{source_deleted} > {net_loc_threshold} LOC threshold). "
+            "Check whether an existing first-class mechanism can replace added code."
+        )
+    if single_file_churn_threshold > 0 and max_churn > single_file_churn_threshold and max_churn_file:
+        warnings.append(
+            f"Single-file churn warning: '{max_churn_file}' churned {max_churn} lines "
+            f"(> {single_file_churn_threshold} threshold); audit for over-engineering or scope creep."
+        )
+    return source_added, source_deleted, net_source, max_churn, max_churn_file, tuple(warnings)
+
+
+def _build_unanchored_checklist(
+    changed_symbols: dict[str, tuple[str, ...]],
+    spec_path: str,
+    recommended_verify_cmd: str,
+    verify_cmd: str,
+    verify_passed: bool | None,
+    static_only_blocked: bool,
+    net_source_loc: int,
+    blast_radius_threshold: int,
+) -> tuple[str, ...]:
+    """Build un-anchored spec-fork, sibling-method parity, and runnable-verification audit checks."""
+    checks: list[str] = []
+    if spec_path:
+        checks.append(
+            f"Spec-fork check: verify every raw acceptance criterion in `{spec_path}` "
+            "directly against runtime outputs rather than builder narrative summaries."
+        )
+    else:
+        checks.append(
+            "Spec-fork check: verify raw task acceptance criteria directly against observed "
+            "runtime outputs rather than author narrative claims."
+        )
+
+    class_scopes: list[str] = []
+    for rel, syms in sorted(changed_symbols.items()):
+        classes = sorted({s.split(".", 1)[0] for s in syms if "." in s})
+        if classes:
+            class_scopes.append(f"`{rel}` ({', '.join(classes[:4])})")
+        elif syms:
+            class_scopes.append(f"`{rel}` ({', '.join(syms[:4])})")
+    if class_scopes:
+        checks.append(
+            "Sibling-method parity check: inspect unchanged sibling methods and callers in "
+            + ", ".join(class_scopes[:6])
+            + " to ensure invariants are not fixed in only one branch."
+        )
+    else:
+        checks.append(
+            "Sibling-method parity check: verify sibling code paths and callers sharing modified "
+            "invariants were updated consistently."
+        )
+
+    eff_cmd = verify_cmd or recommended_verify_cmd
+    if static_only_blocked:
+        checks.append(
+            f"Fail-closed runnable verification gate: static-only PASS is BLOCKED until `{eff_cmd}` "
+            "executes cleanly in the detected repository environment (do not waive skipped tests)."
+        )
+    elif eff_cmd and verify_passed is True:
+        checks.append(
+            f"Runnable verification check: `{eff_cmd}` executed and passed; verify coverage matches "
+            "every modified branch and edge case."
+        )
+    elif eff_cmd:
+        checks.append(
+            f"Runnable verification check: `{eff_cmd}` failed; audit must remain BLOCKED until green."
+        )
+
+    if net_source_loc > _MECHANISM_DRIFT_LOC_THRESHOLD:
+        checks.append(
+            f"Blocking P1 Architectural Mechanism Drift Gate (TRIGGERED: +{net_source_loc} net source LOC "
+            f"> {_MECHANISM_DRIFT_LOC_THRESHOLD}): if this diff introduces heavy custom subsystem surgery "
+            "(manual refcount, join, graph, or protocol machinery) OR alters observable structural contracts "
+            "(such as SQL subquery wrapping, wire protocol headers, or public return shapes) where an existing "
+            "first-class codebase mechanism solves the task idiomatically, Stage 4 MUST return "
+            "'FAIL (P1: Architectural Mechanism Drift)' naming the exact existing mechanism rather than "
+            "downgrading to non-blocking P2."
+        )
+    else:
+        checks.append(
+            f"Blocking P1 Architectural Mechanism Drift Gate: if this diff introduces heavy custom subsystem "
+            f"surgery (manual refcount, join, graph, or protocol machinery, > {_MECHANISM_DRIFT_LOC_THRESHOLD} "
+            "net source LOC) OR alters observable structural contracts (such as SQL subquery wrapping, wire "
+            "protocol headers, or public return shapes) where an existing first-class codebase mechanism "
+            "solves the task idiomatically, Stage 4 MUST return 'FAIL (P1: Architectural Mechanism Drift)' "
+            "naming the exact existing mechanism rather than downgrading to non-blocking P2."
+        )
+
+    if blast_radius_threshold > 0 and net_source_loc > blast_radius_threshold:
+        checks.append(
+            f"Blast-radius check: net source diff is +{net_source_loc} LOC (> {blast_radius_threshold}); "
+            "confirm no simpler existing repository mechanism was bypassed."
+        )
+    return tuple(checks)
 
 
 @dataclass(frozen=True)
@@ -54,6 +306,16 @@ class AuditPacket:
     verify_output: str = ""
     changed_symbol_bodies: dict[str, str] = field(default_factory=dict)
     exploit_warnings: tuple[str, ...] = ()
+    detected_python: str = "python3"
+    recommended_verify_cmd: str = ""
+    source_added_loc: int = 0
+    source_deleted_loc: int = 0
+    net_source_loc: int = 0
+    max_single_file_churn: int = 0
+    max_churn_file: str = ""
+    blast_radius_warnings: tuple[str, ...] = ()
+    unanchored_checklist: tuple[str, ...] = ()
+    static_only_blocked: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this audit packet to a JSON-compatible dictionary."""
@@ -72,6 +334,16 @@ class AuditPacket:
             "verify_output": self.verify_output,
             "changed_symbol_bodies": dict(self.changed_symbol_bodies),
             "exploit_warnings": list(self.exploit_warnings),
+            "detected_python": self.detected_python,
+            "recommended_verify_cmd": self.recommended_verify_cmd,
+            "source_added_loc": self.source_added_loc,
+            "source_deleted_loc": self.source_deleted_loc,
+            "net_source_loc": self.net_source_loc,
+            "max_single_file_churn": self.max_single_file_churn,
+            "max_churn_file": self.max_churn_file,
+            "blast_radius_warnings": list(self.blast_radius_warnings),
+            "unanchored_checklist": list(self.unanchored_checklist),
+            "static_only_blocked": self.static_only_blocked,
         }
 
 
@@ -529,6 +801,7 @@ def build_audit_packet(
     spec_path: Path | str = "",
     max_diff_chars: int = 24_000,
     verify_cmd: str = "",
+    blast_radius_loc_threshold: int = _DEFAULT_BLAST_RADIUS_NET_LOC,
 ) -> AuditPacket:
     """Build a deterministic clean-room Stage 4 audit packet from git diff, AST symbols, and verification."""
     work_dir = Path(cwd).expanduser().resolve() if str(cwd).strip() else Path.cwd().resolve()
@@ -629,6 +902,22 @@ def build_audit_packet(
                 spec_excerpt = ""
 
     cmd_clean = verify_cmd.strip()
+    detected_python = detect_repo_python(work_dir)
+    recommended_verify_cmd = cmd_clean or _recommend_verify_cmd(work_dir, all_files, detected_python)
+    (
+        source_added_loc,
+        source_deleted_loc,
+        net_source_loc,
+        max_single_file_churn,
+        max_churn_file,
+        blast_radius_warnings,
+    ) = _compute_blast_radius(
+        raw_diff,
+        work_dir,
+        untracked_files,
+        net_loc_threshold=blast_radius_loc_threshold,
+    )
+
     verify_passed: bool | None = None
     verify_output = ""
     if cmd_clean:
@@ -650,6 +939,26 @@ def build_audit_packet(
             verify_passed = False
             verify_output = _truncate_tail(str(exc), _MAX_VERIFY_CHARS)
 
+    verify_out_low = verify_output.lower()
+    env_skipped = bool(
+        cmd_clean and any(marker in verify_out_low for marker in _MISSING_ENV_MARKERS)
+    )
+    if env_skipped and verify_passed is True:
+        verify_passed = False
+    static_only_blocked = bool(
+        (verify_passed is None and recommended_verify_cmd) or env_skipped
+    )
+    unanchored_checklist = _build_unanchored_checklist(
+        changed_symbols=changed_symbols,
+        spec_path=spec_str,
+        recommended_verify_cmd=recommended_verify_cmd,
+        verify_cmd=cmd_clean,
+        verify_passed=verify_passed,
+        static_only_blocked=static_only_blocked,
+        net_source_loc=net_source_loc,
+        blast_radius_threshold=blast_radius_loc_threshold,
+    )
+
     return AuditPacket(
         base_ref=ref,
         cwd=str(work_dir),
@@ -665,6 +974,16 @@ def build_audit_packet(
         verify_output=verify_output,
         changed_symbol_bodies=changed_symbol_bodies,
         exploit_warnings=exploit_warnings,
+        detected_python=detected_python,
+        recommended_verify_cmd=recommended_verify_cmd,
+        source_added_loc=source_added_loc,
+        source_deleted_loc=source_deleted_loc,
+        net_source_loc=net_source_loc,
+        max_single_file_churn=max_single_file_churn,
+        max_churn_file=max_churn_file,
+        blast_radius_warnings=blast_radius_warnings,
+        unanchored_checklist=unanchored_checklist,
+        static_only_blocked=static_only_blocked,
     )
 
 
@@ -674,6 +993,8 @@ def format_audit_packet(packet: AuditPacket) -> str:
         verify_status = f"PASS (`{packet.verify_cmd}`)"
     elif packet.verify_passed is False:
         verify_status = f"FAIL (`{packet.verify_cmd}`)"
+    elif packet.static_only_blocked:
+        verify_status = "not run (FAIL-CLOSED: static-only PASS disallowed)"
     else:
         verify_status = "not run"
 
@@ -682,10 +1003,39 @@ def format_audit_packet(packet: AuditPacket) -> str:
         "",
         f"- Base ref: `{packet.base_ref}`",
         f"- Changed files: `{len(packet.changed_files)}`",
+        f"- Detected Python: `{packet.detected_python}`",
         f"- Verification: {verify_status}",
     ]
     if packet.spec_path:
         lines.append(f"- Spec path: `{packet.spec_path}`")
+
+    lines.extend(["", "## Runnable Verification Command"])
+    if packet.recommended_verify_cmd:
+        lines.append(f"- Command: `{packet.recommended_verify_cmd}`")
+    else:
+        lines.append("- Command: (none auto-detected)")
+    if packet.static_only_blocked:
+        lines.append(
+            "- Gate: FAIL-CLOSED on static-only PASS; execute the runnable verification command "
+            "in the detected repository Python before issuing PASS."
+        )
+
+    net_sign = "+" if packet.net_source_loc >= 0 else ""
+    lines.extend([
+        "",
+        "## Diff Blast-Radius Metrics",
+        f"- Net source LOC: `{net_sign}{packet.net_source_loc}` "
+        f"(+{packet.source_added_loc} / -{packet.source_deleted_loc})",
+        f"- Max single-file churn: `{packet.max_single_file_churn}` lines"
+        + (f" (`{packet.max_churn_file}`)" if packet.max_churn_file else ""),
+    ])
+    for br_warn in packet.blast_radius_warnings:
+        lines.append(f"- WARNING: {br_warn}")
+
+    if packet.unanchored_checklist:
+        lines.extend(["", "## Un-Anchored Spec-Fork & Sibling-Method Checklist"])
+        for item in packet.unanchored_checklist:
+            lines.append(f"- [ ] {item}")
 
     if packet.exploit_warnings:
         lines.extend(["", "## Anti-Goodhart Static Warnings"])
@@ -745,6 +1095,7 @@ def format_audit_packet(packet: AuditPacket) -> str:
 __all__ = [
     "AuditPacket",
     "build_audit_packet",
+    "detect_repo_python",
     "format_audit_packet",
     "resolve_audit_base_ref",
 ]

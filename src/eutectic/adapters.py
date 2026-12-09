@@ -9,17 +9,27 @@ from typing import Any
 from .alloy import RouteExplanation, explain_swarm_route, is_swarm_control_tool
 from .config import RouterConfig
 from .guards import (
+    _is_command_tool,
+    check_shell_post_output_advisory,
+    check_shell_pre_verbose_advisory,
     check_unchanged_duplicate_read,
+    check_unchanged_duplicate_shell,
     check_worker_context_horizon,
+    check_worker_control_plane_state_tamper,
+    check_worker_diff_blast_radius,
     check_worker_edit_trajectory,
     check_worker_readonly_pola,
     check_worker_test_lock,
+    ensure_worker_diff_baseline,
     handle_edit,
     handle_manage_task,
     handle_read_or_executor_op,
     handle_schedule,
+    handle_swarm_wait,
     infer_claude_last_user_input,
+    is_parent_executor,
     is_swarm_or_kernel_transcript,
+    is_swarm_wait_tool,
     resolve_transcript_path,
 )
 from .quota import QUOTA_ERROR_MARKERS, handle_post_tool_use
@@ -46,6 +56,8 @@ _GEMINI_CLI_EVENTS: frozenset[str] = frozenset({
     "BeforeTool",
     "AfterTool",
     "BeforeToolSelection",
+    "BeforeAgent",
+    "AfterAgent",
 })
 
 _GEMINI_CLI_EDIT_TOOLS: frozenset[str] = frozenset({
@@ -76,8 +88,10 @@ _GEMINI_CLI_READ_TOOLS: frozenset[str] = frozenset({
 _GEMINI_CLI_SHELL_TOOLS: frozenset[str] = frozenset({
     "run_shell_command",
     "run_command",
+    "execute_command",
     "Bash",
     "shell",
+    "terminal",
 })
 
 
@@ -228,6 +242,12 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
     tool_name = str(payload.get("tool_name") or "").strip()
     tool_input = payload.get("tool_input")
     transcript_path = resolve_transcript_path(payload)
+    cwd = str(payload.get("cwd") or "")
+    conv_id = str(payload.get("session_id") or "")
+
+    if event in ("UserPromptSubmit", "SessionStart"):
+        ensure_worker_diff_baseline(conv_id, transcript_path, cwd=cwd)
+        return {}
 
     if event == "PostToolUse":
         err_str = _extract_claude_code_post_error(payload)
@@ -241,6 +261,15 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             "error": err_str,
         }
         handle_post_tool_use(norm_post, cfg)
+        if tool_name in CLAUDE_CODE_SHELL_TOOLS or _is_command_tool(tool_name):
+            advisory = check_shell_post_output_advisory(payload, cfg)
+            if advisory:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": advisory,
+                    }
+                }
         return {}
 
     last_input = str(payload.get("last_user_input") or "")
@@ -252,8 +281,6 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
 
     if not isinstance(tool_input, dict):
         return {}
-
-    conv_id = str(payload.get("session_id") or "")
 
     # Case A: Claude Code Task / Agent subagent dispatch
     if tool_name in ("Task", "Agent"):
@@ -289,7 +316,13 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
         )
         return format_claude_code_pre_tool_output(exp, tool_input)
 
-    # Case B: MCP or native swarm tool calls inside Claude Code (excluding swarm_wait)
+    # Case B: MCP or native swarm tool calls inside Claude Code (including swarm_wait guard)
+    if is_swarm_wait_tool(tool_name):
+        wait_res = handle_swarm_wait(tool_input, last_input, transcript_path, cfg, conv_id=conv_id)
+        if wait_res.get("decision") == "deny":
+            return _claude_code_deny(str(wait_res.get("reason") or "Swarm wait denied."))
+        return {}
+
     if is_swarm_control_tool(tool_name):
         exp = explain_swarm_route(
             tool_input,
@@ -312,7 +345,20 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             or tool_input.get("Path")
             or ""
         )
-        edit_args: dict[str, Any] = {"Path": target}
+        edit_args: dict[str, Any] = dict(tool_input)
+        edit_args["Path"] = target
+        tamper_deny = check_worker_control_plane_state_tamper(
+            edit_args,
+            last_input,
+            transcript_path,
+            cfg,
+            tool_name=tool_name,
+            cwd=cwd,
+        )
+        if tamper_deny is not None:
+            return _claude_code_deny(
+                str(tamper_deny.get("reason") or "Worker cannot tamper with control-plane state.")
+            )
         horizon_deny = check_worker_context_horizon(
             edit_args,
             last_input,
@@ -341,6 +387,17 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
         if test_lock_deny is not None:
             return _claude_code_deny(str(test_lock_deny.get("reason") or "Locked test path cannot be edited."))
 
+        blast_deny = check_worker_diff_blast_radius(
+            edit_args,
+            last_input,
+            transcript_path,
+            cfg,
+            conv_id=conv_id,
+            cwd=cwd,
+        )
+        if blast_deny is not None:
+            return _claude_code_deny(str(blast_deny.get("reason") or "Worker diff blast radius reached."))
+
         if not _is_claude_code_architect_parent(parent_model, cfg):
             traj_deny = check_worker_edit_trajectory(
                 edit_args,
@@ -364,6 +421,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             last_input=last_input,
             transcript_path=transcript_path,
             cfg=cfg,
+            cwd=cwd,
         )
         if res.get("decision") == "deny":
             return _claude_code_deny(str(res.get("reason") or "Inline Architect edit cap reached."))
@@ -383,7 +441,19 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
         if target and "Path" not in read_args:
             read_args["Path"] = target
 
-        if is_swarm_or_kernel_transcript(transcript_path):
+        if is_swarm_or_kernel_transcript(transcript_path, cwd=cwd):
+            tamper_deny = check_worker_control_plane_state_tamper(
+                read_args,
+                last_input,
+                transcript_path,
+                cfg,
+                tool_name=tool_name,
+                cwd=cwd,
+            )
+            if tamper_deny is not None:
+                return _claude_code_deny(
+                    str(tamper_deny.get("reason") or "Worker cannot access control-plane state.")
+                )
             horizon_deny = check_worker_context_horizon(
                 read_args,
                 last_input,
@@ -401,6 +471,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
                     return _claude_code_deny(
                         str(dup_deny.get("reason") or "Unchanged duplicate read denied.")
                     )
+            ensure_worker_diff_baseline(conv_id, transcript_path, target_path=target, cwd=cwd)
             return {}
 
         if tool_name == "Read":
@@ -431,8 +502,20 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
                 return _claude_code_deny(str(res.get("reason") or "Heavy parent read budget reached."))
         return {}
 
-    # Case E: Worker context horizon & read-only POLA guards on shell commands
+    # Case E: Shell governance (worker horizon/POLA/test-lock, dedup, heavy parent offload, verbose guidance)
     if tool_name in CLAUDE_CODE_SHELL_TOOLS:
+        tamper_deny = check_worker_control_plane_state_tamper(
+            tool_input,
+            last_input,
+            transcript_path,
+            cfg,
+            tool_name=tool_name,
+            cwd=cwd,
+        )
+        if tamper_deny is not None:
+            return _claude_code_deny(
+                str(tamper_deny.get("reason") or "Worker shell cannot access control-plane state.")
+            )
         horizon_deny = check_worker_context_horizon(
             tool_input,
             last_input,
@@ -453,6 +536,56 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             return _claude_code_deny(
                 str(pola_deny.get("reason") or "Read-only worker cannot run mutating shell commands.")
             )
+        test_lock_deny = check_worker_test_lock(
+            tool_input,
+            last_input,
+            transcript_path,
+            cfg,
+            tool_name=tool_name,
+        )
+        if test_lock_deny is not None:
+            return _claude_code_deny(
+                str(test_lock_deny.get("reason") or "Locked test path cannot be modified via shell.")
+            )
+        dup_sh_deny = check_unchanged_duplicate_shell(tool_input, last_input, transcript_path, cfg)
+        if dup_sh_deny is not None:
+            return _claude_code_deny(
+                str(dup_sh_deny.get("reason") or "Unchanged duplicate shell command denied.")
+            )
+        if is_swarm_or_kernel_transcript(transcript_path, cwd=cwd):
+            ensure_worker_diff_baseline(conv_id, transcript_path, cwd=cwd)
+        else:
+            parent_model = (
+                str(payload.get("model") or os.environ.get("CLAUDE_MODEL") or "").strip().lower()
+                or infer_transcript_model(transcript_path)
+            )
+            if _is_claude_code_architect_parent(parent_model, cfg) or is_parent_executor(parent_model, cfg):
+                eff_model = (
+                    "gemini-4-carbon-high"
+                    if _is_claude_code_architect_parent(parent_model, cfg)
+                    else parent_model
+                )
+                sh_res = handle_read_or_executor_op(
+                    tool_input,
+                    eff_model,
+                    conv_id or "default",
+                    last_input,
+                    transcript_path,
+                    cfg,
+                    tool_name="Bash",
+                )
+                if sh_res.get("decision") == "deny":
+                    return _claude_code_deny(
+                        str(sh_res.get("reason") or "Heavy parent shell budget reached.")
+                    )
+        pre_advisory = check_shell_pre_verbose_advisory(tool_input, cfg)
+        if pre_advisory:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": pre_advisory,
+                }
+            }
         return {}
 
     return {}
@@ -468,7 +601,14 @@ def _to_gemini_cli_resp(res: dict[str, Any] | None) -> dict[str, Any]:
 def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dict[str, Any]:
     """Handle a Gemini CLI BeforeTool, AfterTool, or BeforeToolSelection hook payload."""
     event = str(payload.get("hook_event_name") or payload.get("event") or "BeforeTool").strip()
-    if event == "BeforeToolSelection":
+    if event in ("BeforeToolSelection", "AfterAgent"):
+        return {}
+
+    transcript_path = resolve_transcript_path(payload)
+    cwd = str(payload.get("cwd") or "")
+    conv_id = str(payload.get("session_id") or payload.get("conversationId") or "default").strip() or "default"
+    if event == "BeforeAgent":
+        ensure_worker_diff_baseline(conv_id, transcript_path, cwd=cwd)
         return {}
 
     tool_name = str(payload.get("tool_name") or payload.get("toolName") or "").strip()
@@ -484,8 +624,6 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
     else:
         tool_input = None
 
-    transcript_path = resolve_transcript_path(payload)
-
     if event == "AfterTool":
         err_str = _extract_claude_code_post_error(payload)
         norm_post: dict[str, Any] = {
@@ -498,6 +636,15 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
             "error": err_str,
         }
         handle_post_tool_use(norm_post, cfg)
+        if tool_name in _GEMINI_CLI_SHELL_TOOLS or _is_command_tool(tool_name):
+            advisory = check_shell_post_output_advisory(payload, cfg)
+            if advisory:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "AfterTool",
+                        "additionalContext": advisory,
+                    }
+                }
         return {}
 
     last_input = str(
@@ -514,7 +661,6 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
     if not isinstance(tool_input, dict):
         return {}
 
-    conv_id = str(payload.get("session_id") or payload.get("conversationId") or "default").strip() or "default"
     model_name = (
         str(
             payload.get("model")
@@ -526,6 +672,11 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
         .lower()
         or infer_transcript_model(transcript_path)
     )
+
+    if is_swarm_wait_tool(tool_name):
+        return _to_gemini_cli_resp(
+            handle_swarm_wait(tool_input, last_input, transcript_path, cfg, conv_id=conv_id)
+        )
 
     if is_swarm_control_tool(tool_name):
         exp = explain_swarm_route(
@@ -559,10 +710,20 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
         if target and "Path" not in edit_args:
             edit_args["Path"] = target
         return _to_gemini_cli_resp(
-            handle_edit(edit_args, model_name, conv_id, last_input, transcript_path, cfg)
+            handle_edit(edit_args, model_name, conv_id, last_input, transcript_path, cfg, cwd=cwd)
         )
 
     if tool_name in _GEMINI_CLI_SHELL_TOOLS:
+        tamper_deny = check_worker_control_plane_state_tamper(
+            tool_input,
+            last_input,
+            transcript_path,
+            cfg,
+            tool_name=tool_name,
+            cwd=cwd,
+        )
+        if tamper_deny is not None:
+            return _to_gemini_cli_resp(tamper_deny)
         horizon_deny = check_worker_context_horizon(
             tool_input,
             last_input,
@@ -581,17 +742,36 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
         )
         if pola_deny is not None:
             return _to_gemini_cli_resp(pola_deny)
-        return _to_gemini_cli_resp(
-            handle_read_or_executor_op(
-                tool_input,
-                model_name,
-                conv_id,
-                last_input,
-                transcript_path,
-                cfg,
-                tool_name="run_command",
-            )
+        test_lock_deny = check_worker_test_lock(
+            tool_input,
+            last_input,
+            transcript_path,
+            cfg,
+            tool_name=tool_name,
         )
+        if test_lock_deny is not None:
+            return _to_gemini_cli_resp(test_lock_deny)
+        op_res = handle_read_or_executor_op(
+            tool_input,
+            model_name,
+            conv_id,
+            last_input,
+            transcript_path,
+            cfg,
+            tool_name=tool_name,
+            cwd=cwd,
+        )
+        if op_res.get("decision") == "deny":
+            return _to_gemini_cli_resp(op_res)
+        pre_advisory = check_shell_pre_verbose_advisory(tool_input, cfg)
+        if pre_advisory:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "BeforeTool",
+                    "additionalContext": pre_advisory,
+                }
+            }
+        return {}
 
     if tool_name in _GEMINI_CLI_READ_TOOLS:
         target = str(
@@ -624,6 +804,7 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
                 transcript_path,
                 cfg,
                 tool_name=mapped_read,
+                cwd=cwd,
             )
         )
 

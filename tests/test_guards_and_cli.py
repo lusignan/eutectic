@@ -1113,7 +1113,10 @@ class TestGuardsAndCli(RouterTestBase):
         for ev in ("PreToolUse", "PostToolUse"):
             entry = hook_spec[ev][0]
             self.assertIn("matcher", entry)
-            self.assertEqual(entry["hooks"][0]["command"], "python3 ./hooks/eutectic_hook.py")
+            cmd_str = entry["hooks"][0]["command"]
+            self.assertNotIn("python3 ./hooks/", cmd_str)
+            self.assertIn("PLUGIN_ROOT", cmd_str)
+            self.assertIn("eutectic_hook.py", cmd_str)
             self.assertEqual(entry["hooks"][0]["timeout"], 10)
 
         ws_example = REPO_ROOT / "examples" / "workspace-eutectic.example.json"

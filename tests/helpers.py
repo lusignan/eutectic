@@ -127,6 +127,8 @@ class RouterTestBase(unittest.TestCase):
         self.edit_state_path = self.tmp_dir / "edit_state.json"
         self.prose_rounds_path = self.tmp_dir / "prose_audit_rounds.json"
         self.roster_state_path = self.tmp_dir / "worker_roster.json"
+        self.state_hmac_key_path = self.tmp_dir / "state_hmac.key"
+        self.cache_dir = self.tmp_dir / "cache"
         self.brain_dir = self.tmp_dir / "brain"
         self.brain_dir.mkdir(parents=True, exist_ok=True)
         self.transcript_path = self.brain_dir / "conv1" / ".system_generated" / "logs" / "transcript.jsonl"
@@ -136,22 +138,31 @@ class RouterTestBase(unittest.TestCase):
         self._env_patcher = mock.patch.dict(
             os.environ,
             {
+                "EUTECTIC_CACHE_DIR": str(self.cache_dir),
                 "EUTECTIC_QUOTA_CACHE_PATH": str(self.cache_path),
                 "EUTECTIC_EDIT_STATE_PATH": str(self.edit_state_path),
                 "EUTECTIC_PROSE_STATE_PATH": str(self.prose_rounds_path),
                 "EUTECTIC_ROSTER_STATE_PATH": str(self.roster_state_path),
+                "EUTECTIC_STATE_HMAC_KEY_PATH": str(self.state_hmac_key_path),
                 "EUTECTIC_BRAIN_DIR": str(self.brain_dir),
                 "EUTECTIC_CLAUDE_QUOTA": "0.55",
                 "EUTECTIC_GEMINI_QUOTA": "0.93",
                 "EUTECTIC_GEMINI_RESET_TS": "",
                 "EUTECTIC_GPT_QUOTA": "",
+                "EUTECTIC_OPUS_QUOTA": "",
+                "EUTECTIC_PRESET": "",
+                "EUTECTIC_TRACE_HOOKS": "",
+                "EUTECTIC_HEALTH_LOG_PATH": "",
                 "EUTECTIC_DISABLE_GLOBAL_CONFIG": "1",
                 "EUTECTIC_CONFIG_PATH": "",
                 "EUTECTIC_SUITE_ROOTS": "",
+                "MODEL_ROUTER_CACHE_DIR": "",
+                "MODEL_ROUTER_PRESET": "",
                 "MODEL_ROUTER_QUOTA_CACHE_PATH": "",
                 "MODEL_ROUTER_EDIT_STATE_PATH": "",
                 "MODEL_ROUTER_PROSE_STATE_PATH": "",
                 "MODEL_ROUTER_ROSTER_STATE_PATH": "",
+                "MODEL_ROUTER_STATE_HMAC_KEY_PATH": "",
                 "MODEL_ROUTER_BRAIN_DIR": "",
                 "MODEL_ROUTER_CLAUDE_QUOTA": "",
                 "MODEL_ROUTER_GEMINI_QUOTA": "",
@@ -160,10 +171,12 @@ class RouterTestBase(unittest.TestCase):
                 "MODEL_ROUTER_DISABLE_GLOBAL_CONFIG": "",
                 "MODEL_ROUTER_CONFIG_PATH": "",
                 "MODEL_ROUTER_SUITE_ROOTS": "",
+                "AGY_ROUTER_CACHE_DIR": "",
                 "AGY_ROUTER_QUOTA_CACHE_PATH": "",
                 "AGY_ROUTER_EDIT_STATE_PATH": "",
                 "AGY_ROUTER_PROSE_STATE_PATH": "",
                 "AGY_ROUTER_ROSTER_STATE_PATH": "",
+                "AGY_ROUTER_STATE_HMAC_KEY_PATH": "",
                 "AGY_ROUTER_BRAIN_DIR": "",
                 "AGY_ROUTER_CLAUDE_QUOTA": "",
                 "AGY_ROUTER_GEMINI_QUOTA": "",
