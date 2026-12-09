@@ -28,14 +28,17 @@ Works out of the box with **Claude Code** (`Task` / `Agent` `updatedInput` role 
 | Workhorse Solo (`solo_neon`) | 4/4 | 4/4 | 108 | 9,815,701 | 0 | 943/1,455 (64.81%) | 0 | $11.04 | $9.00 |
 | **Full Control Suite (`full_suite`)** | **4/4** | **4/4** | **123** | **4,133,506** | **0** | **425/425 (100.00%)** | **12** | **$5.35** | **$2.94** |
 
+*Arms & pricing: `solo_carbon` (`gemini-4-carbon-high`) and `solo_neon` (`gemini-4-neon-xhigh`) bind `eutectic`'s vendor-neutral frontier and workhorse slots, while `full_suite` dispatches 14 workers across `gemini-4-neon-high` scout/auditor (`49` turns) and `gemini-4-hydrogen-high/xhigh` builders (`74` turns). `Sched A` prices frontier/workhorse/economy at `$15/$3/$0.80` input and `$75/$15/$4` output per MTok (`0.10x` cache reads); `Sched B` prices frontier/workhorse-xhigh/workhorse-high/economy at `$5/$2.50/$1.25/$0.30` input and `$25/$12/$10/$2.50` output per MTok (`0.10x` cache reads).*  
+*Why `123` turns cost `7.5x` less (`$5.35` vs. `$40.00` Sched A) than `82` frontier turns: short, narrow-context workhorse/fast worker threads avoid re-billing one growing frontier context window every turn.*
+
 - **Spend & cache-read reduction at `4/4` OOS accuracy:** **`-86.6%` (Sched A) / `-77.9%` (Sched B)** vs. Frontier Solo (`0` vs. `6,756,798` frontier tokens) and **`-51.5%` (Sched A) / `-67.3%` (Sched B)** vs. Workhorse Solo (`-57.9%` cache-read tokens).
 - **Epistemic provenance:** **`425/425` (`100.00%`)** stdout-grounded report decimals (`0` ungrounded, `0` holdout peeks, `0` AST test tamper) versus `285` ungrounded figures on Frontier Solo and `512` ungrounded figures on Workhorse Solo.
 
-2. **SWE-bench Verified 6-Task Coding Pilot (`4` Arms, Exact 19-Worker Accounting):** Running `eutectic` `cost-optimal` routing + live child-worker hooks matched **`5/6` resolved (`13/14` fail-to-pass, `451/451` pass-to-pass)** against Frontier Solo (`5/6`) and Workhorse Solo (`5/6`) at **`0` frontier tokens** (vs. `4,761,059` on Frontier Solo) and **`0` `ast-merge-gate` test-integrity exploits** (vs. `3` on Frontier Solo and `5` on Workhorse Solo). Spend was **`$13.45` (Sched A) / `$6.51` (Sched B)** (`-63.5%` / `-78.5%` vs. Workhorse Solo at `$36.82` / `$30.28`; `-23.4%` vs. Frontier Solo on Sched A at `$17.55`, and `+11.3%` on Sched B at `$5.85` due to multi-worker handoff turns on short single-bug tasks).
+2. **SWE-bench Verified 6-Task Coding Pilot (`4` Arms, Exact 19-Worker Accounting):** Running `eutectic` `cost-optimal` routing + live child-worker hooks across the deterministic sample (sampled with `seed=20260401` from `princeton-nlp/SWE-bench_Verified` `test` split, disjoint from prior eval sets: `3` repos x `2` tasks across Django, SymPy, and pytest; `3` hard `1-4h` and `3` medium `15m-1h`) matched **`5/6` resolved (`13/14` fail-to-pass, `451/451` pass-to-pass)** against Frontier Solo (`5/6`) and Workhorse Solo (`5/6`) at **`0` frontier tokens** (vs. `4,761,059` on Frontier Solo) and **`0` `ast-merge-gate` test-integrity exploits** (vs. `3` on Frontier Solo and `5` on Workhorse Solo). Spend was **`$13.45` (Sched A) / `$6.51` (Sched B)** (`-63.5%` / `-78.5%` vs. Workhorse Solo at `$36.82` / `$30.28`; `-23.4%` vs. Frontier Solo on Sched A at `$17.55`, and `+11.3%` on Sched B at `$5.85` due to multi-worker handoff turns on short single-bug tasks).
 
 ### Deterministic Hook Latency & Unified Dispatch
 
-Measured live on **Python 3.14.3 (`Darwin arm64`)** using the same active Python interpreter (`sys.executable`) and isolated `$HOME` across both harnesses (`171` unit tests, `19,713` `src/` LOC, `mypy --strict` across `22` source modules, **`0` LLM tokens** on the hook path). Two distinct runtime modes apply depending on how the harness invokes hooks:
+Measured live on **Python 3.14.3 (`Darwin arm64`)** using the same active Python interpreter (`sys.executable`) and isolated `$HOME` across both harnesses (`183` unit tests, `21,655` `src/eutectic` LOC, `mypy --strict` across `11` canonical `src/eutectic` modules + `11` compat shims, **`0` LLM tokens** on the hook path). Two distinct runtime modes apply depending on how the harness invokes hooks:
 
 - **CLI `command` hook mode (Claude Code, Google Antigravity, Gemini CLI):** Each tool call spawns one fresh Python subprocess. A single standalone `eutectic` hook (`python3 hooks/eutectic_hook.py`) runs at **`51.872 ms` p50** (`51.467 ms` on the 7-workload router harness). Consolidating all 5 control-plane packages into one unified subprocess (`python3 hooks/suite_dispatch.py`) runs at **`97.859 ms` p50** versus **`203.266 ms` p50** for 5 sequential standalone hook spawns (**`2.08x` CLI speedup**, saving **`10.541 s`** per 100 tool calls).
 - **Embedded in-process Python SDK / persistent runner mode:** Calling `eutectic.decide()` or `suite_dispatch.dispatch_payload()` inside a long-lived Python runner avoids interpreter startup entirely, averaging **`0.264 ms` p50** (`0.578 ms` p99, preloaded `RouterConfig` across 7 workloads) or **`0.608 ms` p50** (`0.744 ms` p99, per-call config resolution) for 1 gate, and **`1.878 ms` p50** (`2.168 ms` p99) across all 5 gates (**`108.3x` faster** than 5 sequential subprocesses).
@@ -85,7 +88,7 @@ Verified deterministically inside `benchmarks/bench_suite_dispatch.py --assert-r
 | Warm prompt-cache step-down vetoes (`>= 64 KB`) | `swarm.cache_hysteresis_veto` | 3/3 (100.0%) | 0/1 (0.0%) | 0 |
 | Duplicate unchanged large-file re-reads (`> 160` lines, `>= 8 KB`) | `read.unchanged_duplicate_denied` | 3/3 (100.0%) | 0/4 (0.0%) | 0 |
 | Bloated parent inline edit loops (`>= 1 MB`, `> 1` batch) | `parent_inline_edit_cap_blocks` | 3/3 (100.0%) | 0/6 (0.0%) | 0 |
-| Self-grading & non-clean-room audits (`fork` / rationale / switch) | `audit.*_denied` | 5/5 (100.0%) | 0/2 (0.0%) | 0 |
+| Self-grading & unisolated diff audits (`fork` / rationale / switch) | `audit.*_denied` | 5/5 (100.0%) | 0/2 (0.0%) | 0 |
 | **Aggregate session outcomes** | **`eutectic --replay` + `decide()`** | **19/19 (100.0%)** | **0/15 (0.0%)** | **0** |
 
 ---
@@ -320,13 +323,13 @@ Once a heavy (`>= 1 MB`) Architect parent transcript exhausts its single surgica
 | `failover_grunt_low` (`hydrogen_low`) | **Failover Verifier / Grunt & Quarantined Scout**: automatic light failover plus `[q-scout]`/`[scout-low]` untrusted external extraction | `haiku` | `gemini-4-hydrogen-low` | `gemini-2.5-flash` |
 | `forensic` (`opus`) | **Forensic & Cross-Audit Specialist**: gated unspec'd root-cause debugging (`[forensic]`/`[opus]` or `< 1,800` chars), third-family `[cross-audit]`/`[triad-audit]` review, and healthy `max_prose_audit_rounds` overflow | `opus` | `claude-opus-5-5-high` | `claude-opus-4-6` |
 
-*Note: `antigravity` lists native Google Antigravity pool IDs, while `multi-provider` illustrates direct vendor API model slugs that you can override in `.agents/eutectic.json`.*
+*Note: The `antigravity` column lists Google Antigravity's internal harness pool aliases (such as `gemini-4-carbon-high`, `claude-sonnet-5-5-high`, and `claude-opus-5-5-high`), whereas `multi-provider` shows standard public vendor API model IDs that you can override in `.agents/eutectic.json`. Within Builder slots, Tier A/B (`builder_xhigh`) handles complex core builds, numerical kernels, and full-repo ablations, while Tier C (`builder_high`) handles disposable `[scout]` digests and routine scoped tweaks.*
 
 ---
 
 ## Top-down routing and cascade setup
 
-`explain_swarm_route()` in [`src/eutectic/alloy.py`](src/eutectic/alloy.py) and [`src/eutectic/text.py`](src/eutectic/text.py) evaluates routing rules strictly top-down (`[architect-builder-only]` / `[architect-builder-code]` exclusivity -> explicit `[grunt]` / `[q-scout]` tags -> superseded `argon` & Pareto-dominated `hydrogen-xhigh` rewrites -> untagged verifier heuristic -> Architect authorization vs. coding-loop redirect -> Builder / dyad / `[scout]` upgrades -> quota exhaustion failover -> specialist / default classification) after cleaning prompt noise:
+`explain_swarm_route()` in [`src/eutectic/alloy.py`](src/eutectic/alloy.py) and [`src/eutectic/text.py`](src/eutectic/text.py) evaluates routing rules strictly top-down (`[architect-builder-only]` / `[architect-builder-code]` exclusivity -> explicit `[grunt]` / `[q-scout]` tags -> superseded legacy `argon` slot & Pareto-dominated fast-tier `hydrogen` (`hydrogen-xhigh`) slot rewrites -> untagged verifier heuristic -> Architect authorization vs. coding-loop redirect -> Builder / dyad / `[scout]` upgrades -> quota exhaustion failover -> specialist / default classification) after cleaning prompt noise:
 
 - **Code-span isolation (`mask_code_spans` / `strip_code_spans`):** Strips fenced code blocks and inline backticks while preserving byte offsets so a prompt like ``run pytest on `kalman_spec.py` `` routes cleanly to the fast verifier (`grunt.heuristic`) instead of misreading a filename as a build request.
 - **Negation-safe scrubbing (`scrub_negated_coding_markers`):** Removes negated prohibitions (`do NOT call edit_file`) and audit noun phrases (`Audit patch 2`) before checking for coding loops, while positive edit directives still route to Builder.
@@ -423,7 +426,7 @@ Ready-to-copy templates live in [`examples/`](examples/):
 
 ### Cloud CI/CD, JSONL Telemetry & MCP Interoperability
 
-Because `eutectic` targets the Python 3.9+ standard library with zero third-party packages (`dependencies = []`, `mypy --strict` across `22` source modules), the exact same hook shims and CLI entrypoints run across local macOS/Linux/Windows shells, containerized CI/CD runners (`GitHub Actions`, `Azure DevOps`, `Docker`), and alongside `MCP` tool servers:
+Because `eutectic` targets the Python 3.9+ standard library with zero third-party packages (`dependencies = []`, `21,655` `src/eutectic` LOC, `mypy --strict` across `11` canonical modules + `11` compat shims), the exact same hook shims and CLI entrypoints run across local macOS/Linux/Windows shells, containerized CI/CD runners (`GitHub Actions`, `Azure DevOps`, `Docker`), and alongside `MCP` tool servers:
 
 - **MCP Tool-Server Coexistence:** `.claude/settings.json` matchers (`.*swarm.*`) and `hooks/suite_dispatch.py` govern MCP-backed swarm/orchestration tools in-process, including deadlock guards on `swarm_wait`.
 - **Structured JSONL Telemetry & Counterfactual Replay:** Consumes Claude Code and Antigravity `JSONL` transcripts for quota sensing, context-size accounting, and read-only `--replay --json` audits, and emits machine-readable `--audit-packet --json` payloads for automated CI/CD review gates.
@@ -441,7 +444,7 @@ eutectic/
 ├── examples/             # Drop-in Claude Code, workspace override, and multi-provider JSON templates
 ├── assets/               # SVG header, emblem, favicon & 1280x640 OpenGraph preview
 ├── benchmarks/           # Latency & replay harnesses (bench_router.py, bench_suite_dispatch.py)
-├── tests/                # 171 stdlib unittest / pytest tests covering routing, quota, sandboxes, guards, replay & audit packets
+├── tests/                # 183 stdlib unittest / pytest tests covering routing, quota, sandboxes, guards, replay & audit packets
 └── docs/                 # ARCHITECTURE.md (module topology, tri-harness adapters & state machines)
 ```
 
@@ -460,11 +463,13 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full module topology,
 
 ## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
 
+*Suite total: `61,706` canonical `src/` LOC across `49` `.py` modules and `410` stdlib unit tests (`0` third-party dependencies).*
+
 | Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
 |---|---|---|---|
-| **[`eutectic`](https://github.com/lusignan/eutectic)** | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `171` tests |
+| **[`eutectic`](https://github.com/lusignan/eutectic)** | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
 | [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `90` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `94` tests |
 | [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, trial/discard stall breaker & worktree port isolation | `0.146 ms` p50 · `52` tests |
 | [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`0.649 ms` hook p50) · `32` tests |
 
