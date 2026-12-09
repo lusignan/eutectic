@@ -852,7 +852,9 @@ def dispatch_payload(
             guards_mod = importlib.import_module("eutectic.guards")
             cache_cm = getattr(guards_mod, "dispatch_transcript_cache", None)
             if callable(cache_cm):
-                return cache_cm()
+                cm = cache_cm()
+                if isinstance(cm, contextlib.AbstractContextManager):
+                    return cm
         except Exception:
             pass
         return contextlib.nullcontext()
