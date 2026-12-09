@@ -20,6 +20,7 @@ import time
 import urllib.parse
 from collections import deque
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -52,6 +53,7 @@ from .text import (
     SCHEDULE_OVERRIDE_FLAGS,
     TEST_EDIT_OVERRIDE_FLAGS,
     TEST_LOCK_TAGS,
+    UNMENTIONED_POST_OVERRIDE_FLAGS,
     WORKER_EDIT_OVERRIDE_FLAGS,
     extract_turn_flags,
     strip_code_spans,
@@ -254,6 +256,26 @@ _TRUNCATED_STEP_OUTPUT_RE = re.compile(
 _WINDOWS_URI_DRIVE_RE = re.compile(r"^/[A-Za-z]:[\\/]")
 _SWARM_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]*)", re.IGNORECASE)
 _SWARM_BOARD_NOTIFY_RE = re.compile(r"\[swarm\]\s+new\s+board\s+message\s+#(\d+)\b", re.IGNORECASE)
+_SWARM_BOARD_CURSOR_RE = re.compile(
+    r"\[board\]\s+the\s+latest\s+message\s+is\s+#(\d+)\s*\(\s*you\s+have\s+read\s+up\s+to\s+#(\d+)\s*\)",
+    re.IGNORECASE,
+)
+_SWARM_ASSIGNMENT_SEQ_RE = re.compile(
+    r"your\s+assignment\s*\(\s*recorded\s+on\s+the\s+board\s+as\s+#(\d+)\b",
+    re.IGNORECASE,
+)
+_SWARM_ADD_BRIEF_SEQ_RE = re.compile(
+    r"\bthe\s+briefs?\s+(?:is|are)\s+on\s+the\s+board\s+as\s+#(\d+)(?:\s*(?:\.\.|-|to)\s*#?(\d+))?",
+    re.IGNORECASE,
+)
+_POST_MESSAGE_TEXT_SEQ_RE = re.compile(
+    r"\bposted\s+(?:message\s+)?(?:as\s+)?#(\d+)\b",
+    re.IGNORECASE,
+)
+_READ_BOARD_NEXT_SINCE_RE = re.compile(
+    r"read\s+on\s+with\s+since\s*=\s*(\d+)",
+    re.IGNORECASE,
+)
 _INLINE_PATH_LITERAL_RE = re.compile(r"""['"]([^'"\n]{2,260})['"]""")
 
 _SHELL_PREFIX_KEYWORDS: frozenset[str] = frozenset({
@@ -2676,9 +2698,14 @@ def _extract_cmd_from_args(raw_args: Any) -> str:
     return ""
 
 
-def _is_post_message_tool(name: str) -> bool:
+def is_post_message_tool(name: str) -> bool:
+    """Return True for post_message tool calls across Antigravity, Claude Code MCP, and Gemini CLI."""
     low = name.strip().lower()
     return low == "post_message" or low.endswith(("__post_message", "/post_message", ".post_message"))
+
+
+def _is_post_message_tool(name: str) -> bool:
+    return is_post_message_tool(name)
 
 
 def is_swarm_wait_tool(name: str) -> bool:
@@ -5322,13 +5349,453 @@ def _is_read_board_tool(tname: str) -> bool:
     return low == "read_board" or low.endswith(("__read_board", "/read_board", ".read_board"))
 
 
+def _parse_nonneg_int_arg(val: Any) -> int | None:
+    """Parse a non-negative integer argument from an int or numeric string (ignoring booleans)."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _extract_own_board_seq(tname: str, result_text: str) -> int | None:
+    """Extract board sequence number from caller's own completed swarm(add) or post_message output."""
+    best = _extract_seq_from_result(result_text) or 0
+    if _is_swarm_tool_name(tname):
+        for match in _SWARM_ADD_BRIEF_SEQ_RE.finditer(result_text):
+            s1 = _parse_positive_seq(match.group(1))
+            if s1 is not None and s1 > best:
+                best = s1
+            s2 = _parse_positive_seq(match.group(2)) if match.group(2) else None
+            if s2 is not None and s2 > best:
+                best = s2
+    elif is_post_message_tool(tname):
+        for match in _POST_MESSAGE_TEXT_SEQ_RE.finditer(result_text):
+            s1 = _parse_positive_seq(match.group(1))
+            if s1 is not None and s1 > best:
+                best = s1
+    return best if best > 0 else None
+
+
+@dataclass
+class _BoardCursorState:
+    """Monotonic swarm message-board read cursor reconstructed across harnesses."""
+
+    board_head: int = 0
+    max_read_seq: int = 0
+    paginated_next_since: int | None = None
+
+    def ingest_notice_text(self, text: str, *, is_worker_assignment: bool = False) -> None:
+        """Update board cursor from [board], [swarm], or initial worker assignment notices."""
+        if not text:
+            return
+        cleaned = strip_code_spans(text)
+        for match in _SWARM_BOARD_CURSOR_RE.finditer(cleaned):
+            head_val = _parse_positive_seq(match.group(1))
+            read_val = _parse_nonneg_int_arg(match.group(2))
+            if head_val is not None and head_val > self.board_head:
+                self.board_head = head_val
+            if read_val is not None and read_val > self.max_read_seq:
+                self.max_read_seq = read_val
+        for match in _SWARM_BOARD_NOTIFY_RE.finditer(cleaned):
+            head_val = _parse_positive_seq(match.group(1))
+            if head_val is not None and head_val > self.board_head:
+                self.board_head = head_val
+        if is_worker_assignment:
+            for match in _SWARM_ASSIGNMENT_SEQ_RE.finditer(cleaned):
+                assign_seq = _parse_positive_seq(match.group(1))
+                if assign_seq is not None:
+                    if assign_seq > self.board_head:
+                        self.board_head = assign_seq
+                    if assign_seq > self.max_read_seq:
+                        self.max_read_seq = assign_seq
+
+    def apply_read_board_result(self, call_args: dict[str, Any], result_text: str) -> None:
+        """Update board_head, max_read_seq, and pagination state from completed read_board output."""
+        raw_seqs_arg = call_args.get("seqs")
+        is_targeted_seqs = isinstance(raw_seqs_arg, list) and len(raw_seqs_arg) > 0
+        is_status_call = bool(call_args.get("status"))
+        req_since = _parse_nonneg_int_arg(call_args.get("since"))
+
+        for res_obj in _extract_json_objects_from_text(result_text):
+            messages = res_obj.get("messages")
+            head = _parse_positive_seq(res_obj.get("head"))
+            if not isinstance(messages, list):
+                if is_status_call or head is None:
+                    continue
+                if head > self.board_head:
+                    self.board_head = head
+                continue
+
+            returned_seqs: list[int] = []
+            for msg_obj in messages:
+                if isinstance(msg_obj, dict):
+                    m_seq = _parse_positive_seq(msg_obj.get("seq"))
+                    if m_seq is not None:
+                        returned_seqs.append(m_seq)
+            max_ret = max(returned_seqs) if returned_seqs else 0
+
+            if head is not None and head > self.board_head:
+                self.board_head = head
+            if max_ret > self.board_head:
+                self.board_head = max_ret
+
+            if is_targeted_seqs:
+                continue
+
+            note = str(res_obj.get("note") or "")
+            m_next = _READ_BOARD_NEXT_SINCE_RE.search(note)
+            note_paginated = (m_next is not None) or ("only the oldest " in note.lower())
+            seq_paginated = bool(returned_seqs and head is not None and max_ret < head)
+            is_paginated = note_paginated or seq_paginated
+
+            if m_next is not None:
+                next_val = _parse_nonneg_int_arg(m_next.group(1))
+                if next_val is not None:
+                    self.paginated_next_since = next_val
+            elif is_paginated and max_ret > 0:
+                self.paginated_next_since = max_ret
+
+            if returned_seqs:
+                if max_ret > self.max_read_seq:
+                    self.max_read_seq = max_ret
+                if not is_paginated and (head is None or self.max_read_seq >= head):
+                    self.paginated_next_since = None
+            elif (
+                not is_paginated
+                and req_since is not None
+                and (head is None or head <= req_since)
+            ):
+                target_read = max(head or 0, req_since)
+                if target_read > self.max_read_seq:
+                    self.max_read_seq = target_read
+                if head is None or self.max_read_seq >= head:
+                    self.paginated_next_since = None
+
+    def apply_own_post_seq(
+        self,
+        own_seq: int | None,
+        *,
+        fallback_increment: bool = False,
+    ) -> int:
+        """Advance board_head (and max_read_seq when no unread gap exists) for caller's own post/add."""
+        prev_head = self.board_head
+        if own_seq is not None and own_seq > 0:
+            if own_seq > self.board_head:
+                self.board_head = own_seq
+            if (
+                prev_head == 0
+                or self.max_read_seq >= prev_head
+                or own_seq == self.max_read_seq + 1
+            ):
+                if own_seq > self.max_read_seq:
+                    self.max_read_seq = own_seq
+                if self.max_read_seq >= self.board_head:
+                    self.paginated_next_since = None
+            return own_seq
+        if fallback_increment and prev_head > 0:
+            eff_seq = prev_head + 1
+            self.board_head = eff_seq
+            if self.max_read_seq >= prev_head:
+                self.max_read_seq = eff_seq
+                self.paginated_next_since = None
+            return eff_seq
+        return 0
+
+    def is_wait_unread(self, requested_since: int | None) -> bool:
+        """Return True when unread board messages remain or requested_since skips past max_read_seq."""
+        if self.board_head <= 0:
+            return False
+        return self.max_read_seq < self.board_head or (
+            requested_since is not None and requested_since > self.max_read_seq
+        )
+
+
+def _extract_gemini_tool_calls(obj: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Extract (tool_call_id, tool_name, parsed_args) tuples from a Gemini CLI TOOL_CALL row."""
+    raw_calls = obj.get("tool_calls") or obj.get("toolCalls")
+    items: list[Any] = raw_calls if isinstance(raw_calls, list) else [obj]
+    out: list[tuple[str, str, dict[str, Any]]] = []
+    for tc in items:
+        if not isinstance(tc, dict):
+            continue
+        raw_fn = tc.get("function")
+        fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else tc
+        tname = str(fn.get("name") or tc.get("tool_name") or tc.get("name") or "").strip()
+        if not tname:
+            continue
+        if "args" in fn:
+            raw_a = fn.get("args")
+        elif "arguments" in fn:
+            raw_a = fn.get("arguments")
+        elif "input" in fn:
+            raw_a = fn.get("input")
+        elif "args" in tc:
+            raw_a = tc.get("args")
+        elif "arguments" in tc:
+            raw_a = tc.get("arguments")
+        else:
+            raw_a = tc.get("input")
+        tid = str(tc.get("id") or tc.get("tool_call_id") or tc.get("call_id") or "").strip()
+        out.append((tid, tname, _parse_args_dict(raw_a) or {}))
+    return out
+
+
+def _worker_transcript_has_override(
+    transcript_path: str,
+    override_flags: frozenset[str],
+    *,
+    parsed_rows: list[dict[str, Any]] | None = None,
+    head_text: str = "",
+    worker_name: str = "",
+) -> bool:
+    """Return True when worker brief header or latest coordinator board/system directive grants override_flags."""
+    if not transcript_path:
+        return False
+    rows = parsed_rows
+    eff_head = head_text
+    if rows is None:
+        p = Path(transcript_path).expanduser()
+        full_p = p.with_name("transcript_full.jsonl")
+        target = full_p if full_p.is_file() else p
+        if not target.is_file():
+            return False
+        _, fork_byte_offset, fork_line = _find_forked_worker_assignment_boundary(
+            target,
+            allow_worker_to_worker=True,
+            max_scan_bytes=None,
+        )
+        eff_head = (
+            fork_line[:_WORKER_HEADER_SCAN_BYTES]
+            if fork_line
+            else _read_worker_header_text(transcript_path)
+        )
+        rows = []
+        try:
+            with target.open("rb") as fh:
+                if fork_byte_offset > 0:
+                    fh.seek(fork_byte_offset)
+                for raw_line in fh:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        rows.append(obj)
+        except OSError:
+            return False
+
+    if not eff_head:
+        eff_head = _read_worker_header_text(transcript_path)
+    header_tags, _ = _extract_header_role_tags(eff_head)
+    eff_worker = worker_name or _extract_worker_name_from_header(eff_head)
+    worker_conv_id = _transcript_conv_id(transcript_path)
+
+    latest_override = bool(header_tags & override_flags)
+    saw_turn = False
+    pending_ag_calls: list[str] = []
+    pending_ag_idx = 0
+    pending_gem_calls: deque[tuple[str, str]] = deque()
+    cc_tool_names: dict[str, str] = {}
+    seen_coord_seqs: set[int] = set()
+
+    for obj in rows:
+        row_type = str(obj.get("type") or "").strip()
+        row_type_up = row_type.upper()
+        raw_msg = obj.get("message")
+        msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else obj
+        role = str(msg.get("role") or "").strip().lower()
+
+        if row_type_up == "PLANNER_RESPONSE":
+            saw_turn = True
+            pending_ag_calls = [tn for tn, _ in _extract_row_tool_calls(obj)]
+            pending_ag_idx = 0
+            continue
+        if row_type_up == "TOOL_CALL":
+            saw_turn = True
+            for tid, tn, _ in _extract_gemini_tool_calls(obj):
+                pending_gem_calls.append((tid, tn))
+            continue
+        if role == "assistant" or row_type == "assistant":
+            saw_turn = True
+            _record_cc_tool_use_names(msg, cc_tool_names)
+            continue
+        if row_type_up == "CHECKPOINT":
+            pending_ag_calls = []
+            pending_ag_idx = 0
+            latest_override = False
+            continue
+        if row_type_up == "GENERIC":
+            paired_tool = (
+                pending_ag_calls[pending_ag_idx]
+                if pending_ag_idx < len(pending_ag_calls)
+                else ""
+            )
+            pending_ag_idx += 1
+            if (
+                _is_read_board_tool(paired_tool)
+                and str(obj.get("status") or "").strip().upper() != "ERROR"
+            ):
+                res_txt = _expand_truncated_tool_output(_flatten_content_text(obj.get("content")))
+                board_ov = _extract_coordinator_board_override(
+                    res_txt,
+                    override_flags,
+                    seen_coord_seqs,
+                    worker_name=eff_worker,
+                )
+                if board_ov is not None:
+                    latest_override = board_ov
+            continue
+        if row_type_up in ("TOOL_RESULT", "TOOL_OUTPUT"):
+            step_tid = str(
+                obj.get("tool_call_id") or obj.get("tool_use_id") or obj.get("call_id") or ""
+            ).strip()
+            matched_tn = ""
+            if step_tid:
+                for idx, (pt_id, pt_name) in enumerate(pending_gem_calls):
+                    if pt_id == step_tid:
+                        del pending_gem_calls[idx]
+                        matched_tn = pt_name
+                        break
+            if not matched_tn and pending_gem_calls and not step_tid:
+                _, matched_tn = pending_gem_calls.popleft()
+            if (
+                _is_read_board_tool(matched_tn)
+                and not bool(obj.get("is_error"))
+                and str(obj.get("status") or "").strip().upper() != "ERROR"
+            ):
+                raw_out = (
+                    obj.get("content")
+                    if "content" in obj
+                    else (obj.get("output") if "output" in obj else obj.get("result"))
+                )
+                res_txt = _expand_truncated_tool_output(_flatten_content_text(raw_out))
+                board_ov = _extract_coordinator_board_override(
+                    res_txt,
+                    override_flags,
+                    seen_coord_seqs,
+                    worker_name=eff_worker,
+                )
+                if board_ov is not None:
+                    latest_override = board_ov
+            continue
+        if role == "user" or row_type == "user":
+            pending_ag_calls = []
+            pending_ag_idx = 0
+            content = msg.get("content")
+            if isinstance(content, str):
+                u_ov = _extract_system_message_override(
+                    content,
+                    override_flags,
+                    is_initial_turn=not saw_turn,
+                    worker_name=eff_worker,
+                    worker_conv_id=worker_conv_id,
+                )
+                if u_ov is not None:
+                    latest_override = u_ov
+            elif isinstance(content, list):
+                has_tr = any(
+                    isinstance(blk, dict)
+                    and str(blk.get("type") or "").strip().lower() == "tool_result"
+                    for blk in content
+                )
+                if has_tr:
+                    b_ov = _extract_cc_read_board_override(
+                        content,
+                        cc_tool_names,
+                        override_flags,
+                        seen_coord_seqs,
+                        worker_name=eff_worker,
+                    )
+                    if b_ov is not None:
+                        latest_override = b_ov
+                else:
+                    joined = "\n".join(
+                        str(blk.get("text") or "")
+                        for blk in content
+                        if isinstance(blk, dict)
+                        and str(blk.get("type") or "").strip().lower() == "text"
+                    )
+                    if joined:
+                        u_ov = _extract_system_message_override(
+                            joined,
+                            override_flags,
+                            is_initial_turn=not saw_turn,
+                            worker_name=eff_worker,
+                            worker_conv_id=worker_conv_id,
+                        )
+                        if u_ov is not None:
+                            latest_override = u_ov
+            continue
+        if row_type_up in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            pending_ag_calls = []
+            pending_ag_idx = 0
+            sys_txt = _flatten_content_text(obj.get("content"))
+            s_ov = _extract_system_message_override(
+                sys_txt,
+                override_flags,
+                is_initial_turn=not saw_turn,
+                worker_name=eff_worker,
+                worker_conv_id=worker_conv_id,
+            )
+            if s_ov is not None:
+                latest_override = s_ov
+    return latest_override
+
+
+def handle_post_message(
+    args: dict[str, Any],
+    last_input: str = "",
+    transcript_path: str = "",
+    cfg: RouterConfig | None = None,
+    *,
+    cwd: str = "",
+) -> dict[str, Any]:
+    """Require swarm worker post_message calls to contain at least one unbackticked @mention."""
+    del cfg
+    override_flags = BYPASS_TURN_FLAGS | UNMENTIONED_POST_OVERRIDE_FLAGS
+    if extract_turn_flags(last_input) & override_flags:
+        return ALLOW
+
+    raw_text = str(args.get("text") or args.get("message") or args.get("content") or "")
+    if _SWARM_MENTION_RE.search(strip_code_spans(raw_text)):
+        return ALLOW
+
+    if not is_swarm_or_kernel_transcript(transcript_path, cwd=cwd):
+        return ALLOW
+
+    if transcript_path and _worker_transcript_has_override(transcript_path, override_flags):
+        return ALLOW
+
+    return {
+        "decision": "deny",
+        "reason": (
+            "Eutectic [swarm.post_missing_mention_denied]: swarm worker post_message must "
+            "include at least one unbackticked @mention (e.g. @coordinator, @all, or @<peer>) "
+            "so sleeping swarm members wake up. Mentions inside backticks or fenced code blocks "
+            "do not trigger wakeups. Add an explicit @mention (or pass [allow-unmentioned-post])."
+        ),
+    }
+
+
 def _reconstruct_swarm_state(
     parsed_rows: list[dict[str, Any]],
     has_generic_rows: bool,
     *,
     initial_member_states: dict[str, str] | None = None,
-) -> tuple[dict[str, str], bool]:
-    """Reconstruct non-coordinator member states and detect same-turn swarm(add)+swarm_wait."""
+    is_worker: bool = False,
+    worker_name: str = "",
+    worker_conv_id: str = "",
+    started_mid_transcript: bool = False,
+) -> tuple[dict[str, str], bool, _BoardCursorState, bool]:
+    """Reconstruct member states, same-turn add, board read cursor, and unanswered worker assignment."""
     member_states: dict[str, str] = dict(initial_member_states) if initial_member_states else {}
     seeded_names: set[str] = set(member_states.keys())
     confirmed_in_transcript: set[str] = set()
@@ -5338,10 +5805,85 @@ def _reconstruct_swarm_state(
     known_board_head = 0
     same_turn_add = False
 
+    board_cursor = _BoardCursorState()
+    norm_worker = worker_name.strip().lower()
+    norm_conv = worker_conv_id.strip().lower()
+    unanswered_assignment = False
+    saw_worker_turn = False
+    last_worker_action_seq = 0
+    seen_worker_assign_seqs: set[int] = set()
+    pending_gemini_calls: deque[tuple[str, str, dict[str, Any]]] = deque()
+
     def _note_head(seq: int | None) -> None:
         nonlocal known_board_head
         if seq is not None and seq > known_board_head:
             known_board_head = seq
+
+    def _mention_targets_worker(text: str) -> bool:
+        if not text:
+            return False
+        cleaned = strip_code_spans(text)
+        for match in _SWARM_MENTION_RE.finditer(cleaned):
+            target = match.group(1).strip().lower()
+            if target == "all":
+                return True
+            if norm_worker and (target == norm_worker or norm_worker.startswith(f"{target}-")):
+                return True
+        return False
+
+    def _inspect_system_assignment(raw_text: str, *, is_initial_turn: bool) -> None:
+        nonlocal unanswered_assignment
+        if not is_worker or not raw_text or not raw_text.strip():
+            return
+
+        def _eval_body(body: str, *, allow_system_sender: bool) -> None:
+            nonlocal unanswered_assignment
+            cleaned = _SYSTEM_WRAPPER_BOILERPLATE_RE.sub("", body).strip()
+            if not cleaned:
+                return
+            low_clean = cleaned.lstrip().lower()
+            if low_clean.startswith((*_NON_DIRECTIVE_NOTICE_PREFIXES, "[swarm]")):
+                return
+            if is_initial_turn and not started_mid_transcript:
+                if (
+                    any(marker in low_clean for marker in _TURN0_ASSIGNMENT_MARKERS)
+                    or _mention_targets_worker(cleaned)
+                ):
+                    unanswered_assignment = True
+                    for m_asg in _SWARM_ASSIGNMENT_SEQ_RE.finditer(strip_code_spans(cleaned)):
+                        aseq = _parse_positive_seq(m_asg.group(1))
+                        if aseq is not None:
+                            seen_worker_assign_seqs.add(aseq)
+                return
+            if allow_system_sender and _mention_targets_worker(cleaned):
+                unanswered_assignment = True
+
+        fenced_spans = [(m.start(), m.end()) for m in _FENCED_CODE_BLOCK_RE.finditer(raw_text)]
+        envelope_starts = [
+            m.start()
+            for m in _MESSAGE_ENVELOPE_START_RE.finditer(raw_text)
+            if not any(s <= m.start() < e for s, e in fenced_spans)
+        ]
+        if not envelope_starts:
+            _eval_body(raw_text, allow_system_sender=not is_initial_turn)
+            return
+
+        for idx, start in enumerate(envelope_starts):
+            end = envelope_starts[idx + 1] if idx + 1 < len(envelope_starts) else len(raw_text)
+            segment = raw_text[start:end]
+            close_idx = segment.lower().find("</system_message>")
+            if close_idx != -1:
+                segment = segment[:close_idx]
+            m_sender = _MESSAGE_ENVELOPE_SENDER_RE.match(segment)
+            sender = m_sender.group(1).strip().lower() if m_sender is not None else ""
+            m_content = _MESSAGE_ENVELOPE_CONTENT_PREFIX_RE.match(segment)
+            body = segment[m_content.end() :] if m_content is not None else segment
+            if sender and ((norm_worker and sender == norm_worker) or (norm_conv and sender == norm_conv)):
+                continue
+            if sender == "system":
+                _eval_body(body, allow_system_sender=False)
+            else:
+                _eval_body(body, allow_system_sender=True)
 
     def _wake_mentioned(
         raw_text: str,
@@ -5435,7 +5977,9 @@ def _reconstruct_swarm_state(
                 if stale_seed not in seen_in_status and stale_seed not in confirmed_in_transcript:
                     member_states.pop(stale_seed, None)
 
-    def _apply_board_payload(result_text: str) -> None:
+    def _apply_board_payload(call_args: dict[str, Any], result_text: str) -> None:
+        nonlocal unanswered_assignment, last_worker_action_seq
+        board_cursor.apply_read_board_result(call_args, result_text)
         for res_obj in _extract_json_objects_from_text(result_text):
             head = _parse_positive_seq(res_obj.get("head"))
             _note_head(head)
@@ -5459,6 +6003,20 @@ def _reconstruct_swarm_state(
                 if not agent:
                     continue
                 m_text = str(msg_obj.get("text") or "")
+                if is_worker:
+                    if norm_worker and agent == norm_worker:
+                        if msg_seq is not None and msg_seq > last_worker_action_seq:
+                            last_worker_action_seq = msg_seq
+                        unanswered_assignment = False
+                    elif _mention_targets_worker(m_text):
+                        if msg_seq is None:
+                            unanswered_assignment = True
+                        elif (
+                            msg_seq > last_worker_action_seq
+                            and msg_seq not in seen_worker_assign_seqs
+                        ):
+                            seen_worker_assign_seqs.add(msg_seq)
+                            unanswered_assignment = True
                 if agent == "coordinator":
                     if msg_seq is not None:
                         _wake_mentioned(m_text, msg_seq, only_if_in=done_in_this_call)
@@ -5486,7 +6044,7 @@ def _reconstruct_swarm_state(
         res_is_err: bool,
         res_text: str,
     ) -> None:
-        nonlocal known_board_head
+        nonlocal known_board_head, unanswered_assignment, last_worker_action_seq
         if _is_swarm_tool_name(tname):
             act = str(call_args.get("action") or "").strip().lower()
             if act == "status":
@@ -5494,7 +6052,10 @@ def _reconstruct_swarm_state(
                     _apply_status_payload(res_text)
             elif act == "add":
                 if not _is_swarm_tool_error(res_status, res_is_err, res_text):
-                    add_seq = _extract_seq_from_result(res_text)
+                    add_seq = _extract_own_board_seq(tname, res_text)
+                    eff_cursor_seq = board_cursor.apply_own_post_seq(
+                        add_seq, fallback_increment=False
+                    )
                     if add_seq is not None:
                         _note_head(add_seq)
                         eff_add_seq = add_seq
@@ -5508,6 +6069,10 @@ def _reconstruct_swarm_state(
                         member_states[spawned] = "working"
                         if eff_add_seq > member_last_active_seq.get(spawned, 0):
                             member_last_active_seq[spawned] = eff_add_seq
+                    if is_worker:
+                        unanswered_assignment = False
+                        if eff_cursor_seq > last_worker_action_seq:
+                            last_worker_action_seq = eff_cursor_seq
                 else:
                     for failed_name in _parse_swarm_spawn_names(call_args, res_text):
                         if failed_name in seeded_names and failed_name not in confirmed_in_transcript:
@@ -5517,9 +6082,12 @@ def _reconstruct_swarm_state(
                 if killed_name and killed_name != "coordinator":
                     confirmed_in_transcript.add(killed_name)
                     member_states[killed_name] = "killed"
-        elif _is_post_message_tool(tname):
+        elif is_post_message_tool(tname):
             if not _is_swarm_tool_error(res_status, res_is_err, res_text):
-                post_seq = _extract_seq_from_result(res_text)
+                post_seq = _extract_own_board_seq(tname, res_text)
+                eff_cursor_seq = board_cursor.apply_own_post_seq(
+                    post_seq, fallback_increment=True
+                )
                 if post_seq is not None:
                     _note_head(post_seq)
                     eff_post_seq = post_seq
@@ -5527,8 +6095,22 @@ def _reconstruct_swarm_state(
                     known_board_head += 1
                     eff_post_seq = known_board_head
                 _wake_mentioned(str(call_args.get("text") or ""), eff_post_seq)
+                if is_worker:
+                    unanswered_assignment = False
+                    if eff_cursor_seq > last_worker_action_seq:
+                        last_worker_action_seq = eff_cursor_seq
         elif _is_read_board_tool(tname) and not _is_swarm_tool_error(res_status, res_is_err, res_text):
-            _apply_board_payload(res_text)
+            _apply_board_payload(call_args, res_text)
+
+    def _batch_answers_worker(batch_calls: list[tuple[str, dict[str, Any]]]) -> bool:
+        for tn, ca in batch_calls:
+            if _is_swarm_tool_name(tn) and str(ca.get("action") or "").strip().lower() == "add":
+                return True
+            if is_post_message_tool(tn):
+                raw_txt = str(ca.get("text") or ca.get("message") or ca.get("content") or "")
+                if _SWARM_MENTION_RE.search(strip_code_spans(raw_txt)):
+                    return True
+        return False
 
     last_planner_idx = -1
     for idx, obj in enumerate(parsed_rows):
@@ -5536,7 +6118,7 @@ def _reconstruct_swarm_state(
         raw_msg = obj.get("message")
         msg = raw_msg if isinstance(raw_msg, dict) else obj
         role = str(msg.get("role") or "").strip().lower()
-        if rt == "PLANNER_RESPONSE" or role == "assistant" or rt == "ASSISTANT":
+        if rt in ("PLANNER_RESPONSE", "TOOL_CALL") or role == "assistant" or rt == "ASSISTANT":
             last_planner_idx = idx
 
     for row_idx, obj in enumerate(parsed_rows):
@@ -5548,11 +6130,28 @@ def _reconstruct_swarm_state(
 
         if row_type_up == "SYSTEM_MESSAGE":
             sys_txt = _flatten_content_text(obj.get("content"))
-            for notify_match in _SWARM_BOARD_NOTIFY_RE.finditer(sys_txt):
+            for notify_match in _SWARM_BOARD_NOTIFY_RE.finditer(strip_code_spans(sys_txt)):
                 _note_head(_parse_positive_seq(notify_match.group(1)))
+            board_cursor.ingest_notice_text(sys_txt, is_worker_assignment=is_worker)
+            _inspect_system_assignment(sys_txt, is_initial_turn=not saw_worker_turn)
+            continue
+
+        if row_type_up == "POST_MESSAGE":
+            pm_txt = _flatten_content_text(obj.get("content"))
+            pm_seq = _parse_positive_seq(obj.get("seq")) or _extract_own_board_seq(
+                "post_message", pm_txt
+            )
+            eff_pm = board_cursor.apply_own_post_seq(pm_seq, fallback_increment=True)
+            if pm_seq is not None:
+                _note_head(pm_seq)
+            if is_worker:
+                unanswered_assignment = False
+                if eff_pm > last_worker_action_seq:
+                    last_worker_action_seq = eff_pm
             continue
 
         if row_type_up == "PLANNER_RESPONSE":
+            saw_worker_turn = True
             calls = _extract_row_tool_calls(obj)
             if not calls:
                 continue
@@ -5577,6 +6176,8 @@ def _reconstruct_swarm_state(
             ):
                 same_turn_add = True
             if is_inflight:
+                if is_worker and row_idx == last_planner_idx and has_wait_in_batch and _batch_answers_worker(calls):
+                    unanswered_assignment = False
                 continue
             for call_idx, (tname, call_args) in enumerate(calls):
                 if call_idx < len(gen_rows):
@@ -5586,7 +6187,76 @@ def _reconstruct_swarm_state(
                     _apply_completed_call(tname, call_args, g_status, g_status == "ERROR", g_text)
                 elif not has_generic_rows:
                     _apply_completed_call(tname, call_args, "DONE", False, "")
+        elif row_type_up == "TOOL_CALL":
+            saw_worker_turn = True
+            gem_calls = _extract_gemini_tool_calls(obj)
+            if not gem_calls:
+                continue
+            has_add_gem = any(
+                _is_swarm_tool_name(tn) and str(ca.get("action") or "").strip().lower() == "add"
+                for _, tn, ca in gem_calls
+            )
+            has_wait_gem = any(is_swarm_wait_tool(tn) for _, tn, _ in gem_calls)
+            if row_idx == last_planner_idx and has_add_gem and has_wait_gem:
+                same_turn_add = True
+            if (
+                is_worker
+                and row_idx == last_planner_idx
+                and has_wait_gem
+                and _batch_answers_worker([(tn, ca) for _, tn, ca in gem_calls])
+            ):
+                unanswered_assignment = False
+            for tid, tname, call_args in gem_calls:
+                pending_gemini_calls.append((tid, tname, call_args))
+        elif row_type_up in ("TOOL_RESULT", "TOOL_OUTPUT"):
+            step_tid = str(
+                obj.get("tool_call_id") or obj.get("tool_use_id") or obj.get("call_id") or ""
+            ).strip()
+            matched_call: tuple[str, dict[str, Any]] | None = None
+            if step_tid:
+                for idx_p, (pt_id, pt_name, pt_args) in enumerate(pending_gemini_calls):
+                    if pt_id == step_tid:
+                        del pending_gemini_calls[idx_p]
+                        matched_call = (pt_name, pt_args)
+                        break
+            if matched_call is None and pending_gemini_calls and not step_tid:
+                _, pt_name, pt_args = pending_gemini_calls.popleft()
+                matched_call = (pt_name, pt_args)
+            if matched_call is not None:
+                res_status = str(obj.get("status") or "").strip().upper()
+                res_is_err = bool(obj.get("is_error")) or res_status == "ERROR"
+                raw_out = (
+                    obj.get("content")
+                    if "content" in obj
+                    else (obj.get("output") if "output" in obj else obj.get("result"))
+                )
+                res_text = _expand_truncated_tool_output(_flatten_content_text(raw_out))
+                _apply_completed_call(matched_call[0], matched_call[1], res_status, res_is_err, res_text)
+        elif role == "user" or row_type == "user":
+            content = msg.get("content")
+            user_txt = ""
+            if isinstance(content, str):
+                user_txt = content
+            elif isinstance(content, list):
+                has_tr = any(
+                    isinstance(blk, dict)
+                    and str(blk.get("type") or "").strip().lower() == "tool_result"
+                    for blk in content
+                )
+                if not has_tr:
+                    user_txt = "\n".join(
+                        str(blk.get("text") or "")
+                        for blk in content
+                        if isinstance(blk, dict)
+                        and str(blk.get("type") or "").strip().lower() == "text"
+                    )
+            if user_txt:
+                for notify_match in _SWARM_BOARD_NOTIFY_RE.finditer(strip_code_spans(user_txt)):
+                    _note_head(_parse_positive_seq(notify_match.group(1)))
+                board_cursor.ingest_notice_text(user_txt, is_worker_assignment=is_worker)
+                _inspect_system_assignment(user_txt, is_initial_turn=not saw_worker_turn)
         elif role == "assistant" or row_type == "assistant":
+            saw_worker_turn = True
             content = msg.get("content")
             if not isinstance(content, list):
                 continue
@@ -5619,8 +6289,16 @@ def _reconstruct_swarm_state(
                     _apply_completed_call(tname, call_args, "ERROR" if is_err else "DONE", is_err, res_txt)
                 elif not tid and row_idx != last_planner_idx:
                     _apply_completed_call(tname, call_args, "DONE", False, "")
+            if is_worker and row_idx == last_planner_idx and has_wait_cc and unresolved_wait:
+                non_err_calls = [
+                    (tn, ca)
+                    for tn, ca, tid in cc_calls
+                    if not (tid and tid in cc_results and cc_results[tid][0])
+                ]
+                if _batch_answers_worker(non_err_calls):
+                    unanswered_assignment = False
 
-    return member_states, same_turn_add
+    return member_states, same_turn_add, board_cursor, unanswered_assignment
 
 
 def handle_swarm_wait(
@@ -5631,17 +6309,18 @@ def handle_swarm_wait(
     *,
     conv_id: str = "",
     now: float | None = None,
+    cwd: str = "",
 ) -> dict[str, Any]:
-    """Prevent silent coordinator swarm_wait deadlocks (same-turn add or zero active working workers)."""
-    del args
-    if extract_turn_flags(last_input) & (BYPASS_TURN_FLAGS | EMPTY_WAIT_OVERRIDE_FLAGS):
+    """Prevent swarm_wait deadlocks (unread board messages, silent worker sleep, same-turn add, empty roster)."""
+    override_flags = BYPASS_TURN_FLAGS | EMPTY_WAIT_OVERRIDE_FLAGS
+    if extract_turn_flags(last_input) & override_flags:
         return ALLOW
 
     if not transcript_path and not conv_id.strip():
         return ALLOW
 
-    if transcript_path and is_swarm_or_kernel_transcript(transcript_path):
-        return ALLOW
+    requested_since = _parse_nonneg_int_arg(args.get("since"))
+    is_worker = bool(is_swarm_or_kernel_transcript(transcript_path, cwd=cwd))
 
     conf = cfg or RouterConfig.default()
     cur_now = time.time() if now is None else now
@@ -5664,56 +6343,65 @@ def handle_swarm_wait(
     # Check worker_roster.json batch tracking for same-turn swarm(add) + swarm_wait even if
     # Antigravity has not yet flushed the trailing PLANNER_RESPONSE to disk.
     roster_raw: dict[str, Any] = {}
-    try:
-        rf = worker_roster_state_path()
-        if rf.is_file():
-            loaded = json.loads(rf.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                roster_raw = loaded
-    except (OSError, ValueError):
-        roster_raw = {}
+    if not is_worker:
+        try:
+            rf = worker_roster_state_path()
+            if rf.is_file():
+                loaded = json.loads(rf.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    roster_raw = loaded
+        except (OSError, ValueError):
+            roster_raw = {}
 
-    if conv_key and target is not None:
-        batch_meta = roster_raw.get(f"{conv_key}:__batch__")
-        if isinstance(batch_meta, dict):
-            last_add_batch = str(batch_meta.get("last_add_batch_id") or "")
-            last_add_salt = str(batch_meta.get("last_add_turn_salt") or "")
-            raw_add_size = batch_meta.get("last_add_size")
-            raw_add_ts = batch_meta.get("last_add_ts")
-            add_ts = float(raw_add_ts) if isinstance(raw_add_ts, (int, float)) else 0.0
-            add_size = int(raw_add_size) if isinstance(raw_add_size, int) else -1
-            cur_salt, cur_batch = latest_turn_and_batch_context(transcript_path)
-            if (
-                last_add_batch
-                and cur_batch == last_add_batch
-                and cur_salt == last_add_salt
-                and add_size >= 0
-                and target_size <= add_size
-                and 0.0 <= (cur_now - add_ts) <= 15.0
-            ):
-                return {
-                    "decision": "deny",
-                    "reason": (
-                        "Eutectic [swarm.wait_same_turn_add_denied]: cannot call swarm_wait in the "
-                        "same parallel tool batch as swarm(action='add'). Let swarm(action='add') "
-                        "complete on this turn so worker spawn errors are observed, then call "
-                        "swarm_wait on the next turn (or pass [allow-empty-wait])."
-                    ),
-                }
+        if conv_key and target is not None:
+            batch_meta = roster_raw.get(f"{conv_key}:__batch__")
+            if isinstance(batch_meta, dict):
+                last_add_batch = str(batch_meta.get("last_add_batch_id") or "")
+                last_add_salt = str(batch_meta.get("last_add_turn_salt") or "")
+                raw_add_size = batch_meta.get("last_add_size")
+                raw_add_ts = batch_meta.get("last_add_ts")
+                add_ts = float(raw_add_ts) if isinstance(raw_add_ts, (int, float)) else 0.0
+                add_size = int(raw_add_size) if isinstance(raw_add_size, int) else -1
+                cur_salt, cur_batch = latest_turn_and_batch_context(transcript_path)
+                if (
+                    last_add_batch
+                    and cur_batch == last_add_batch
+                    and cur_salt == last_add_salt
+                    and add_size >= 0
+                    and target_size <= add_size
+                    and 0.0 <= (cur_now - add_ts) <= 15.0
+                ):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            "Eutectic [swarm.wait_same_turn_add_denied]: cannot call swarm_wait in the "
+                            "same parallel tool batch as swarm(action='add'). Let swarm(action='add') "
+                            "complete on this turn so worker spawn errors are observed, then call "
+                            "swarm_wait on the next turn (or pass [allow-empty-wait])."
+                        ),
+                    }
 
     if target is None:
         return ALLOW
 
-    start_offset = 0
+    fork_byte_offset = 0
+    fork_line = ""
+    if is_worker:
+        _, fork_byte_offset, fork_line = _find_forked_worker_assignment_boundary(
+            target,
+            allow_worker_to_worker=True,
+            max_scan_bytes=None,
+        )
+
+    tail_start_offset = max(0, target_size - 8_388_608) if target_size > 8_388_608 else 0
+    read_offset = max(tail_start_offset, fork_byte_offset) if is_worker else tail_start_offset
+    dropped_partial_first = read_offset > 0 and read_offset == tail_start_offset and read_offset != fork_byte_offset
     try:
         with target.open("rb") as fh:
-            if target_size > 8_388_608:
-                start_offset = target_size - 8_388_608
-                fh.seek(start_offset)
-                chunk = fh.read().decode("utf-8", errors="ignore")
-                lines = chunk.splitlines()[1:]
-            else:
-                lines = fh.read().decode("utf-8", errors="ignore").splitlines()
+            if read_offset > 0:
+                fh.seek(read_offset)
+            chunk = fh.read().decode("utf-8", errors="ignore")
+            lines = chunk.splitlines()[1:] if dropped_partial_first else chunk.splitlines()
     except OSError:
         return ALLOW
 
@@ -5735,10 +6423,30 @@ def handle_swarm_wait(
     if not parsed_rows:
         return ALLOW
 
-    # When tail-reading a > 8 MB transcript, seed active non-killed roster members
+    worker_head_text = ""
+    worker_name = ""
+    worker_conv_id = ""
+    if is_worker:
+        worker_head_text = (
+            fork_line[:_WORKER_HEADER_SCAN_BYTES]
+            if fork_line
+            else _read_worker_header_text(transcript_path)
+        )
+        worker_name = _extract_worker_name_from_header(worker_head_text)
+        worker_conv_id = _transcript_conv_id(transcript_path)
+        if _worker_transcript_has_override(
+            transcript_path,
+            override_flags,
+            parsed_rows=parsed_rows,
+            head_text=worker_head_text,
+            worker_name=worker_name,
+        ):
+            return ALLOW
+
+    # When tail-reading a > 8 MB coordinator transcript, seed active non-killed roster members
     # recorded for this conversation before replaying the tail window.
     seed_states: dict[str, str] = {}
-    if start_offset > 0 and conv_key and roster_raw:
+    if not is_worker and tail_start_offset > 0 and conv_key and roster_raw:
         prefix = f"{conv_key}:"
         ttl = conf.thresholds.state_ttl_seconds
         active_roster: dict[str, str] = {}
@@ -5769,13 +6477,17 @@ def handle_swarm_wait(
                 continue
             seed_states[w_name] = st
 
-    member_states, same_turn_add = _reconstruct_swarm_state(
+    member_states, same_turn_add, board_cursor, unanswered_assignment = _reconstruct_swarm_state(
         parsed_rows,
         has_generic_rows,
         initial_member_states=seed_states,
+        is_worker=is_worker,
+        worker_name=worker_name,
+        worker_conv_id=worker_conv_id,
+        started_mid_transcript=(tail_start_offset > fork_byte_offset),
     )
 
-    if same_turn_add:
+    if not is_worker and same_turn_add:
         return {
             "decision": "deny",
             "reason": (
@@ -5784,6 +6496,36 @@ def handle_swarm_wait(
                 "add error is visible, then call swarm_wait on the next turn (or pass [allow-empty-wait])."
             ),
         }
+
+    # Unread-board guard runs for BOTH swarm workers and coordinators.
+    if board_cursor.is_wait_unread(requested_since):
+        since_note = (
+            f", requested since={requested_since}" if requested_since is not None else ""
+        )
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Eutectic [swarm.wait_unread_board_denied]: unread board messages remain "
+                f"(read up to #{board_cursor.max_read_seq}, board head #{board_cursor.board_head}"
+                f"{since_note}). Call read_board(since={board_cursor.max_read_seq}) until all "
+                f"messages through #{board_cursor.board_head} are read before calling swarm_wait."
+            ),
+        }
+
+    if is_worker:
+        if unanswered_assignment:
+            who = f"@{worker_name}" if worker_name else "worker"
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Eutectic [swarm.wait_unanswered_assignment_denied]: {who} has an unanswered "
+                    "assignment and has neither posted a reply via post_message nor delegated to a "
+                    "helper via swarm(action='add') since the latest assignment. Post a response "
+                    "with an @mention or spawn a helper before calling swarm_wait "
+                    "(or pass [allow-empty-wait])."
+                ),
+            }
+        return ALLOW
 
     # Reconcile worker_roster.json kills recorded for this conversation when transcript lacks them.
     if conv_key and roster_raw:
@@ -5805,7 +6547,7 @@ def handle_swarm_wait(
                 member_states[w_name] = "killed"
 
     # Fail open on tail-truncated transcripts when neither tail nor roster observes any swarm members.
-    if start_offset > 0 and not member_states:
+    if tail_start_offset > 0 and not member_states:
         return ALLOW
 
     active_working = sorted(m for m, st in member_states.items() if st == "working")
@@ -7388,7 +8130,7 @@ def handle_schedule(
     transcript_path: str,
     cfg: RouterConfig | None = None,
 ) -> dict[str, Any]:
-    """Block one-shot polling schedule timers unless user requested a timer/cron or passed [allow-schedule]."""
+    """Block short/unconditional polling schedule timers while allowing >= 300s reactive watchdogs."""
     del model_name, transcript_path, cfg
     if bool(args.get("IsDaemon")):
         return ALLOW
@@ -7400,23 +8142,49 @@ def handle_schedule(
     if clean_input and _EXPLICIT_SCHEDULE_REQUEST_RE.search(clean_input):
         return ALLOW
 
-    dur = args.get("DurationSeconds")
-    has_duration = False
-    if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
-        has_duration = True
+    dur = (
+        args.get("DurationSeconds")
+        if "DurationSeconds" in args
+        else (
+            args.get("duration_seconds")
+            if "duration_seconds" in args
+            else args.get("durationSeconds")
+        )
+    )
+    dur_seconds: float | None = None
+    if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+        fval = float(dur)
+        if math.isfinite(fval) and fval > 0:
+            dur_seconds = fval
     elif isinstance(dur, str) and dur.strip():
         try:
-            has_duration = float(dur.strip()) > 0
+            fval = float(dur.strip())
+            if math.isfinite(fval) and fval > 0:
+                dur_seconds = fval
         except ValueError:
-            has_duration = False
+            dur_seconds = None
 
-    if has_duration:
+    if dur_seconds is not None:
+        raw_cond = (
+            args.get("TimerCondition")
+            if "TimerCondition" in args
+            else (
+                args.get("timer_condition")
+                if "timer_condition" in args
+                else args.get("timerCondition")
+            )
+        )
+        cond_norm = raw_cond.strip().lower() if isinstance(raw_cond, str) else ""
+        if dur_seconds >= 300.0 and cond_norm and cond_norm != "never":
+            return ALLOW
         return {
             "decision": "deny",
             "reason": (
                 f"Eutectic [executor.polling_schedule_denied]: one-shot polling schedule "
-                f"(DurationSeconds={dur}) denied. Do not use schedule timers to poll workers or commands; "
-                "rely on reactive swarm_wait and NotificationTimeoutSeconds instead (or pass [allow-schedule])."
+                f"(DurationSeconds={dur}) denied. Do not use short or unconditional schedule timers "
+                "to poll workers or commands; rely on reactive swarm_wait and NotificationTimeoutSeconds "
+                "instead, or use a reactive watchdog (DurationSeconds>=300 with TimerCondition='any' "
+                "or a sender ID), or pass [allow-schedule]."
             ),
         }
     return ALLOW

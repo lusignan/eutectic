@@ -40,11 +40,13 @@ from .guards import (
     ensure_worker_diff_baseline,
     handle_edit,
     handle_manage_task,
+    handle_post_message,
     handle_read_or_executor_op,
     handle_schedule,
     handle_subagent,
     handle_swarm_wait,
     handle_workflow,
+    is_post_message_tool,
     is_swarm_wait_tool,
     resolve_transcript_path,
 )
@@ -119,7 +121,11 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
 
     if is_swarm_wait_tool(tool_name):
         return _sanitize_antigravity_response(
-            handle_swarm_wait(raw_args, last_input, transcript_path, conf, conv_id=conv_id)
+            handle_swarm_wait(raw_args, last_input, transcript_path, conf, conv_id=conv_id, cwd=cwd)
+        )
+    if is_post_message_tool(tool_name):
+        return _sanitize_antigravity_response(
+            handle_post_message(raw_args, last_input, transcript_path, conf, cwd=cwd)
         )
     if is_swarm_control_tool(tool_name):
         return _sanitize_antigravity_response(
@@ -449,6 +455,7 @@ def _check_plugin_hooks_json(plugin_root: Path) -> dict[str, Any]:
         "terminal",
         "Bash",
         "swarm",
+        "post_message",
     )
     if isinstance(pre_entries, list) and pre_entries and isinstance(pre_entries[0], dict):
         matcher = str(pre_entries[0].get("matcher") or "")
@@ -535,7 +542,7 @@ _WORKSPACE_SUITE_EVENTS: tuple[str, ...] = (
 
 _WORKSPACE_SUITE_MATCHERS: dict[str, str] = {
     "PreToolUse": (
-        ".*swarm.*|invoke_subagent|run_workflow|schedule"
+        ".*swarm.*|.*post_message|invoke_subagent|run_workflow|schedule"
         "|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file"
         "|Edit|MultiEdit|Write|NotebookEdit|replace"
         "|read_file|grep_search|find_by_name|list_dir|Read|Grep|Glob"

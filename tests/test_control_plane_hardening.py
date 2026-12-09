@@ -29,6 +29,7 @@ from eutectic import (
     MODEL_EFFICIENCY_PROFILES,
     MODEL_PRESETS,
     SHELL_TOOLS,
+    UNMENTIONED_POST_OVERRIDE_FLAGS,
     RouterConfig,
     build_audit_packet,
     check_shell_post_output_advisory,
@@ -47,9 +48,12 @@ from eutectic import (
     explain_swarm_route,
     format_audit_packet,
     gpt_pool_exhausted,
+    handle_post_message,
+    handle_schedule,
     handle_swarm,
     handle_swarm_wait,
     install_workspace_hooks,
+    is_post_message_tool,
     is_short_trivial_task,
     load_config,
     main,
@@ -486,10 +490,53 @@ class TestControlPlaneHardening(RouterTestBase):
         self.assertEqual(res_after_done["decision"], "deny")
         self.assertIn("[swarm.wait_without_active_worker_denied]", res_after_done["reason"])
 
-        # 3. Idle worker transcripts are NEVER blocked from sleeping on swarm_wait.
+        # 3. Worker silent sleep after an unanswered assignment is denied, then allowed once the
+        #    worker posts a reply via post_message or delegates via swarm(action="add").
         worker_tr = self.tmp_dir / "idle_worker.jsonl"
+        worker_assign_row = json.dumps(
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w1 [builder-xhigh]\nWork."}
+        )
+        worker_tr.write_text(worker_assign_row + "\n", encoding="utf-8")
+        res_silent_worker = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-worker-sleep",
+                "modelName": self.models.builder_xhigh,
+                "transcriptPath": str(worker_tr),
+                "toolCall": {"name": "swarm_wait", "args": {"since": 12}},
+            }
+        )
+        self.assertEqual(res_silent_worker["decision"], "deny")
+        self.assertIn("[swarm.wait_unanswered_assignment_denied]", res_silent_worker["reason"])
+
+        # After posting a reply, worker may sleep on swarm_wait cleanly.
         worker_tr.write_text(
-            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w1 [builder-xhigh]\nWork."})
+            "\n".join(
+                [
+                    worker_assign_row,
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "source": "MODEL",
+                            "tool_calls": [
+                                {
+                                    "name": "post_message",
+                                    "args": {"text": "@coordinator [done] Work finished."},
+                                }
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": json.dumps({"seq": 12}),
+                        }
+                    ),
+                ]
+            )
             + "\n",
             encoding="utf-8",
         )
@@ -501,6 +548,54 @@ class TestControlPlaneHardening(RouterTestBase):
                     "modelName": self.models.builder_xhigh,
                     "transcriptPath": str(worker_tr),
                     "toolCall": {"name": "swarm_wait", "args": {"since": 12}},
+                }
+            ),
+            {"decision": "allow"},
+        )
+
+        # After delegating to a helper via swarm(action="add"), worker may also sleep on swarm_wait.
+        worker_tr.write_text(
+            "\n".join(
+                [
+                    worker_assign_row,
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "source": "MODEL",
+                            "tool_calls": [
+                                {
+                                    "name": "swarm",
+                                    "args": {
+                                        "action": "add",
+                                        "name": "helper-1",
+                                        "brief": "[grunt] Run lint and report to @w1.",
+                                    },
+                                }
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": "Added helper-1. The brief is on the board as #13.",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-worker-sleep",
+                    "modelName": self.models.builder_xhigh,
+                    "transcriptPath": str(worker_tr),
+                    "toolCall": {"name": "swarm_wait", "args": {"since": 13}},
                 }
             ),
             {"decision": "allow"},
@@ -5321,6 +5416,787 @@ class TestControlPlaneHardening(RouterTestBase):
                     cwd=str(nested_cwd),
                 )
             )
+
+    # ------------------------------------------------------------------
+    # 16. Swarm deadlock prevention guards: unread-board cursor, worker
+    #     post_message mentions, silent-sleep guard, reactive watchdogs
+    # ------------------------------------------------------------------
+    def test_swarm_wait_unread_board_pagination_gap_and_targeted_seqs(self) -> None:
+        # 1. Paginated read_board(since=28) -> #29..#30 out of head=37 with "read on with since=30"
+        #    -> swarm_wait(since=37) DENIED with exact actionable guidance -> paging to #37 ALLOWS.
+        pag_tr = self.tmp_dir / "worker_paginated_board.jsonl"
+        base_rows = [
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": (
+                        "You have just started. Your assignment (recorded on the board as #28 for @reader-1):\n"
+                        "@reader-1 [builder-high]\nReview board updates."
+                    ),
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [
+                        {"name": "post_message", "args": {"text": "@coordinator Starting review."}}
+                    ],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": json.dumps({"seq": 29}),
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 3,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "[board] the latest message is #37 (you have read up to #28)",
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [{"name": "read_board", "args": {"since": 28}}],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": json.dumps(
+                        {
+                            "messages": [
+                                {"seq": 29, "agent": "reader-1", "text": "@coordinator Starting review."},
+                                {"seq": 30, "agent": "peer-a", "text": "@coordinator Interim update."},
+                            ],
+                            "head": 37,
+                            "note": "Only the oldest 2 messages are shown; read on with since=30.",
+                        }
+                    ),
+                }
+            ),
+        ]
+        pag_tr.write_text("\n".join(base_rows) + "\n", encoding="utf-8")
+
+        deny_pag = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-pag",
+                "modelName": self.models.builder_high,
+                "transcriptPath": str(pag_tr),
+                "toolCall": {"name": "swarm_wait", "args": {"since": 37}},
+            }
+        )
+        self.assertEqual(deny_pag["decision"], "deny")
+        self.assertIn("[swarm.wait_unread_board_denied]", deny_pag["reason"])
+        self.assertIn(
+            "Call read_board(since=30) until all messages through #37 are read before calling swarm_wait.",
+            deny_pag["reason"],
+        )
+
+        # Targeted read_board(seqs=[37]) MUST NOT advance sequential max_read_seq past 30.
+        targeted_rows = [
+            *base_rows,
+            json.dumps(
+                {
+                    "step_index": 6,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [{"name": "read_board", "args": {"seqs": [37]}}],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 7,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": json.dumps(
+                        {
+                            "messages": [
+                                {"seq": 37, "agent": "peer-b", "text": "@coordinator Final update."}
+                            ],
+                            "head": 37,
+                        }
+                    ),
+                }
+            ),
+        ]
+        pag_tr.write_text("\n".join(targeted_rows) + "\n", encoding="utf-8")
+        deny_targeted = handle_swarm_wait({"since": "37"}, "", str(pag_tr), conv_id="conv-pag")
+        self.assertEqual(deny_targeted["decision"], "deny")
+        self.assertIn("[swarm.wait_unread_board_denied]", deny_targeted["reason"])
+        self.assertIn("Call read_board(since=30)", deny_targeted["reason"])
+
+        # Posting #38 over an unread #31..#37 gap MUST STILL DENY swarm_wait(since=38).
+        post_over_gap_rows = [
+            *targeted_rows,
+            json.dumps(
+                {
+                    "step_index": 8,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [
+                        {"name": "post_message", "args": {"text": "@coordinator [done] Done."}}
+                    ],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 9,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": json.dumps({"seq": 38}),
+                }
+            ),
+        ]
+        pag_tr.write_text("\n".join(post_over_gap_rows) + "\n", encoding="utf-8")
+        deny_gap_post = handle_swarm_wait({"since": 38}, "", str(pag_tr), conv_id="conv-pag")
+        self.assertEqual(deny_gap_post["decision"], "deny")
+        self.assertIn("[swarm.wait_unread_board_denied]", deny_gap_post["reason"])
+        self.assertIn(
+            "Call read_board(since=30) until all messages through #38 are read before calling swarm_wait.",
+            deny_gap_post["reason"],
+        )
+
+        # Override [allow-empty-wait] bypasses unread-board denial when explicitly granted.
+        self.assertEqual(
+            handle_swarm_wait({"since": 38}, "[allow-empty-wait]", str(pag_tr), conv_id="conv-pag"),
+            {"decision": "allow"},
+        )
+
+        # Paging sequentially through #38 clears the unread gap -> ALLOW.
+        complete_rows = [
+            *post_over_gap_rows,
+            json.dumps(
+                {
+                    "step_index": 10,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [{"name": "read_board", "args": {"since": 30}}],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 11,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": json.dumps(
+                        {
+                            "messages": [
+                                {"seq": 31, "agent": "peer-a", "text": "@coordinator Step 1."},
+                                {"seq": 37, "agent": "peer-b", "text": "@coordinator Final update."},
+                                {"seq": 38, "agent": "reader-1", "text": "@coordinator [done] Done."},
+                            ],
+                            "head": 38,
+                        }
+                    ),
+                }
+            ),
+        ]
+        pag_tr.write_text("\n".join(complete_rows) + "\n", encoding="utf-8")
+        self.assertEqual(
+            handle_swarm_wait({"since": 38}, "", str(pag_tr), conv_id="conv-pag"),
+            {"decision": "allow"},
+        )
+        # Requesting since > max_read_seq even when caught up to board_head is denied.
+        deny_future_since = handle_swarm_wait({"since": 45}, "", str(pag_tr), conv_id="conv-pag")
+        self.assertEqual(deny_future_since["decision"], "deny")
+        self.assertIn("[swarm.wait_unread_board_denied]", deny_future_since["reason"])
+
+        # 2. Coordinator normal flow: swarm(add) #405 -> swarm_wait(since=405) ALLOWS,
+        #    while an unread [swarm] new board message #406 DENIES until read.
+        coord_tr = self.tmp_dir / "coord_unread_vs_add.jsonl"
+        coord_add_rows = [
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Run"}),
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [
+                        {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "build-1",
+                                "brief": "[builder-high] Build module.",
+                            },
+                        }
+                    ],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Added build-1. The brief is on the board as #405.",
+                }
+            ),
+        ]
+        coord_tr.write_text("\n".join(coord_add_rows) + "\n", encoding="utf-8")
+        self.assertEqual(
+            handle_swarm_wait({"since": 405}, "", str(coord_tr), conv_id="conv-coord-405"),
+            {"decision": "allow"},
+        )
+        # New unread board message #406 arrives -> coordinator swarm_wait(since=406) DENIED.
+        coord_tr.write_text(
+            "\n".join(
+                [
+                    *coord_add_rows,
+                    json.dumps(
+                        {
+                            "step_index": 3,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": "[swarm] new board message #406",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        deny_coord_unread = handle_swarm_wait({"since": 406}, "", str(coord_tr), conv_id="conv-coord-405")
+        self.assertEqual(deny_coord_unread["decision"], "deny")
+        self.assertIn("[swarm.wait_unread_board_denied]", deny_coord_unread["reason"])
+        self.assertIn(
+            "Call read_board(since=405) until all messages through #406 are read before calling swarm_wait.",
+            deny_coord_unread["reason"],
+        )
+
+        # 3. Worker initial assignment #490 delivered via SYSTEM_MESSAGE + [swarm] notify #490
+        #    -> worker posts #491 without calling read_board -> swarm_wait(since=491) ALLOWS.
+        fresh_w_tr = self.tmp_dir / "fresh_worker_direct_reply.jsonl"
+        fresh_w_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": "[swarm] new board message #490",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": (
+                                "You have just started. Your assignment (recorded on the board as #490 for @worker-x):\n"
+                                "@worker-x [builder-high]\nImplement fix and report."
+                            ),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "source": "MODEL",
+                            "tool_calls": [
+                                {"name": "post_message", "args": {"text": "@coordinator [done] Fixed."}}
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 3,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": json.dumps({"seq": 491}),
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            handle_swarm_wait({"since": 491}, "", str(fresh_w_tr), conv_id="conv-fresh-w"),
+            {"decision": "allow"},
+        )
+
+        # 4. Cross-harness unread-board enforcement: Claude Code (tool_use/tool_result) & Gemini CLI (TOOL_CALL/TOOL_RESULT).
+        cc_tr = self.tmp_dir / "cc_paginated.jsonl"
+        cc_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "isSidechain": True,
+                            "message": {
+                                "role": "user",
+                                "content": "<swarm_worker>@cc-w [builder-high]\nTask.",
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {
+                                        "type": "tool_use",
+                                        "id": "rb-1",
+                                        "name": "mcp__swarm__read_board",
+                                        "input": {"since": 10},
+                                    }
+                                ],
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "message": {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "tool_result",
+                                        "tool_use_id": "rb-1",
+                                        "content": json.dumps(
+                                            {
+                                                "messages": [
+                                                    {"seq": 11, "agent": "peer", "text": "@coordinator Hi"}
+                                                ],
+                                                "head": 15,
+                                                "note": "Only the oldest 1 messages are shown; read on with since=11.",
+                                            }
+                                        ),
+                                    }
+                                ],
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cc_deny = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-unread-1",
+                "transcript_path": str(cc_tr),
+                "tool_name": "mcp__swarm__swarm_wait",
+                "tool_input": {"since": 15},
+            },
+            cfg=RouterConfig.default("claude-code"),
+        )
+        self.assertEqual(cc_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn(
+            "swarm.wait_unread_board_denied",
+            cc_deny["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+
+        gem_tr = self.tmp_dir / "gem_paginated.jsonl"
+        gem_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": "@gem-w [builder-high]\nTask.",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "TOOL_CALL",
+                            "tool_call_id": "g-rb-1",
+                            "name": "read_board",
+                            "args": {"since": 20},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "TOOL_RESULT",
+                            "tool_call_id": "g-rb-1",
+                            "status": "DONE",
+                            "content": json.dumps(
+                                {
+                                    "messages": [
+                                        {"seq": 21, "agent": "peer", "text": "@coordinator Hi"}
+                                    ],
+                                    "head": 25,
+                                    "note": "Only the oldest 1 messages are shown; read on with since=21.",
+                                }
+                            ),
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        gem_deny = decide(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "gem-unread-1",
+                "transcript_path": str(gem_tr),
+                "tool_name": "swarm_wait",
+                "tool_input": {"since": 25},
+            }
+        )
+        self.assertEqual(gem_deny["decision"], "deny")
+        self.assertIn("[swarm.wait_unread_board_denied]", gem_deny["reason"])
+
+        # Boolean since is ignored and empty transcript+conv_id fails open.
+        self.assertEqual(handle_swarm_wait({"since": True}, "", "", conv_id=""), {"decision": "allow"})
+
+    def test_worker_post_message_mention_guard_and_reassignment_silent_sleep(self) -> None:
+        self.assertEqual(UNMENTIONED_POST_OVERRIDE_FLAGS, frozenset({"[allow-unmentioned-post]"}))
+        self.assertTrue(is_post_message_tool("post_message"))
+        self.assertTrue(is_post_message_tool("mcp__swarm__post_message"))
+        self.assertFalse(is_post_message_tool("read_board"))
+
+        worker_tr = self.tmp_dir / "worker_post_guard.jsonl"
+        worker_tr.write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "@worker-m [builder-high]\nFinish task and report.",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        coord_tr = self.tmp_dir / "coord_post_guard.jsonl"
+        coord_tr.write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "Coordinate swarm",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. Worker unmentioned & backtick-only posts are denied across all 3 harnesses.
+        for bad_text in (
+            "[done] All checks passed.",
+            "Finished; notify `@coordinator` later.",
+            "Summary:\n```\n@coordinator [done]\n```\nAll green.",
+            "Contact user@example.com for details.",
+        ):
+            ag_deny = decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-pm-ag",
+                    "modelName": self.models.builder_high,
+                    "transcriptPath": str(worker_tr),
+                    "toolCall": {"name": "post_message", "args": {"text": bad_text}},
+                }
+            )
+            self.assertEqual(ag_deny["decision"], "deny", f"Expected deny for: {bad_text!r}")
+            self.assertIn("[swarm.post_missing_mention_denied]", ag_deny["reason"])
+
+        cc_deny = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "conv-pm-cc",
+                "transcript_path": str(worker_tr),
+                "tool_name": "mcp__swarm__post_message",
+                "tool_input": {"text": "Backticked `@all` does not wake anyone."},
+            },
+            cfg=RouterConfig.default("claude-code"),
+        )
+        self.assertEqual(cc_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn(
+            "swarm.post_missing_mention_denied",
+            cc_deny["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+
+        gem_deny = decide(
+            {
+                "hook_event_name": "BeforeTool",
+                "session_id": "conv-pm-gem",
+                "transcript_path": str(worker_tr),
+                "tool_name": "post_message",
+                "tool_input": {"text": "Unaddressed status note."},
+            }
+        )
+        self.assertEqual(gem_deny["decision"], "deny")
+        self.assertIn("[swarm.post_missing_mention_denied]", gem_deny["reason"])
+
+        # 2. Unbackticked @coordinator, @all, or @peer-1 passes for workers.
+        for good_text in (
+            "@coordinator [done] All checks passed.",
+            "@all Schema interface frozen.",
+            "Handoff ready for @peer-1 to verify.",
+        ):
+            self.assertEqual(
+                handle_post_message({"text": good_text}, "", str(worker_tr)),
+                {"decision": "allow"},
+            )
+
+        # 3. Coordinators are NEVER blocked from unmentioned broadcast posts.
+        self.assertEqual(
+            handle_post_message({"text": "Status checkpoint landed."}, "", str(coord_tr)),
+            {"decision": "allow"},
+        )
+
+        # 4. [allow-unmentioned-post] override works via last_input and via coordinator brief/board directive.
+        self.assertEqual(
+            handle_post_message(
+                {"text": "Status note without mention."},
+                "[allow-unmentioned-post]",
+                str(worker_tr),
+            ),
+            {"decision": "allow"},
+        )
+        override_tr = self.tmp_dir / "worker_post_override.jsonl"
+        override_tr.write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "@worker-o [builder-high] [allow-unmentioned-post]\nPost status freely.",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            handle_post_message({"text": "Status note without mention."}, "", str(override_tr)),
+            {"decision": "allow"},
+        )
+
+        # 5. Subsequent @<self> reassignment via read_board re-arms silent-sleep guard until replied.
+        reassign_tr = self.tmp_dir / "worker_reassign.jsonl"
+        reassign_rows = [
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "@worker-r [builder-high]\nPhase 1.",
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [
+                        {"name": "post_message", "args": {"text": "@coordinator [done] Phase 1 done."}}
+                    ],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": json.dumps({"seq": 5}),
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [{"name": "read_board", "args": {"since": 5}}],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": json.dumps(
+                        {
+                            "messages": [
+                                {"seq": 6, "agent": "coordinator", "text": "@worker-r Please start Phase 2."}
+                            ],
+                            "head": 6,
+                        }
+                    ),
+                }
+            ),
+        ]
+        reassign_tr.write_text("\n".join(reassign_rows) + "\n", encoding="utf-8")
+        deny_reassigned = handle_swarm_wait({"since": 6}, "", str(reassign_tr), conv_id="conv-reassign")
+        self.assertEqual(deny_reassigned["decision"], "deny")
+        self.assertIn("[swarm.wait_unanswered_assignment_denied]", deny_reassigned["reason"])
+
+        # Same-turn post_message + swarm_wait in-flight batch satisfies reply requirement.
+        same_turn_reply = [
+            *reassign_rows,
+            json.dumps(
+                {
+                    "step_index": 5,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "tool_calls": [
+                        {"name": "post_message", "args": {"text": "@coordinator [done] Phase 2 done."}},
+                        {"name": "swarm_wait", "args": {"since": 6}},
+                    ],
+                }
+            ),
+        ]
+        reassign_tr.write_text("\n".join(same_turn_reply) + "\n", encoding="utf-8")
+        self.assertEqual(
+            handle_swarm_wait({"since": 6}, "", str(reassign_tr), conv_id="conv-reassign"),
+            {"decision": "allow"},
+        )
+
+    def test_schedule_reactive_watchdog_exemption_replay_and_policy_budget(self) -> None:
+        # 1. Reactive watchdog exemption matrix in handle_schedule across Antigravity, Claude Code, Gemini CLI.
+        for allowed_args in (
+            {"DurationSeconds": 600, "TimerCondition": "any", "Prompt": "Watchdog check"},
+            {"DurationSeconds": 300, "TimerCondition": "worker-1", "Prompt": "Watchdog check"},
+            {"DurationSeconds": "300", "timer_condition": "any", "Prompt": "Watchdog check"},
+            {"DurationSeconds": 450, "timerCondition": "sender-abc", "Prompt": "Watchdog check"},
+        ):
+            self.assertEqual(
+                handle_schedule(allowed_args, "orchestrator (carbon)", "Build feature", ""),
+                {"decision": "allow"},
+                f"Expected ALLOW for reactive watchdog: {allowed_args}",
+            )
+
+        for denied_args in (
+            {"DurationSeconds": 60, "TimerCondition": "any", "Prompt": "Too short"},
+            {"DurationSeconds": 299, "TimerCondition": "any", "Prompt": "Below 300s"},
+            {"DurationSeconds": 600, "TimerCondition": "never", "Prompt": "Unconditional"},
+            {"DurationSeconds": 600, "TimerCondition": " NEVER ", "Prompt": "Unconditional"},
+            {"DurationSeconds": 600, "TimerCondition": "", "Prompt": "Empty condition"},
+            {"DurationSeconds": 600, "Prompt": "Missing condition"},
+        ):
+            res_deny = handle_schedule(denied_args, "orchestrator (carbon)", "Build feature", "")
+            self.assertEqual(res_deny["decision"], "deny", f"Expected DENY for: {denied_args}")
+            self.assertIn("[executor.polling_schedule_denied]", res_deny["reason"])
+
+        # Claude Code adapter now enforces schedule too (allowing reactive watchdog, denying short/unconditional).
+        self.assertEqual(
+            decide(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "cc-sched-1",
+                    "tool_name": "schedule",
+                    "tool_input": {"DurationSeconds": 600, "TimerCondition": "any", "Prompt": "Watchdog"},
+                },
+                cfg=RouterConfig.default("claude-code"),
+            ),
+            {},
+        )
+        cc_sched_deny = decide(
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "cc-sched-2",
+                "tool_name": "schedule",
+                "tool_input": {"DurationSeconds": 60, "TimerCondition": "any", "Prompt": "Poll"},
+            },
+            cfg=RouterConfig.default("claude-code"),
+        )
+        self.assertEqual(cc_sched_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn(
+            "executor.polling_schedule_denied",
+            cc_sched_deny["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+
+        # 2. Replay detects paginated unread swarm_wait skip and respects reactive watchdog exemption.
+        replay_tr = self.tmp_dir / "replay_unread_and_watchdog.jsonl"
+        replay_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "source": "USER_EXPLICIT",
+                            "content": "Run multi-worker build",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "source": "MODEL",
+                            "tool_calls": [{"name": "read_board", "args": {"since": 28}}],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": json.dumps(
+                                {
+                                    "messages": [
+                                        {"seq": 29, "agent": "w1", "text": "@coordinator Part 1"},
+                                        {"seq": 30, "agent": "w2", "text": "@coordinator Part 2"},
+                                    ],
+                                    "head": 37,
+                                    "note": "Only the oldest 2 messages are shown; read on with since=30.",
+                                }
+                            ),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 3,
+                            "type": "PLANNER_RESPONSE",
+                            "source": "MODEL",
+                            "tool_calls": [
+                                {"name": "swarm_wait", "args": {"since": 37}},
+                                {
+                                    "name": "schedule",
+                                    "args": {
+                                        "DurationSeconds": 600,
+                                        "TimerCondition": "any",
+                                        "Prompt": "Watchdog",
+                                    },
+                                },
+                                {
+                                    "name": "schedule",
+                                    "args": {
+                                        "DurationSeconds": 60,
+                                        "TimerCondition": "any",
+                                        "Prompt": "Short poll",
+                                    },
+                                },
+                            ],
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        summary = replay_transcripts(replay_tr)
+        self.assertEqual(summary.prevented_hazards["swarm_wait_deadlock_blocks"], 1)
+        self.assertEqual(summary.rule_counts.get("swarm.wait_unread_board_denied"), 1)
+        self.assertEqual(summary.prevented_hazards["polling_schedule_blocks"], 1)
+        self.assertEqual(summary.rule_counts.get("executor.polling_schedule_denied"), 1)
+
+        # 3. rules/AGENTS.md LF and CRLF byte budgets stay strictly <= 6,950 <= 7,000, and hooks.json wires post_message.
+        agents_raw = (REPO_ROOT / "rules" / "AGENTS.md").read_bytes()
+        agents_lf = agents_raw.replace(b"\r\n", b"\n")
+        agents_crlf = agents_lf.replace(b"\n", b"\r\n")
+        self.assertLessEqual(len(agents_lf), 6_950)
+        self.assertLessEqual(len(agents_crlf), 6_950)
+        self.assertLessEqual(len(agents_crlf), 7_000)
+
+        hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("post_message", hooks_cfg["eutectic"]["PreToolUse"][0]["matcher"])
 
 
 if __name__ == "__main__":

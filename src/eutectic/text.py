@@ -103,6 +103,10 @@ LARGE_DIFF_OVERRIDE_FLAGS: frozenset[str] = frozenset({
     "[allow-large-diff]",
 })
 
+UNMENTIONED_POST_OVERRIDE_FLAGS: frozenset[str] = frozenset({
+    "[allow-unmentioned-post]",
+})
+
 _WORKER_TAG_RE = re.compile(
     r"\[(?:grunt-low|grunt|q-scout|scout-low|scout|swarm-monitor"
     r"|neon-kernel|neon-research|neon-dyad|neon-high|neon"
@@ -114,7 +118,7 @@ _WORKER_TAG_RE = re.compile(
     r"|claude-exhausted|primary-exhausted|opus-exhausted"
     r"|allow-fork|allow-rationale|allow-red-audit|allow-spec-audit|allow-monitor|allow-long-worker"
     r"|allow-stepdown|allow-reread|allow-worker-edit|allow-test-edit"
-    r"|allow-empty-wait|allow-large-diff)\]",
+    r"|allow-empty-wait|allow-large-diff|allow-unmentioned-post)\]",
     re.IGNORECASE,
 )
 
@@ -126,7 +130,7 @@ _TURN_FLAG_RE = re.compile(
     r"|allow-fork|allow-rationale|allow-red-audit|allow-spec-audit"
     r"|allow-monitor|allow-schedule|allow-long-worker|allow-parent-reads"
     r"|allow-stepdown|allow-reread|allow-worker-edit|allow-test-edit"
-    r"|allow-empty-wait|allow-large-diff)\]",
+    r"|allow-empty-wait|allow-large-diff|allow-unmentioned-post)\]",
     re.IGNORECASE,
 )
 

@@ -31,12 +31,15 @@ from .guards import (
     EXECUTOR_OP_TOOLS,
     READ_TOOLS,
     SHELL_TOOLS,
+    _BoardCursorState,
     _canonicalize_path,
     _command_targets_locked_test_path,
     _evaluate_worker_horizon_limits,
+    _expand_truncated_tool_output,
     _extract_cmd_from_args,
     _extract_header_role_tags,
     _extract_message_header_tags,
+    _extract_own_board_seq,
     _extract_row_context_tokens,
     _extract_system_message_override,
     _extract_worker_name_from_header,
@@ -51,7 +54,12 @@ from .guards import (
     _is_mutating_shell_command,
     _is_non_worktree_gemini_state_path,
     _is_post_message_tool,
+    _is_read_board_tool,
     _is_readonly_worker_header,
+    _is_swarm_tool_error,
+    _is_swarm_tool_name,
+    _parse_nonneg_int_arg,
+    _parse_positive_seq,
     _transcript_conv_id,
     handle_schedule,
     handle_subagent,
@@ -73,6 +81,7 @@ from .quota import (
 )
 from .text import (
     BYPASS_TURN_FLAGS,
+    EMPTY_WAIT_OVERRIDE_FLAGS,
     INLINE_EDIT_TURN_FLAGS,
     LONG_WORKER_OVERRIDE_FLAGS,
     PARENT_READ_OVERRIDE_FLAGS,
@@ -827,6 +836,31 @@ def _replay_single_file(
     consecutive_failures = 0
     pending_claude_verify_ids: set[str] = set()
     pending_agy_calls: deque[tuple[str, bool]] = deque()
+    board_cursor = _BoardCursorState()
+    pending_board_calls: deque[tuple[str, str, dict[str, Any]]] = deque()
+    cc_board_tool_calls: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    def _apply_replay_board_result(
+        tname: str,
+        call_args: dict[str, Any],
+        res_status: str,
+        res_is_err: bool,
+        res_text: str,
+    ) -> None:
+        if _is_swarm_tool_error(res_status, res_is_err, res_text):
+            return
+        if _is_read_board_tool(tname):
+            board_cursor.apply_read_board_result(call_args, res_text)
+        elif _is_post_message_tool(tname):
+            board_cursor.apply_own_post_seq(
+                _extract_own_board_seq(tname, res_text),
+                fallback_increment=True,
+            )
+        elif _is_swarm_tool_name(tname) and str(call_args.get("action") or "").strip().lower() == "add":
+            board_cursor.apply_own_post_seq(
+                _extract_own_board_seq(tname, res_text),
+                fallback_increment=False,
+            )
     head_text = ""
     header_flags: set[str] = set()
     readonly_worker_role = ""
@@ -1296,6 +1330,9 @@ def _replay_single_file(
                     worker_turns = 0
                     worker_latest_context_tokens = 0
                     _set_worker_allow_long(False)
+                    board_cursor = _BoardCursorState()
+                    pending_board_calls.clear()
+                    cc_board_tool_calls.clear()
                     head_text = line[:_WORKER_HEADER_SCAN_BYTES]
                     header_flags, _ = _extract_header_role_tags(head_text)
                     readonly_worker_role = _is_readonly_worker_header(head_text)
@@ -1325,6 +1362,9 @@ def _replay_single_file(
                         worker_turns = 0
                         worker_latest_context_tokens = 0
                         _set_worker_allow_long(False)
+                        board_cursor = _BoardCursorState()
+                        pending_board_calls.clear()
+                        cc_board_tool_calls.clear()
                         head_text = line[:_WORKER_HEADER_SCAN_BYTES]
                         header_flags, _ = _extract_header_role_tags(head_text)
                         readonly_worker_role = _is_readonly_worker_header(head_text)
@@ -1332,6 +1372,7 @@ def _replay_single_file(
                         last_user_input = content
                         _reset_turn_edits()
                         _reset_task_polls()
+                        board_cursor.ingest_notice_text(content, is_worker_assignment=is_worker)
                         if "@" in content or worker_turns == 0:
                             _set_worker_allow_long(
                                 bool(_extract_message_header_tags(content) & LONG_WORKER_OVERRIDE_FLAGS)
@@ -1353,6 +1394,19 @@ def _replay_single_file(
                             btype = str(blk.get("type") or "").strip().lower()
                             if btype == "tool_result":
                                 tid = str(blk.get("tool_use_id") or "").strip()
+                                if tid and tid in cc_board_tool_calls:
+                                    bt_name, bt_args = cc_board_tool_calls.pop(tid)
+                                    res_is_err = bool(blk.get("is_error"))
+                                    res_txt = _expand_truncated_tool_output(
+                                        _flatten_content_text(blk.get("content"))
+                                    )
+                                    _apply_replay_board_result(
+                                        bt_name,
+                                        bt_args,
+                                        "ERROR" if res_is_err else "DONE",
+                                        res_is_err,
+                                        res_txt,
+                                    )
                                 if tid and tid in pending_claude_verify_ids:
                                     pending_claude_verify_ids.discard(tid)
                                     out_txt = _flatten_content_text(blk.get("content"))
@@ -1371,6 +1425,9 @@ def _replay_single_file(
                             last_user_input = "\n".join(prompt_parts)
                             _reset_turn_edits()
                             _reset_task_polls()
+                            board_cursor.ingest_notice_text(
+                                last_user_input, is_worker_assignment=is_worker
+                            )
                             if "@" in last_user_input or worker_turns == 0:
                                 _set_worker_allow_long(
                                     bool(
@@ -1414,7 +1471,35 @@ def _replay_single_file(
 
                             if parsed_in is None:
                                 continue
-                            if tname in ("Task", "Agent"):
+                            cc_tid = str(blk.get("id") or "").strip()
+                            if cc_tid and (
+                                _is_read_board_tool(tname)
+                                or _is_post_message_tool(tname)
+                                or _is_swarm_tool_name(tname)
+                            ):
+                                cc_board_tool_calls[cc_tid] = (tname, parsed_in)
+                            cc_turn_flags = extract_turn_flags(last_user_input)
+                            if is_swarm_wait_tool(tname):
+                                if not (cc_turn_flags & (BYPASS_TURN_FLAGS | EMPTY_WAIT_OVERRIDE_FLAGS)):
+                                    req_since_cc = _parse_nonneg_int_arg(parsed_in.get("since"))
+                                    if board_cursor.is_wait_unread(req_since_cc):
+                                        acc.prevented_hazards["swarm_wait_deadlock_blocks"] += 1
+                                        acc.rule_counts["swarm.wait_unread_board_denied"] = (
+                                            acc.rule_counts.get("swarm.wait_unread_board_denied", 0) + 1
+                                        )
+                            elif tname == "schedule" or tname_low.endswith(
+                                ("__schedule", "/schedule", ".schedule")
+                            ):
+                                if not (cc_turn_flags & BYPASS_TURN_FLAGS):
+                                    sch_cc = handle_schedule(
+                                        parsed_in, active_model_name, last_user_input, "", cc_cfg
+                                    )
+                                    if sch_cc.get("decision") == "deny":
+                                        acc.prevented_hazards["polling_schedule_blocks"] += 1
+                                        acc.rule_counts["executor.polling_schedule_denied"] = (
+                                            acc.rule_counts.get("executor.polling_schedule_denied", 0) + 1
+                                        )
+                            elif tname in ("Task", "Agent"):
                                 sub_type = str(parsed_in.get("subagent_type") or "").strip().lower()
                                 if sub_type and sub_type in {s.lower() for s in cc_cfg.specialist_subagents}:
                                     continue
@@ -1524,9 +1609,13 @@ def _replay_single_file(
                         consecutive_failures = 0
                         pending_agy_calls.clear()
                         pending_claude_verify_ids.clear()
+                        board_cursor = _BoardCursorState()
+                        pending_board_calls.clear()
+                        cc_board_tool_calls.clear()
                         head_text = line[:_WORKER_HEADER_SCAN_BYTES]
                         header_flags, _ = _extract_header_role_tags(head_text)
                         readonly_worker_role = _is_readonly_worker_header(head_text)
+                    board_cursor.ingest_notice_text(txt, is_worker_assignment=is_worker)
                     qstate.ingest_system_quota_error(
                         obj,
                         txt,
@@ -1554,6 +1643,11 @@ def _replay_single_file(
                 if row_type_upper == "POST_MESSAGE":
                     consecutive_failures = 0
                     pending_agy_calls.clear()
+                    pm_txt = _flatten_content_text(obj.get("content"))
+                    pm_seq = _parse_positive_seq(obj.get("seq")) or _extract_own_board_seq(
+                        "post_message", pm_txt
+                    )
+                    board_cursor.apply_own_post_seq(pm_seq, fallback_increment=True)
                     continue
 
                 # Antigravity PLANNER_RESPONSE / TOOL_CALL
@@ -1566,6 +1660,7 @@ def _replay_single_file(
                             if row_ctx > 0:
                                 worker_latest_context_tokens = row_ctx
                         pending_agy_calls.clear()
+                        pending_board_calls.clear()
                     raw_calls = obj.get("tool_calls") or obj.get("toolCalls")
                     calls: list[Any]
                     if isinstance(raw_calls, list):
@@ -1633,6 +1728,7 @@ def _replay_single_file(
                             pending_agy_calls.append((tid, is_verify))
 
                         parsed_a = _parse_tool_args(raw_a)
+                        pending_board_calls.append((tid, tname, parsed_a or {}))
                         is_mt = tname_low == "manage_task" or tname_low.endswith(
                             ("__manage_task", "/manage_task", ".manage_task")
                         )
@@ -1644,11 +1740,17 @@ def _replay_single_file(
                         if is_mt:
                             _simulate_manage_task(parsed_a, agy_cfg)
                         elif is_swarm_wait_tool(tname):
-                            if not is_worker and batch_has_swarm_add and not (turn_flags & BYPASS_TURN_FLAGS):
-                                acc.prevented_hazards["swarm_wait_deadlock_blocks"] += 1
-                                acc.rule_counts["swarm.wait_same_turn_add_denied"] = (
-                                    acc.rule_counts.get("swarm.wait_same_turn_add_denied", 0) + 1
-                                )
+                            if not (turn_flags & (BYPASS_TURN_FLAGS | EMPTY_WAIT_OVERRIDE_FLAGS)):
+                                if not is_worker and batch_has_swarm_add:
+                                    acc.prevented_hazards["swarm_wait_deadlock_blocks"] += 1
+                                    acc.rule_counts["swarm.wait_same_turn_add_denied"] = (
+                                        acc.rule_counts.get("swarm.wait_same_turn_add_denied", 0) + 1
+                                    )
+                                elif board_cursor.is_wait_unread(_parse_nonneg_int_arg(parsed_a.get("since"))):
+                                    acc.prevented_hazards["swarm_wait_deadlock_blocks"] += 1
+                                    acc.rule_counts["swarm.wait_unread_board_denied"] = (
+                                        acc.rule_counts.get("swarm.wait_unread_board_denied", 0) + 1
+                                    )
                         elif is_swarm_control_tool(tname):
                             _simulate_swarm_dispatch(parsed_a, agy_cfg)
                         elif tname == "invoke_subagent":
@@ -1731,6 +1833,35 @@ def _replay_single_file(
                 )
                 if not observed_output and not step_tid and not is_self_verify:
                     continue
+
+                matched_board_call: tuple[str, dict[str, Any]] | None = None
+                if step_tid:
+                    for idx_b, (pb_id, pb_name, pb_args) in enumerate(pending_board_calls):
+                        if pb_id == step_tid:
+                            del pending_board_calls[idx_b]
+                            matched_board_call = (pb_name, pb_args)
+                            break
+                if matched_board_call is None and pending_board_calls and (
+                    not step_tid or not any(pb_id for pb_id, _, _ in pending_board_calls)
+                ):
+                    _, pb_name, pb_args = pending_board_calls.popleft()
+                    matched_board_call = (pb_name, pb_args)
+                if matched_board_call is not None:
+                    res_status = str(obj.get("status") or "").strip().upper()
+                    res_is_err = bool(obj.get("is_error")) or res_status == "ERROR"
+                    raw_out = (
+                        obj.get("content")
+                        if "content" in obj
+                        else (obj.get("output") if "output" in obj else obj.get("result"))
+                    )
+                    res_text = _expand_truncated_tool_output(_flatten_content_text(raw_out))
+                    _apply_replay_board_result(
+                        matched_board_call[0],
+                        matched_board_call[1],
+                        res_status,
+                        res_is_err,
+                        res_text,
+                    )
 
                 matched_verify: bool | None = None
                 if step_tid:

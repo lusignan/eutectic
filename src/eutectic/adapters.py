@@ -24,11 +24,13 @@ from .guards import (
     ensure_worker_diff_baseline,
     handle_edit,
     handle_manage_task,
+    handle_post_message,
     handle_read_or_executor_op,
     handle_schedule,
     handle_swarm_wait,
     infer_claude_last_user_input,
     is_parent_executor,
+    is_post_message_tool,
     is_swarm_or_kernel_transcript,
     is_swarm_wait_tool,
     resolve_transcript_path,
@@ -333,11 +335,21 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
         )
         return format_claude_code_pre_tool_output(exp, tool_input)
 
-    # Case B: MCP or native swarm tool calls inside Claude Code (including swarm_wait guard)
+    # Case B: MCP or native swarm tool calls inside Claude Code (including swarm_wait & post_message guards)
     if is_swarm_wait_tool(tool_name):
-        wait_res = handle_swarm_wait(tool_input, last_input, transcript_path, cfg, conv_id=conv_id)
+        wait_res = handle_swarm_wait(
+            tool_input, last_input, transcript_path, cfg, conv_id=conv_id, cwd=cwd
+        )
         if wait_res.get("decision") == "deny":
             return _claude_code_deny(str(wait_res.get("reason") or "Swarm wait denied."))
+        return {}
+
+    if is_post_message_tool(tool_name):
+        post_res = handle_post_message(
+            tool_input, last_input, transcript_path, cfg, cwd=cwd
+        )
+        if post_res.get("decision") == "deny":
+            return _claude_code_deny(str(post_res.get("reason") or "Worker post_message denied."))
         return {}
 
     if is_swarm_control_tool(tool_name):
@@ -349,6 +361,16 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             conv_id=conv_id,
         )
         return format_claude_code_pre_tool_output(exp, tool_input)
+
+    if tool_name == "schedule" or tool_name.lower().endswith(("__schedule", "/schedule", ".schedule")):
+        parent_model = (
+            str(payload.get("model") or os.environ.get("CLAUDE_MODEL") or "").strip().lower()
+            or infer_transcript_model(transcript_path)
+        )
+        sched_res = handle_schedule(tool_input, parent_model, last_input, transcript_path, cfg)
+        if sched_res.get("decision") == "deny":
+            return _claude_code_deny(str(sched_res.get("reason") or "Polling schedule denied."))
+        return {}
 
     # Case C: Inline file edits (worker horizon/POLA/test-lock/trajectory + Architect parent edit cap)
     if tool_name in CLAUDE_CODE_EDIT_TOOLS:
@@ -692,7 +714,12 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
 
     if is_swarm_wait_tool(tool_name):
         return _to_gemini_cli_resp(
-            handle_swarm_wait(tool_input, last_input, transcript_path, cfg, conv_id=conv_id)
+            handle_swarm_wait(tool_input, last_input, transcript_path, cfg, conv_id=conv_id, cwd=cwd)
+        )
+
+    if is_post_message_tool(tool_name):
+        return _to_gemini_cli_resp(
+            handle_post_message(tool_input, last_input, transcript_path, cfg, cwd=cwd)
         )
 
     if is_swarm_control_tool(tool_name):
