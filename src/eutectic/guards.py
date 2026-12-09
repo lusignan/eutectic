@@ -10,10 +10,12 @@ import os
 import posixpath
 import re
 import secrets
+import shlex
 import stat
 import subprocess
 import tempfile
 import time
+import urllib.parse
 from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
@@ -243,7 +245,11 @@ _NODE_INLINE_WRITE_RE = re.compile(
 
 _WORKER_HEADER_SCAN_BYTES = 16_384
 _TAG_PREFIXED_HEADER_LINE_RE = re.compile(r"^(?:@[a-z0-9_-]+\s+)?\[", re.IGNORECASE)
-_TRUNCATED_STEP_OUTPUT_RE = re.compile(r"(?:file://)?(/[^\s\"'<>)]+/steps/\d+/output\.txt)")
+_TRUNCATED_STEP_OUTPUT_RE = re.compile(
+    r"(?P<scheme>file://(?:localhost)?)?"
+    r"(?P<path>(?:/|[A-Za-z]:[\\/])[^\s\"'<>)]+[\\/]steps[\\/]\d+[\\/]output\.txt)"
+)
+_WINDOWS_URI_DRIVE_RE = re.compile(r"^/[A-Za-z]:[\\/]")
 _SWARM_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]*)", re.IGNORECASE)
 _SWARM_BOARD_NOTIFY_RE = re.compile(r"\[swarm\]\s+new\s+board\s+message\s+#(\d+)\b", re.IGNORECASE)
 _INLINE_PATH_LITERAL_RE = re.compile(r"""['"]([^'"\n]{2,260})['"]""")
@@ -1599,7 +1605,9 @@ def _has_unsafe_shell_redirection(
             target = "".join(target_chars).strip()
             canon_target = _canonicalize_path(target)
             safe_target = canon_target == "/dev/null" or (
-                canon_target.startswith("/tmp/") and ".." not in target
+                canon_target.startswith("/tmp/")
+                and ".." not in target
+                and not _is_control_plane_state_path(target)
             )
             if not safe_target:
                 return True
@@ -4642,26 +4650,60 @@ def _normalize_shell_cmd(cmd: str) -> str:
     return " ".join(cmd.strip().split())
 
 
+def _extract_cmd_path_candidates(cmd: str) -> list[str]:
+    """Collect candidate file-path tokens from a shell command (POSIX and Windows paths)."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_tok: str) -> None:
+        cand = raw_tok.strip().strip("'\"")
+        if not cand or cand.startswith("-") or len(cand) > 260 or cand in (".", ".."):
+            return
+        if cand not in seen:
+            seen.add(cand)
+            candidates.append(cand)
+
+    for seg in _split_shell_command_segments(cmd):
+        for tok in seg[1:]:
+            if tok:
+                _add(tok)
+
+    if "\\" in cmd:
+        try:
+            lex = shlex.shlex(cmd, posix=False, punctuation_chars=True)
+            lex.whitespace_split = True
+            raw_tokens = list(lex)
+        except ValueError:
+            raw_tokens = re.split(r"[\s;&|<>()]+", cmd)
+        at_cmd_head = True
+        for raw_tok in raw_tokens:
+            if not raw_tok:
+                continue
+            if raw_tok in (";", "&", "&&", "|", "||", "(", ")"):
+                at_cmd_head = True
+                continue
+            if at_cmd_head:
+                at_cmd_head = False
+                continue
+            if "\\" in raw_tok:
+                _add(raw_tok)
+    return candidates
+
+
 def _extract_existing_cmd_paths(cmd: str) -> list[Path]:
     """Collect existing file paths directly referenced by tokens in a shell command."""
     found: list[Path] = []
     seen: set[str] = set()
-    for seg in _split_shell_command_segments(cmd):
-        for tok in seg[1:]:
-            if not tok or tok.startswith("-"):
-                continue
-            cand = tok.strip().strip("'\"")
-            if not cand or len(cand) > 260 or cand in (".", ".."):
-                continue
-            try:
-                p = Path(cand).expanduser()
-                if p.is_file():
-                    key = str(p.resolve())
-                    if key not in seen:
-                        seen.add(key)
-                        found.append(p)
-            except OSError:
-                continue
+    for cand in _extract_cmd_path_candidates(cmd):
+        try:
+            p = Path(cand).expanduser()
+            if p.is_file():
+                key = str(p.resolve())
+                if key not in seen:
+                    seen.add(key)
+                    found.append(p)
+        except OSError:
+            continue
     return found
 
 
@@ -4986,14 +5028,31 @@ def check_shell_pre_verbose_advisory(
     return ""
 
 
-def _expand_truncated_tool_output(content: str) -> str:
-    """Read Antigravity's full steps/<idx>/output.txt file when a tool result was truncated."""
-    if not content or "/steps/" not in content or "output.txt" not in content:
-        return content
+def _parse_truncated_step_output_path(content: str) -> str:
+    """Extract and normalize a truncated steps/<idx>/output.txt path or file:// URI."""
+    if (
+        not content
+        or "output.txt" not in content
+        or ("/steps/" not in content and "\\steps\\" not in content)
+    ):
+        return ""
     m = _TRUNCATED_STEP_OUTPUT_RE.search(content)
     if m is None:
+        return ""
+    raw_path = m.group("path")
+    if m.group("scheme"):
+        raw_path = urllib.parse.unquote(raw_path)
+        if _WINDOWS_URI_DRIVE_RE.match(raw_path):
+            raw_path = raw_path[1:]
+    return raw_path
+
+
+def _expand_truncated_tool_output(content: str) -> str:
+    """Read Antigravity's full steps/<idx>/output.txt file when a tool result was truncated."""
+    parsed_path = _parse_truncated_step_output_path(content)
+    if not parsed_path:
         return content
-    out_path = Path(m.group(1))
+    out_path = Path(parsed_path)
     try:
         if out_path.is_file() and out_path.stat().st_size <= 2_097_152:
             full_text = out_path.read_text(encoding="utf-8", errors="ignore")

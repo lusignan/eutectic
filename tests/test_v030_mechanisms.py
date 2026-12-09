@@ -1617,6 +1617,12 @@ class TestV030Mechanisms(RouterTestBase):
             7_000,
             f"rules/AGENTS.md exceeded 7,000-byte startup-tax ceiling ({len(rule_bytes)} bytes)",
         )
+        crlf_bytes = rule_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        self.assertLessEqual(
+            len(crlf_bytes),
+            7_000,
+            f"rules/AGENTS.md exceeded 7,000-byte CRLF ceiling ({len(crlf_bytes)} bytes)",
+        )
 
     def test_path_canonicalization_prevents_internal_state_and_test_lock_traversal(self) -> None:
         # 1. _is_locked_test_path collapses dot segments before matching and preserves leading dot dirs

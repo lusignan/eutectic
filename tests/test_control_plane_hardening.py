@@ -62,10 +62,21 @@ from eutectic import (
 )
 from eutectic.guards import (
     _compute_worker_diff_baseline_hmac,
+    _extract_cmd_path_candidates,
     _load_or_create_state_hmac_key,
+    _parse_truncated_step_output_path,
     _read_worker_diff_baseline_file,
     _worker_diff_baseline_path,
 )
+
+
+def _norm_readlink_target(link_path: Path) -> str:
+    raw = os.readlink(link_path)
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
 
 
 def _git_init_repo(repo_dir: Path) -> None:
@@ -299,6 +310,44 @@ class TestControlPlaneHardening(RouterTestBase):
         )
         self.assertEqual(res_fail_add["decision"], "deny")
         self.assertIn("[swarm.wait_without_active_worker_denied]", res_fail_add["reason"])
+
+        # Cross-platform truncated-output URI/path parsing (POSIX, RFC 8089 Windows file:///, raw backslash).
+        self.assertEqual(
+            _parse_truncated_step_output_path(
+                "Truncated output. Full output at file:///tmp/abc/steps/12/output.txt."
+            ),
+            "/tmp/abc/steps/12/output.txt",
+        )
+        self.assertEqual(
+            _parse_truncated_step_output_path(
+                "Truncated output. Full output at file:///C:/Temp/work/steps/12/output.txt."
+            ),
+            "C:/Temp/work/steps/12/output.txt",
+        )
+        self.assertEqual(
+            _parse_truncated_step_output_path(
+                "Truncated output. Full output at file:///C:/Temp/Work%20Dir/steps/12/output.txt."
+            ),
+            "C:/Temp/Work Dir/steps/12/output.txt",
+        )
+        self.assertEqual(
+            _parse_truncated_step_output_path(
+                "Truncated output. Full output at file://localhost/C:/Temp/work/steps/12/output.txt."
+            ),
+            "C:/Temp/work/steps/12/output.txt",
+        )
+        self.assertEqual(
+            _parse_truncated_step_output_path(
+                r"Truncated output. Full output at file://C:\Temp\RUNNER~1\AppData\Local\Temp\tmp1\steps\12\output.txt."
+            ),
+            r"C:\Temp\RUNNER~1\AppData\Local\Temp\tmp1\steps\12\output.txt",
+        )
+        self.assertEqual(
+            _parse_truncated_step_output_path(
+                r"Truncated output. Full output at C:\Temp\RUNNER~1\AppData\Local\Temp\tmp1\steps\12\output.txt."
+            ),
+            r"C:\Temp\RUNNER~1\AppData\Local\Temp\tmp1\steps\12\output.txt",
+        )
 
         # 2. Truncated swarm(status) pointing to steps/12/output.txt shows all workers waiting -> denied;
         #    subsequent post_message @worker wakes worker -> allowed; read_board [done] -> denied again.
@@ -889,6 +938,18 @@ class TestControlPlaneHardening(RouterTestBase):
             check_unchanged_duplicate_shell(
                 {"CommandLine": f"grep -n x {sample_file}"}, "", str(dup_sh_tr)
             )
+        )
+        # Windows backslash drive-letter paths and POSIX escaped-space paths are both preserved.
+        win_unquoted = r"C:\Temp\RUNNER~1\AppData\Local\Temp\tmp_abc\sample.py"
+        win_quoted = r"C:\Temp\Work Dir\AppData\Local\Temp\sample.py"
+        self.assertIn(win_unquoted, _extract_cmd_path_candidates(f"grep -n x {win_unquoted}"))
+        self.assertIn(
+            win_quoted,
+            _extract_cmd_path_candidates(f'grep -n x "{win_quoted}" && echo ok'),
+        )
+        self.assertIn(
+            "/tmp/my dir/sample.py",
+            _extract_cmd_path_candidates(r"grep -n x /tmp/my\ dir/sample.py"),
         )
 
         # PostToolUse stdout-bloat advisory preserved via adapters AND suite_dispatch!
@@ -4597,6 +4658,8 @@ class TestControlPlaneHardening(RouterTestBase):
             f"echo '{{}}' > {baseline_file}",
             f"rm -f {baseline_file}",
             f"mv /tmp/forged.json {baseline_file}",
+            "echo '{}' > /tmp/tmp_ci_cache/worker_diff_baselines/abcdef0123456789abcdef01.json",
+            "echo '{}' > /tmp/eutectic_worker_diff_baselines_1000/abcdef0123456789abcdef01.json",
             'echo "{}" > "$EUTECTIC_CACHE_DIR/worker_diff_baselines/abcdef0123456789abcdef01.json"',
             "echo '{}' > ~/.gemini/antigravity/cache/eutectic/worker_diff_baselines/abcdef0123456789abcdef01.json",
         )
@@ -4613,6 +4676,19 @@ class TestControlPlaneHardening(RouterTestBase):
             )
             self.assertEqual(ag_res["decision"], "deny", f"Antigravity failed to deny: {cmd}")
             self.assertIn("[worker.control_plane_state_tamper_denied]", ag_res["reason"])
+
+        # Benign /tmp log redirection outside control-plane state remains allowed.
+        benign_tmp_res = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv_id,
+                "cwd": str(self.tmp_dir),
+                "modelName": self.models.builder_high,
+                "transcriptPath": str(worker_tr),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo ok > /tmp/verify.log"}},
+            }
+        )
+        self.assertEqual(benign_tmp_res["decision"], "allow")
 
         # Cross-harness parity: Claude Code Bash and Gemini CLI run_shell_command.
         cc_res = decide(
@@ -4951,7 +5027,10 @@ class TestControlPlaneHardening(RouterTestBase):
             )
         )
         self.assertTrue(baseline_path.is_symlink())
-        self.assertEqual(os.readlink(baseline_path), str(external_target))
+        self.assertEqual(
+            os.path.normcase(_norm_readlink_target(baseline_path)),
+            os.path.normcase(str(external_target)),
+        )
         self.assertEqual(external_target.read_text(encoding="utf-8"), external_payload)
 
         # Introduce +5000 net source LOC across 25 files (200 LOC each, under single-file cap).
@@ -5016,7 +5095,10 @@ class TestControlPlaneHardening(RouterTestBase):
         self.assertEqual(decide_deny["decision"], "deny")
         self.assertIn("[worker.diff_blast_radius_exceeded]", decide_deny["reason"])
         self.assertTrue(baseline_path.is_symlink())
-        self.assertEqual(os.readlink(baseline_path), str(external_target))
+        self.assertEqual(
+            os.path.normcase(_norm_readlink_target(baseline_path)),
+            os.path.normcase(str(external_target)),
+        )
         self.assertEqual(external_target.read_text(encoding="utf-8"), external_payload)
 
         # Dangling symlink in worker_diff_baselines/ must also fail closed without overwriting.
@@ -5066,7 +5148,10 @@ class TestControlPlaneHardening(RouterTestBase):
         self.assertEqual(dangling_deny["decision"], "deny")
         self.assertIn("[worker.diff_blast_radius_exceeded]", dangling_deny["reason"])
         self.assertTrue(dangling_path.is_symlink())
-        self.assertEqual(os.readlink(dangling_path), str(dangling_target))
+        self.assertEqual(
+            os.path.normcase(_norm_readlink_target(dangling_path)),
+            os.path.normcase(str(dangling_target)),
+        )
         self.assertFalse(dangling_target.exists())
 
     def test_relative_parent_traversal_targeting_control_plane_state_denied(self) -> None:
