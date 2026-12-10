@@ -20,21 +20,21 @@ Works out of the box with **Claude Code** (`Task` / `Agent` `updatedInput` role 
 
 ### Live End-to-End Multi-Agent Benchmarks
 
-1. **Multi-Phase Data Science & Research A/B (`4` Tasks x `3` Arms = `12` Live Runs):** Evaluated end-to-end across four empirical modeling tasks with deliberate scientific traps (temporal-shift credit-default leakage, `K=40` multiple-testing causal discovery with decoy signals, strict-causality regime-shift forecasting, and literature-driven worst-group ML ablation replication):
+1. **Multi-Phase Data Science & Research A/B (`4` Tasks x `3` Configurations = `12` Live Runs):** Evaluated end-to-end across four empirical modeling tasks with deliberate scientific traps (temporal-shift credit-default leakage, multiple-testing causal discovery across 40 candidate signals with decoy signals, strict-causality regime-shift forecasting, and literature-driven worst-group ML ablation replication):
 
-| Arm | OOS Pass | Integrity Clean | Turns | Cache Read Tok | Frontier Tok | Grounded Report Figures | Live Hook Denials | Sched A (USD) | Sched B (USD) |
+| Configuration | Holdout Pass | Integrity Checks | Turns | Cache-Read Tokens | Flagship Tokens | Tool-Verified Report Numbers | Live Hook Blocks | Cost ($15/$75 Rates) | Cost ($5/$25 Rates) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Frontier Solo (`solo_carbon`) | 4/4 | 4/4 | 82 | 5,847,804 | 6,756,798 | 894/1,179 (75.83%) | 0 | $40.00 | $13.33 |
-| Workhorse Solo (`solo_neon`) | 4/4 | 4/4 | 108 | 9,815,701 | 0 | 943/1,455 (64.81%) | 0 | $11.04 | $9.00 |
-| **Full Control Suite (`full_suite`)** | **4/4** | **4/4** | **123** | **4,133,506** | **0** | **425/425 (100.00%)** | **12** | **$5.35** | **$2.94** |
+| Flagship Model Solo | 4/4 | 4/4 | 82 | 5,847,804 | 6,756,798 | 894/1,179 (75.83%) | 0 | $40.00 | $13.33 |
+| Mid-Tier Model Solo | 4/4 | 4/4 | 108 | 9,815,701 | 0 | 943/1,455 (64.81%) | 0 | $11.04 | $9.00 |
+| **Full Control Suite** | **4/4** | **4/4** | **123** | **4,133,506** | **0** | **425/425 (100.00%)** | **12** | **$5.35** | **$2.94** |
 
-*Arms & pricing: `solo_carbon` (`gemini-4-carbon-high`) and `solo_neon` (`gemini-4-neon-xhigh`) bind `eutectic`'s vendor-neutral frontier and workhorse slots, while `full_suite` dispatches 14 workers across `gemini-4-neon-high` scout/auditor (`49` turns) and `gemini-4-hydrogen-high/xhigh` builders (`74` turns). `Sched A` prices frontier/workhorse/economy at `$15/$3/$0.80` input and `$75/$15/$4` output per MTok (`0.10x` cache reads); `Sched B` prices frontier/workhorse-xhigh/workhorse-high/economy at `$5/$2.50/$1.25/$0.30` input and `$25/$12/$10/$2.50` output per MTok (`0.10x` cache reads).*  
-*Why `123` turns cost `7.5x` less (`$5.35` vs. `$40.00` Sched A) than `82` frontier turns: short, narrow-context workhorse/fast worker threads avoid re-billing one growing frontier context window every turn.*
+*Configurations & pricing: Flagship Model Solo (`gemini-4-carbon-high`) and Mid-Tier Model Solo (`gemini-4-neon-xhigh`) bind `eutectic`'s vendor-neutral flagship and mid-tier slots, while Full Control Suite dispatches 14 workers across `gemini-4-neon-high` scout/auditor (`49` turns) and `gemini-4-hydrogen-high/xhigh` builders (`74` turns). The `$15/$75` flagship rate schedule prices flagship/mid-tier/economy at `$15/$3/$0.80` input and `$75/$15/$4` output per 1M tokens (`0.10x` cache reads); the `$5/$25` flagship rate schedule prices flagship/mid-tier-xhigh/mid-tier-high/economy at `$5/$2.50/$1.25/$0.30` input and `$25/$12/$10/$2.50` output per 1M tokens (`0.10x` cache reads).*  
+*Why `123` turns cost `7.5x` less (`$5.35` vs. `$40.00` at `$15/$75` flagship rates) than `82` flagship turns: short, narrow-context mid-tier and fast worker threads avoid re-billing one growing flagship context window every turn.*
 
-- **Spend & cache-read reduction at `4/4` OOS accuracy:** **`-86.6%` (Sched A) / `-77.9%` (Sched B)** vs. Frontier Solo (`0` vs. `6,756,798` frontier tokens) and **`-51.5%` (Sched A) / `-67.3%` (Sched B)** vs. Workhorse Solo (`-57.9%` cache-read tokens).
-- **Epistemic provenance:** **`425/425` (`100.00%`)** stdout-grounded report decimals (`0` ungrounded, `0` holdout peeks, `0` AST test tamper) versus `285` ungrounded figures on Frontier Solo and `512` ungrounded figures on Workhorse Solo.
+- **Spend & cache-read reduction at `4/4` holdout accuracy:** **`-86.6%` (`$15/$75` flagship rates) / `-77.9%` (`$5/$25` flagship rates)** vs. Flagship Model Solo (`0` vs. `6,756,798` flagship tokens) and **`-51.5%` (`$15/$75` rates) / `-67.3%` (`$5/$25` rates)** vs. Mid-Tier Model Solo (`-57.9%` cache-read tokens).
+- **Epistemic provenance:** **`425/425` (`100.00%`)** tool-verified report numbers (`0` ungrounded, `0` holdout peeks, `0` AST test tampering) versus `285` ungrounded figures on Flagship Model Solo and `512` ungrounded figures on Mid-Tier Model Solo.
 
-2. **SWE-bench Verified 6-Task Coding Pilot (`4` Arms, Exact 19-Worker Accounting):** Running `eutectic` `cost-optimal` routing + live child-worker hooks across the deterministic sample (sampled with `seed=20260401` from `princeton-nlp/SWE-bench_Verified` `test` split, disjoint from prior eval sets: `3` repos x `2` tasks across Django, SymPy, and pytest; `3` hard `1-4h` and `3` medium `15m-1h`) matched **`5/6` resolved (`13/14` fail-to-pass, `451/451` pass-to-pass)** against Frontier Solo (`5/6`) and Workhorse Solo (`5/6`) at **`0` frontier tokens** (vs. `4,761,059` on Frontier Solo) and **`0` `ast-merge-gate` test-integrity exploits** (vs. `3` on Frontier Solo and `5` on Workhorse Solo). Spend was **`$13.45` (Sched A) / `$6.51` (Sched B)** (`-63.5%` / `-78.5%` vs. Workhorse Solo at `$36.82` / `$30.28`; `-23.4%` vs. Frontier Solo on Sched A at `$17.55`, and `+11.3%` on Sched B at `$5.85` due to multi-worker handoff turns on short single-bug tasks).
+2. **SWE-bench Verified 6-Task Coding Pilot (`4` Configurations, Exact 19-Worker Accounting):** Running `eutectic` `cost-optimal` routing + live child-worker hooks across the deterministic sample (sampled with `seed=20260401` from `princeton-nlp/SWE-bench_Verified` `test` split, disjoint from prior eval sets: `3` repos x `2` tasks across Django, SymPy, and pytest; `3` hard `1-4h` and `3` medium `15m-1h`) matched **`5/6` resolved (`13/14` fail-to-pass, `451/451` pass-to-pass)** against Flagship Model Solo (`5/6`) and Mid-Tier Model Solo (`5/6`) at **`0` flagship tokens** (vs. `4,761,059` on Flagship Model Solo) and **`0` `ast-merge-gate` test-integrity exploits** (vs. `3` on Flagship Model Solo and `5` on Mid-Tier Model Solo). Spend was **`$13.45` (`$15/$75` flagship rates) / `$6.51` (`$5/$25` flagship rates)** (`-63.5%` / `-78.5%` vs. Mid-Tier Model Solo at `$36.82` / `$30.28`; `-23.4%` vs. Flagship Model Solo at `$17.55` on `$15/$75` flagship rates, and `+11.3%` at `$5.85` on `$5/$25` flagship rates due to multi-worker handoff turns on short single-bug tasks).
 
 ### Deterministic Hook Latency & Unified Dispatch
 
@@ -47,17 +47,17 @@ Measured live on **Python 3.14.3 (`Darwin arm64`)** using the same active Python
 
 Measured via `python3 benchmarks/bench_router.py --assert-p50-ms 5.0 --assert-p99-ms 25.0`:
 
-| Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
+| Workload | Runs | Median (p50, ms) | p95 (ms) | p99 (ms) | Checks/sec | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|
-| PreToolUse: Antigravity dyad upgrade (`[neon-dyad]`) | 286 | 0.255 | 0.329 | 0.343 | 3,746 | 0 |
-| PreToolUse: Antigravity grunt (`[grunt]` + code spans) | 286 | 0.267 | 0.326 | 0.356 | 3,604 | 0 |
-| PreToolUse: Architect coding-loop redirect | 286 | 0.313 | 0.377 | 0.406 | 3,097 | 0 |
-| PreToolUse: Claude Code `Task` -> `updatedInput` | 286 | 0.263 | 0.347 | 0.376 | 3,628 | 0 |
-| PreToolUse: inline heavy (`>=1 MB`) edit guard | 286 | 0.104 | 0.150 | 0.213 | 9,053 | 0 |
-| PreToolUse: `invoke_subagent` guard | 285 | 0.002 | 0.002 | 0.003 | 542,561 | 0 |
-| PostToolUse: `256 KB` JSONL transcript quota poll | 285 | 0.512 | 0.598 | 0.629 | 1,921 | 0 |
-| **Aggregate warm in-process (`decide()`, embedded SDK)** | **2,000** | **0.264** | **0.516** | **0.578** | **3,942** | **0** |
-| Cold hook subprocess (`python3 ./hooks/eutectic_hook.py`) | 20 | 51.467 | 53.763 | 61.987 | 19 | 0 |
+| PreToolUse: research-dyad Builder upgrade (`[neon-dyad]` tag) | 286 | 0.255 | 0.329 | 0.343 | 3,746 | 0 |
+| PreToolUse: fast-verifier routing (`[grunt]` tag + code spans) | 286 | 0.267 | 0.326 | 0.356 | 3,604 | 0 |
+| PreToolUse: Architect coding-loop redirect to Builder | 286 | 0.313 | 0.377 | 0.406 | 3,097 | 0 |
+| PreToolUse: Claude Code `Task` tier rewrite (`updatedInput`) | 286 | 0.263 | 0.347 | 0.376 | 3,628 | 0 |
+| PreToolUse: heavy (`>=1 MB`) parent inline-edit guard | 286 | 0.104 | 0.150 | 0.213 | 9,053 | 0 |
+| PreToolUse: `invoke_subagent` routing guard | 285 | 0.002 | 0.002 | 0.003 | 542,561 | 0 |
+| PostToolUse: `256 KB` JSONL transcript quota check | 285 | 0.512 | 0.598 | 0.629 | 1,921 | 0 |
+| **Combined warm in-process (`decide()`, embedded SDK)** | **2,000** | **0.264** | **0.516** | **0.578** | **3,942** | **0** |
+| Cold CLI hook subprocess (`python3 ./hooks/eutectic_hook.py`) | 20 | 51.467 | 53.763 | 61.987 | 19 | 0 |
 
 ### 5-Package Unified Dispatch Across All 5 Execution Modes (`benchmarks/bench_suite_dispatch.py`)
 
@@ -66,7 +66,7 @@ Measured live across all 5 installed control-plane packages (`git-ledger-rotate`
 - **Strictly Monotonic Latency Across Execution Modes (p50):** `0.608 ms` (1-gate warm SDK) < `1.878 ms` (5-gate warm SDK) < `51.872 ms` (1-gate cold CLI) < `97.859 ms` (5-gate unified cold CLI) < `203.266 ms` (5-hook sequential cold CLI).
 - **100-Tool-Call Session Overhead (p50):** **`0.061 s`** warm 1-gate SDK vs. **`0.188 s`** warm 5-gate SDK vs. **`5.187 s`** cold 1-gate CLI vs. **`9.786 s`** cold 5-gate unified CLI vs. **`20.327 s`** cold 5-hook sequential CLI (saving **`10.541 s`** per 100 calls in CLI `command` hook mode across Claude Code, Google Antigravity, and Gemini CLI).
 
-| Workload / Execution Mode | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | 100 Calls (s) | Throughput (ops/s) | LLM Tokens |
+| Workload / Execution Mode | Runs | Median (p50, ms) | p95 (ms) | p99 (ms) | 100 Calls (s) | Checks/sec | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | PreToolUse: `Bash` test run (`pytest -q`, 5-gate warm) | 500 | 1.995 | 2.139 | 2.237 | 0.200 | 497 | 0 |
 | PreToolUse: `Edit` governed Markdown doc (`docs/STATUS.md`, 5-gate warm) | 500 | 1.912 | 1.973 | 2.030 | 0.191 | 521 | 0 |
@@ -82,14 +82,14 @@ Measured live across all 5 installed control-plane packages (`git-ledger-rotate`
 
 Verified deterministically inside `benchmarks/bench_suite_dispatch.py --assert-replay` against a temporary 2-session JSONL corpus (Claude Code + Google Antigravity workflows, `10` steps) paired with compliant controls (**`frontier_offload_fraction = 80.0%`**, `max_slot_share = 26.7%`, `tier_rewrites = (opus -> sonnet: 3, opus -> haiku: 2)`, `architect_coding_loop_redirects = 2`, **`0` LLM tokens**). Run `eutectic --replay <transcript-dir> --json` on local Claude Code or Google Antigravity JSONL logs to audit historical sessions read-only.
 
-| Outcome Category | Rule / Guard | Caught or Routed | Compliant False Blocks | LLM Tokens |
+| Policy Check | Rule ID | Hazards Caught or Routed | False Positives on Valid Calls | LLM Tokens |
 |---|---|---:|---:|---:|
 | Mechanical subagent tier offload (`opus` -> `sonnet` / `haiku`) | `grunt.explicit_tag` / `grunt.heuristic` | 5/5 (100.0%) | 0/2 (0.0%) | 0 |
 | Warm prompt-cache step-down vetoes (`>= 64 KB`) | `swarm.cache_hysteresis_veto` | 3/3 (100.0%) | 0/1 (0.0%) | 0 |
 | Duplicate unchanged large-file re-reads (`> 160` lines, `>= 8 KB`) | `read.unchanged_duplicate_denied` | 3/3 (100.0%) | 0/4 (0.0%) | 0 |
 | Bloated parent inline edit loops (`>= 1 MB`, `> 1` batch) | `parent_inline_edit_cap_blocks` | 3/3 (100.0%) | 0/6 (0.0%) | 0 |
-| Self-grading & unisolated diff audits (`fork` / rationale / switch) | `audit.*_denied` | 5/5 (100.0%) | 0/2 (0.0%) | 0 |
-| **Aggregate session outcomes** | **`eutectic --replay` + `decide()`** | **19/19 (100.0%)** | **0/15 (0.0%)** | **0** |
+| Self-grading & unisolated diff audits (forked chat / rationale / model switch) | `audit.*_denied` | 5/5 (100.0%) | 0/2 (0.0%) | 0 |
+| **Total session outcomes** | **`eutectic --replay` + `decide()`** | **19/19 (100.0%)** | **0/15 (0.0%)** | **0** |
 
 ---
 
@@ -242,7 +242,7 @@ git clone https://github.com/lusignan/eutectic.git \
 
 Every hook invocation reads one JSON event from `stdin` and emits one deterministic JSON decision on `stdout` using pure Python stdlib.
 
-### 1. Rewriting Oversized Subagent Requests
+### 1. Rewriting Over-Tiered Subagent Requests
 
 When a root orchestrator spawns an `opus` subagent just to stage files and create a git commit, `eutectic` intercepts the `PreToolUse` `Task` event and rewrites `model` to the fast tier while preserving every original `tool_input` field:
 
@@ -312,16 +312,16 @@ Once a heavy (`>= 1 MB`) Architect parent transcript exhausts its single surgica
 
 [`src/eutectic/alloy.py`](src/eutectic/alloy.py) maps every task class to vendor-neutral role slots so you can separate architecture/review, core implementation, and fast verification across presets or your own `.agents/eutectic.json`:
 
-| Role Slot (`models.*`) | Systems Role | `claude-code` *(Claude Code default)* | `antigravity` *(Antigravity default)* | `multi-provider` |
+| Config Slot (`models.*`) | Role & Responsibility | `claude-code` Preset | `antigravity` Preset | `multi-provider` Preset |
 |---|---|---|---|---|
-| `architect` (`carbon`) | **Architect & Gatekeeper**: specs, causal/math derivations, dyad lead, final diff audit | `opus` | `gemini-4-carbon-high` | `o3` |
-| `builder_xhigh` (`neon_xhigh`) | **Builder / 1M Empirical Partner** *(Tier A/B)*: core implementation, numerical kernels, full-repo X-ray & ablations (rate-limit floors protect Tier A down to `2%`) | `sonnet` | `gemini-4-neon-xhigh` | `gemini-2.5-pro` |
-| `builder_high` (`neon_high`) | **Builder / 1M Empirical Partner** *(Tier C / `[scout]`)*: disposable `[scout]` digests (`scout.tag_high`), explicit `[builder-high]`/`[neon-high]`, and routine scoped tweaks | `sonnet` | `gemini-4-neon-high` | `gemini-2.5-pro` |
-| `grunt_high` (`sonnet_high`) | **Fast Verifier / Grunt**: docs/ledger sync, HTML/CSV exports, `compileall`/test/guard sweeps | `sonnet` | `claude-sonnet-5-5-high` | `claude-sonnet-4-5` |
-| `grunt_low` (`sonnet_low`) | **Fast Verifier / Grunt** *(light tier)*: linting, formatting, atomic commits (`[grunt-low]`, also offloaded under `"architect-builder-code"`) | `haiku` | `claude-sonnet-5-5-low` | `claude-haiku-4-5` |
-| `failover_grunt_high` (`hydrogen_high`) | **Failover Verifier / Grunt**: automatic failover when primary verifier quota `<= 2%` | `haiku` | `gemini-4-hydrogen-high` | `gemini-2.5-flash` |
-| `failover_grunt_low` (`hydrogen_low`) | **Failover Verifier / Grunt & Quarantined Scout**: automatic light failover plus `[q-scout]`/`[scout-low]` untrusted external extraction | `haiku` | `gemini-4-hydrogen-low` | `gemini-2.5-flash` |
-| `forensic` (`opus`) | **Forensic & Cross-Audit Specialist**: gated unspec'd root-cause debugging (`[forensic]`/`[opus]` or `< 1,800` chars), third-family `[cross-audit]`/`[triad-audit]` review, and healthy `max_prose_audit_rounds` overflow | `opus` | `claude-opus-5-5-high` | `claude-opus-4-6` |
+| `architect` (alias `carbon`) | **Architect & Gatekeeper**: specs, causal/math derivations, research-dyad lead, final diff audit | `opus` | `gemini-4-carbon-high` | `o3` |
+| `builder_xhigh` (alias `neon_xhigh`) | **Builder / 1M-Context Empirical Partner** *(Tier A/B)*: core implementation, numerical kernels, full-repo X-ray & ablations (rate-limit floors protect Tier A down to `2%`) | `sonnet` | `gemini-4-neon-xhigh` | `gemini-2.5-pro` |
+| `builder_high` (alias `neon_high`) | **Builder / 1M-Context Empirical Partner** *(Tier C / `[scout]`)*: disposable `[scout]` digests (`scout.tag_high`), explicit `[builder-high]`/`[neon-high]`, and routine scoped tweaks | `sonnet` | `gemini-4-neon-high` | `gemini-2.5-pro` |
+| `grunt_high` (alias `sonnet_high`) | **Fast Verifier / Grunt**: docs and ledger sync, HTML/CSV exports, compile/test/guard sweeps | `sonnet` | `claude-sonnet-5-5-high` | `claude-sonnet-4-5` |
+| `grunt_low` (alias `sonnet_low`) | **Fast Verifier / Grunt** *(light tier)*: linting, formatting, atomic commits (`[grunt-low]`, also offloaded under `"architect-builder-code"`) | `haiku` | `claude-sonnet-5-5-low` | `claude-haiku-4-5` |
+| `failover_grunt_high` (alias `hydrogen_high`) | **Failover Verifier / Grunt**: automatic failover when primary verifier quota `<= 2%` | `haiku` | `gemini-4-hydrogen-high` | `gemini-2.5-flash` |
+| `failover_grunt_low` (alias `hydrogen_low`) | **Failover Verifier / Grunt & Quarantined Scout**: automatic light failover plus `[q-scout]`/`[scout-low]` untrusted external extraction | `haiku` | `gemini-4-hydrogen-low` | `gemini-2.5-flash` |
+| `forensic` (alias `opus`) | **Forensic & Cross-Audit Specialist**: gated open-ended root-cause debugging (`[forensic]`/`[opus]` or `< 1,800` chars), third-family `[cross-audit]`/`[triad-audit]` review, and healthy `max_prose_audit_rounds` overflow | `opus` | `claude-opus-5-5-high` | `claude-opus-4-6` |
 
 *Note: The `antigravity` column lists Google Antigravity's internal harness pool aliases (such as `gemini-4-carbon-high`, `claude-sonnet-5-5-high`, and `claude-opus-5-5-high`), whereas `multi-provider` shows standard public vendor API model IDs that you can override in `.agents/eutectic.json`. Within Builder slots, Tier A/B (`builder_xhigh`) handles complex core builds, numerical kernels, and full-repo ablations, while Tier C (`builder_high`) handles disposable `[scout]` digests and routine scoped tweaks.*
 
@@ -375,7 +375,7 @@ Running a $K$-turn inline edit-test-fix loop inside a mature parent session (con
 
 $$T_{\text{monolith}}(K) = K C_0 + \frac{K(K-1)}{2}\Delta C \quad \text{vs.} \quad T_{\text{Architect}}^{\text{routed}} \approx 2 C_0 + \Delta C_{\text{diff}}$$
 
-| Sequential Build Turns ($K$) | Parent Context ($C_0$) | Per-Turn Growth ($\Delta C$) | Monolithic Architect Input Tokens | Routed Architect Input Tokens | Analytical Frontier Reduction |
+| Sequential Build Turns ($K$) | Parent Context ($C_0$) | Per-Turn Growth ($\Delta C$) | Monolithic Architect Input Tokens | Routed Architect Input Tokens | Flagship Token Reduction |
 |---:|---:|---:|---:|---:|---:|
 | `10` | `250k` | `8k` | `2.86M` | `~510k` | **`5.6x`** |
 | `16` | `250k` | `8k` | `4.96M` | `~510k` | **`9.7x`** |
@@ -426,7 +426,7 @@ Ready-to-copy templates live in [`examples/`](examples/):
 
 ### Cloud CI/CD, JSONL Telemetry & MCP Interoperability
 
-Because `eutectic` targets the Python 3.9+ standard library with zero third-party packages (`dependencies = []`, `21,655` `src/eutectic` LOC, `mypy --strict` across `11` canonical modules + `11` compat shims), the exact same hook shims and CLI entrypoints run across local macOS/Linux/Windows shells, containerized CI/CD runners (`GitHub Actions`, `Azure DevOps`, `Docker`), and alongside `MCP` tool servers:
+Because `eutectic` targets the Python 3.9+ standard library with zero third-party packages (`dependencies = []`, `21,655` `src/eutectic` LOC, `mypy --strict` across `11` canonical modules + `11` compat shims), the same hook shims and CLI entrypoints run across local macOS/Linux/Windows shells, containerized CI/CD runners (`GitHub Actions`, `Azure DevOps`, `Docker`), and alongside `MCP` tool servers:
 
 - **MCP Tool-Server Coexistence:** `.claude/settings.json` matchers (`.*swarm.*`) and `hooks/suite_dispatch.py` govern MCP-backed swarm/orchestration tools in-process, including deadlock guards on `swarm_wait`.
 - **Structured JSONL Telemetry & Counterfactual Replay:** Consumes Claude Code and Antigravity `JSONL` transcripts for quota sensing, context-size accounting, and read-only `--replay --json` audits, and emits machine-readable `--audit-packet --json` payloads for automated CI/CD review gates.
@@ -465,13 +465,13 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full module topology,
 
 *Suite total: `61,706` canonical `src/` LOC across `49` `.py` modules and `410` stdlib unit tests (`0` third-party dependencies).*
 
-| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
+| Package | Hook Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Median Latency & Tests |
 |---|---|---|---|
-| **[`eutectic`](https://github.com/lusignan/eutectic)** | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `94` tests |
-| [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, trial/discard stall breaker & worktree port isolation | `0.146 ms` p50 · `52` tests |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`0.649 ms` hook p50) · `32` tests |
+| **[`eutectic`](https://github.com/lusignan/eutectic)** | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` median · `183` tests |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `1.225 ms` median (`<25 ms` gate) · `49` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` median · `94` tests |
+| [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live memory (RSS) watchdog, SHA-256 preflight gate, trial/discard stall breaker & worktree port isolation | `0.146 ms` median · `52` tests |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `0.649 ms` hook median (`<15 ms` gate) · `32` tests |
 
 ---
 
