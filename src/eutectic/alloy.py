@@ -22,12 +22,14 @@ from .config import (
     worker_roster_state_path,
 )
 from .quota import (
+    active_429_pools,
     atomic_write_json,
     claude_pool_exhausted,
     effective_builder_xhigh_floors,
     gemini_headroom_ok,
     gemini_remaining_fraction,
     gpt_pool_exhausted,
+    model_pool_for,
 )
 from .text import (
     BYPASS_TURN_FLAGS,
@@ -37,6 +39,7 @@ from .text import (
     SCOUT_TAGS,
     SPEC_AUDIT_OVERRIDE_FLAGS,
     STEPDOWN_OVERRIDE_FLAGS,
+    extract_audit_family_override,
     extract_turn_flags,
     extract_worker_tags,
     is_carbon_neon_exclusive,
@@ -635,15 +638,39 @@ def _api_cost_scout_target(
     return conf.models.failover_grunt_high
 
 
+def _is_pool_cooled_down(model_name: str, cooldown_pools: frozenset[str]) -> bool:
+    """Return True when the normalized pool for `model_name` is in transient 429 cooldown."""
+    if not cooldown_pools:
+        return False
+    pool = model_pool_for(model_name)
+    return pool is not None and pool in cooldown_pools
+
+
+def _is_grunt_pool_in_cooldown(
+    name: str,
+    brief: str,
+    conf: RouterConfig,
+    cooldown_pools: frozenset[str],
+) -> bool:
+    """Return True when the primary Grunt slot's pool is in transient 429 cooldown."""
+    if not cooldown_pools:
+        return False
+    primary = conf.models.grunt_low if is_light_grunt(name, brief, conf) else conf.models.grunt_high
+    return _is_pool_cooled_down(primary, cooldown_pools)
+
+
 def _effective_builder_slot(
     conf: RouterConfig,
     *,
     tier: str,
     claude_exhausted: bool,
+    cooldown_pools: frozenset[str] = frozenset(),
 ) -> tuple[str, bool]:
     """Return (effective_model, did_claude_failover) for builder_xhigh or builder_high."""
     primary = conf.models.builder_xhigh if tier == "xhigh" else conf.models.builder_high
-    if claude_exhausted and model_family(primary) == "claude":
+    if (claude_exhausted or _is_pool_cooled_down(primary, cooldown_pools)) and (
+        model_family(primary) == "claude"
+    ):
         failover = (
             conf.models.failover_builder_xhigh
             if tier == "xhigh"
@@ -654,15 +681,23 @@ def _effective_builder_slot(
     return primary, False
 
 
-def _trivial_stepdown_target(conf: RouterConfig, claude_exhausted: bool = False) -> str:
+def _trivial_stepdown_target(
+    conf: RouterConfig,
+    claude_exhausted: bool = False,
+    *,
+    cooldown_pools: frozenset[str] = frozenset(),
+) -> str:
     """Return the lower-cost model for trivial single-file tasks under the active preset."""
     if conf.models.builder_high.lower() != conf.models.builder_xhigh.lower():
         target = conf.models.builder_high
     elif conf.optimization_objective == "api_cost":
-        target = conf.models.failover_grunt_high if claude_exhausted else conf.models.grunt_high
+        grunt_down = claude_exhausted or _is_pool_cooled_down(conf.models.grunt_high, cooldown_pools)
+        target = conf.models.failover_grunt_high if grunt_down else conf.models.grunt_high
     else:
         target = conf.models.builder_high
-    if claude_exhausted and model_family(target) == "claude":
+    if (claude_exhausted or _is_pool_cooled_down(target, cooldown_pools)) and (
+        model_family(target) == "claude"
+    ):
         failover = conf.models.failover_builder_high
         if failover and model_family(failover) != "claude":
             return failover
@@ -674,8 +709,10 @@ def _opus_specifically_exhausted(
     turn_flags: set[str],
     conf: RouterConfig,
     opus_quota_override: float | None = None,
+    *,
+    cooldown_pools: frozenset[str] = frozenset(),
 ) -> bool:
-    """Return True when Opus specifically is exhausted (while Claude Sonnet may remain healthy)."""
+    """Return True when Opus specifically is exhausted or in 429 cooldown (while Sonnet may be healthy)."""
     if (worker_tags | turn_flags) & OPUS_EXHAUSTED_FLAGS:
         return True
     if opus_quota_override is not None:
@@ -686,20 +723,117 @@ def _opus_specifically_exhausted(
             return float(env_opus) <= conf.thresholds.claude_exhausted_threshold
         except ValueError:
             pass
-    return False
+    return "claude-opus" in cooldown_pools
+
+
+def _resolve_human_audit_family_override(
+    last_input: str,
+    transcript_path: str,
+    *,
+    human_turn_input: str | None = None,
+) -> str | None:
+    """Resolve plain-English audit family override strictly from genuine human turn input."""
+    if human_turn_input is not None:
+        return extract_audit_family_override(human_turn_input)
+    if transcript_path:
+        from .guards import infer_active_human_turn_input, is_swarm_or_kernel_transcript
+
+        if is_swarm_or_kernel_transcript(transcript_path):
+            # Never activate from a worker's own <SYSTEM_MESSAGE> brief or spoofed last_input;
+            # require genuine human turn rows present in the transcript.
+            human_source = infer_active_human_turn_input(transcript_path)
+        else:
+            human_source = infer_active_human_turn_input(transcript_path, last_input)
+        return extract_audit_family_override(human_source)
+    return extract_audit_family_override(last_input)
+
+
+def _select_human_override_cross_audit_target(
+    conf: RouterConfig,
+    audit_override: str,
+    requested_model: str = "",
+) -> tuple[str, str, str]:
+    """Select a clean-room [cross-audit]/[triad-audit] target honoring a genuine human override."""
+    req = requested_model.strip()
+    req_low = req.lower()
+    if audit_override == "neon":
+        neon_default = (
+            conf.models.builder_high
+            if "neon" in conf.models.builder_high.lower()
+            else "gemini-4-neon-high"
+        )
+        is_explicit_neon = (
+            req_low.startswith("gemini-4-neon-")
+            or "gemini 4 neon" in req_low
+            or (bool(req_low) and "neon" in req_low and model_family(req) == "gemini")
+        )
+        target = req if is_explicit_neon else neon_default
+        return (
+            target,
+            "cross_audit.human_family_override",
+            (
+                "Active genuine human turn directive authorized Neon clean-room "
+                f"[cross-audit]/[triad-audit] reviewer ({target})."
+            ),
+        )
+    if audit_override == "hydrogen":
+        hydrogen_default = (
+            conf.models.failover_grunt_high
+            if "hydrogen" in conf.models.failover_grunt_high.lower()
+            else "gemini-4-hydrogen-high"
+        )
+        is_explicit_hydrogen = (
+            req_low.startswith("gemini-4-hydrogen-")
+            or "gemini 4 hydrogen" in req_low
+            or (bool(req_low) and "hydrogen" in req_low and model_family(req) == "gemini")
+        )
+        target = req if is_explicit_hydrogen else hydrogen_default
+        return (
+            target,
+            "cross_audit.human_family_override",
+            (
+                "Active genuine human turn directive authorized Hydrogen clean-room "
+                f"[cross-audit]/[triad-audit] reviewer ({target})."
+            ),
+        )
+    gemini_arch = (
+        conf.models.architect
+        if model_family(conf.models.architect) == "gemini"
+        else "gemini-4-carbon-high"
+    )
+    is_explicit_gemini = bool(req) and model_family(req) == "gemini" and "argon" not in req_low
+    target = req if is_explicit_gemini else gemini_arch
+    return (
+        target,
+        "cross_audit.human_family_override",
+        (
+            "Active genuine human turn directive authorized Gemini clean-room "
+            f"[cross-audit]/[triad-audit] reviewer ({target}) without Opus/Claude fallback."
+        ),
+    )
 
 
 def _select_cross_audit_target(
     conf: RouterConfig,
     claude_exhausted: bool,
     opus_exhausted: bool = False,
+    *,
+    cooldown_pools: frozenset[str] = frozenset(),
+    audit_family_override: str | None = None,
+    requested_model: str = "",
 ) -> tuple[str, str, str]:
     """Select a symmetric cross-family [cross-audit]/[triad-audit] auditor enforcing Family(Builder) != Family(Auditor)."""
+    if audit_family_override is not None:
+        return _select_human_override_cross_audit_target(
+            conf,
+            audit_family_override,
+            requested_model=requested_model,
+        )
     eff_builder_xhigh, builder_failed_over = _effective_builder_slot(
-        conf, tier="xhigh", claude_exhausted=claude_exhausted
+        conf, tier="xhigh", claude_exhausted=claude_exhausted, cooldown_pools=cooldown_pools
     )
     eff_builder_high, _ = _effective_builder_slot(
-        conf, tier="high", claude_exhausted=claude_exhausted
+        conf, tier="high", claude_exhausted=claude_exhausted, cooldown_pools=cooldown_pools
     )
     builder_models = {
         eff_builder_xhigh.lower(),
@@ -709,6 +843,9 @@ def _select_cross_audit_target(
     arch_fam = model_family(conf.models.architect)
     forensic_fam = model_family(conf.models.forensic)
     grunt_high_fam = model_family(conf.models.grunt_high)
+    forensic_in_429 = _is_pool_cooled_down(conf.models.forensic, cooldown_pools)
+    sonnet_in_429 = _is_pool_cooled_down(conf.models.grunt_high, cooldown_pools)
+    opus_unavailable = opus_exhausted or forensic_in_429
 
     if conf.optimization_objective == "api_cost":
         for non_frontier_auditor in ("gemini-4-neon-high", "gemini-4-neon-xhigh"):
@@ -740,6 +877,7 @@ def _select_cross_audit_target(
                 )
         if (
             not claude_exhausted
+            and not _is_pool_cooled_down("claude-sonnet-5-5-high", cooldown_pools)
             and builder_fam != "claude"
             and "claude-sonnet-5-5-high" not in builder_models
         ):
@@ -769,21 +907,27 @@ def _select_cross_audit_target(
         )
 
     if not claude_exhausted:
-        if (
-            opus_exhausted
-            and grunt_high_fam != builder_fam
-            and conf.models.grunt_high.lower() not in builder_models
-        ):
-            return (
-                conf.models.grunt_high,
-                "cross_audit.sonnet_fallback",
-                (
-                    f"Opus pool exhausted while {grunt_high_fam} pool is healthy; "
-                    f"[cross-audit]/[triad-audit] fell back to cross-family {conf.models.grunt_high} "
-                    "(Family(Builder) != Family(Auditor))."
-                ),
-            )
-        if (forensic_fam != builder_fam or arch_fam == builder_fam) and (
+        if opus_unavailable:
+            if (
+                not sonnet_in_429
+                and grunt_high_fam != builder_fam
+                and conf.models.grunt_high.lower() not in builder_models
+            ):
+                reason_src = (
+                    "Opus pool in transient 429 cooldown"
+                    if forensic_in_429
+                    else "Opus pool exhausted"
+                )
+                return (
+                    conf.models.grunt_high,
+                    "cross_audit.sonnet_fallback",
+                    (
+                        f"{reason_src} while {grunt_high_fam} pool is healthy; "
+                        f"[cross-audit]/[triad-audit] cascaded to cross-family {conf.models.grunt_high} "
+                        "(Family(Builder) != Family(Auditor))."
+                    ),
+                )
+        elif (forensic_fam != builder_fam or arch_fam == builder_fam) and (
             conf.models.forensic.lower() not in builder_models
         ):
             return (
@@ -812,8 +956,71 @@ def _select_cross_audit_target(
     return (
         conf.models.architect,
         "cross_audit.dyad_fallback",
-        "Primary/forensic pool exhausted; [cross-audit]/[triad-audit] failed over to Architect dyad reviewer (Builder != Auditor).",
+        "Primary/forensic pool exhausted or in transient 429 cooldown; [cross-audit]/[triad-audit] failed over to Architect dyad reviewer (Builder != Auditor).",
     )
+
+
+def _select_forensic_target(
+    conf: RouterConfig,
+    claude_exhausted: bool,
+    *,
+    opus_exhausted: bool = False,
+    cooldown_pools: frozenset[str] = frozenset(),
+    gemini_quota_override: float | None = None,
+    now: float | None = None,
+) -> tuple[str, str, str] | None:
+    """Cascade [forensic]/[opus] across forensic -> cross-family Sonnet -> Architect."""
+    forensic_in_429 = _is_pool_cooled_down(conf.models.forensic, cooldown_pools)
+    opus_unavailable = claude_exhausted or opus_exhausted or forensic_in_429
+    if not opus_unavailable:
+        return (
+            conf.models.forensic,
+            "opus.gated",
+            "Opus request authorized via [opus]/[forensic] tag or short forensic root-cause brief.",
+        )
+
+    eff_builder_xhigh, _ = _effective_builder_slot(
+        conf, tier="xhigh", claude_exhausted=claude_exhausted, cooldown_pools=cooldown_pools
+    )
+    eff_builder_high, _ = _effective_builder_slot(
+        conf, tier="high", claude_exhausted=claude_exhausted, cooldown_pools=cooldown_pools
+    )
+    builder_models = {eff_builder_xhigh.lower(), eff_builder_high.lower()}
+    builder_fam = model_family(eff_builder_xhigh)
+    grunt_high_fam = model_family(conf.models.grunt_high)
+    sonnet_in_429 = _is_pool_cooled_down(conf.models.grunt_high, cooldown_pools)
+
+    if (
+        not claude_exhausted
+        and not sonnet_in_429
+        and grunt_high_fam != builder_fam
+        and conf.models.grunt_high.lower() not in builder_models
+    ):
+        reason_src = (
+            "Opus pool in transient 429 cooldown"
+            if forensic_in_429
+            else "Opus pool exhausted"
+        )
+        return (
+            conf.models.grunt_high,
+            "cross_audit.sonnet_fallback",
+            (
+                f"{reason_src} while {grunt_high_fam} pool is healthy; "
+                f"[forensic]/[opus] cascaded to cross-family {conf.models.grunt_high} "
+                "(Family(Builder) != Family(Auditor))."
+            ),
+        )
+
+    if gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override, now=now):
+        return (
+            conf.models.architect,
+            "cross_audit.dyad_fallback",
+            (
+                "Opus and Sonnet pools in 429 cooldown or exhausted; "
+                f"[forensic]/[opus] failed over to Architect reviewer ({conf.models.architect})."
+            ),
+        )
+    return None
 
 
 def _select_neon_tier(
@@ -940,6 +1147,9 @@ def _prose_cap_overflow_model(
     now: float | None = None,
     gemini_window_seconds_override: float | None = None,
     req_lower: str = "",
+    *,
+    opus_exhausted: bool = False,
+    cooldown_pools: frozenset[str] = frozenset(),
 ) -> str:
     """Select overflow model when consecutive Architect prose-audit cap is reached."""
     tags = extract_worker_tags(name, brief)
@@ -951,7 +1161,14 @@ def _prose_cap_overflow_model(
         and not claude_exhausted
         and conf.models.forensic.lower() != conf.models.architect.lower()
     ):
-        return conf.models.forensic
+        if not opus_exhausted and not _is_pool_cooled_down(conf.models.forensic, cooldown_pools):
+            return conf.models.forensic
+        if (
+            not _is_pool_cooled_down(conf.models.grunt_high, cooldown_pools)
+            and model_family(conf.models.grunt_high) != model_family(conf.models.builder_xhigh)
+            and conf.models.grunt_high.lower() != conf.models.architect.lower()
+        ):
+            return conf.models.grunt_high
     if carbon_neon_only:
         return neon_strict_gemini_model(
             name,
@@ -1233,21 +1450,29 @@ def classify_alloy_worker(
     gemini_window_seconds_override: float | None = None,
     *,
     opus_exhausted: bool = False,
+    cooldown_pools: frozenset[str] = frozenset(),
+    audit_family_override: str | None = None,
+    requested_model: str = "",
 ) -> str:
     """Route omitted/default workers under the Model Alloy cognitive-asymmetry stack."""
     conf = cfg or RouterConfig.default()
     tags = extract_worker_tags(name, brief)
     if tags & {"[grunt]", "[grunt-low]"}:
-        return grunt_model(name, brief, claude_exhausted, conf)
+        grunt_down = claude_exhausted or _is_grunt_pool_in_cooldown(name, brief, conf, cooldown_pools)
+        return grunt_model(name, brief, grunt_down, conf)
     if (tags & QUARANTINED_SCOUT_TAGS) and not (tags & _NEON_UPGRADE_TAGS):
         return conf.models.failover_grunt_low
     if is_grunt_task(name, brief, conf) and not (tags & _NON_GRUNT_TAGS):
-        return grunt_model(name, brief, claude_exhausted, conf)
+        grunt_down = claude_exhausted or _is_grunt_pool_in_cooldown(name, brief, conf, cooldown_pools)
+        return grunt_model(name, brief, grunt_down, conf)
     if (tags & _CROSS_AUDIT_TAGS) and is_carbon_authorized_role(name, brief, conf):
         cross_target, _, _ = _select_cross_audit_target(
             conf,
             claude_exhausted=claude_exhausted,
             opus_exhausted=opus_exhausted or bool(tags & OPUS_EXHAUSTED_FLAGS),
+            cooldown_pools=cooldown_pools,
+            audit_family_override=audit_family_override,
+            requested_model=requested_model,
         )
         return cross_target
     if (
@@ -1257,10 +1482,16 @@ def classify_alloy_worker(
     ):
         return conf.models.architect
     if (tags & _FORENSIC_TAGS) and opus_authorized(name, brief, conf):
-        if not claude_exhausted:
-            return conf.models.forensic
-        if gemini_headroom_ok(conf, gemini_quota_override=gemini_quota_override, now=now):
-            return conf.models.architect
+        forensic_pick = _select_forensic_target(
+            conf,
+            claude_exhausted,
+            opus_exhausted=opus_exhausted or bool(tags & OPUS_EXHAUSTED_FLAGS),
+            cooldown_pools=cooldown_pools,
+            gemini_quota_override=gemini_quota_override,
+            now=now,
+        )
+        if forensic_pick is not None:
+            return forensic_pick[0]
     if (
         claude_exhausted
         and allow_untagged_audit_to_architect
@@ -1407,6 +1638,8 @@ def _evaluate_swarm_route(
     opus_quota_override: float | None = None,
     consecutive_spec_rounds: int = 0,
     gemini_window_seconds_override: float | None = None,
+    cooldown_pools_override: frozenset[str] | None = None,
+    human_turn_input: str | None = None,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and enforce post-classification model-switch guards."""
     conf = cfg or RouterConfig.default()
@@ -1425,6 +1658,8 @@ def _evaluate_swarm_route(
         opus_quota_override=opus_quota_override,
         consecutive_spec_rounds=consecutive_spec_rounds,
         gemini_window_seconds_override=gemini_window_seconds_override,
+        cooldown_pools_override=cooldown_pools_override,
+        human_turn_input=human_turn_input,
     )
     action = str(args.get("action") or "").strip().lower()
     stored_role = str((roster_entry or {}).get("role_class") or "")
@@ -1526,6 +1761,8 @@ def _evaluate_swarm_route_core(
     opus_quota_override: float | None = None,
     consecutive_spec_rounds: int = 0,
     gemini_window_seconds_override: float | None = None,
+    cooldown_pools_override: frozenset[str] | None = None,
+    human_turn_input: str | None = None,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and return a structured RouteExplanation."""
     conf = conf or RouterConfig.default()
@@ -1853,7 +2090,8 @@ def _evaluate_swarm_route_core(
                         f"{stored_eff} (transcript >= {hyst_bytes} bytes); switching down in-place "
                         f"to {req_model} invalidates cached prompt prefix state. Keep the warm "
                         "Gemini 4 session pinned on @coordinator, or spawn a fresh clean-slate "
-                        "[grunt] / [builder-high] worker instead (or pass [allow-stepdown])."
+                        "[grunt] / [builder-high] worker instead (coordinator brief header [allow-stepdown] "
+                        "only if intentional; never ask the user for bracket flags)."
                     ),
                     decision="deny",
                     exhausted_state=exhausted_sw,
@@ -1926,10 +2164,23 @@ def _evaluate_swarm_route_core(
                     or "low" in req_lower
                     or "haiku" in req_lower
                 )
+                sw_cooldown_pools = (
+                    cooldown_pools_override
+                    if cooldown_pools_override is not None
+                    else frozenset(
+                        active_429_pools(
+                            transcript_path=transcript_path,
+                            now=now,
+                            cfg=conf,
+                        ).keys()
+                    )
+                )
+                primary_g = conf.models.grunt_low if want_low else conf.models.grunt_high
+                g_down = exhausted_sw or _is_pool_cooled_down(primary_g, sw_cooldown_pools)
                 target_g = (
-                    (conf.models.failover_grunt_low if exhausted_sw else conf.models.grunt_low)
+                    (conf.models.failover_grunt_low if g_down else conf.models.grunt_low)
                     if want_low
-                    else (conf.models.failover_grunt_high if exhausted_sw else conf.models.grunt_high)
+                    else (conf.models.failover_grunt_high if g_down else conf.models.grunt_high)
                 )
                 overwrite = None if req_lower == target_g.lower() else target_g
                 return _make(
@@ -1977,7 +2228,8 @@ def _evaluate_swarm_route_core(
                 (
                     f"Standing polling monitor worker '{w_name or '(unnamed)'}' denied: "
                     "standing timer-polling monitors burn cumulative context tokens with zero code output. "
-                    "Rely on reactive swarm_wait and NotificationTimeoutSeconds instead (or pass [allow-monitor])."
+                    "Rely on reactive swarm_wait and NotificationTimeoutSeconds instead "
+                    "(coordinator brief header [allow-monitor] only if explicitly required; never ask the user for bracket flags)."
                 ),
                 decision="deny",
                 exclusive_state=carbon_neon_only,
@@ -2021,7 +2273,8 @@ def _evaluate_swarm_route_core(
                 (
                     "Clean-room audit policy: Stage 4 audit briefs must not be dispatched on a red/failing "
                     "build. Pass the 0-token deterministic verification suite before spawning a clean-room "
-                    "Stage 4 auditor (or pass [allow-red-audit])."
+                    "Stage 4 auditor (coordinator brief header [allow-red-audit] only for explicit "
+                    "red-build diagnosis; never ask the user for bracket flags)."
                 ),
                 decision="deny",
                 exclusive_state=carbon_neon_only,
@@ -2041,7 +2294,8 @@ def _evaluate_swarm_route_core(
                     "without an intervening code build. Fold remaining specification notes into "
                     "pre-registration, advance to Stage 2 code implementation + deterministic "
                     "compileall/pytest verification, and run Stage 4 clean-room audit once on "
-                    "the verified git diff (or pass [allow-spec-audit])."
+                    "the verified git diff (coordinator brief header [allow-spec-audit] only if an "
+                    "extra spec round is explicitly required; never ask the user for bracket flags)."
                 ),
                 decision="deny",
                 exclusive_state=carbon_neon_only,
@@ -2052,6 +2306,15 @@ def _evaluate_swarm_route_core(
     prose_cap_reached = prose_cap > 0 and consecutive_prose_rounds >= prose_cap
     is_build_override = bool(worker_tags & _ARCHITECT_BUILD_TAGS)
     is_cross_audit = bool(worker_tags & _CROSS_AUDIT_TAGS)
+    audit_override = (
+        _resolve_human_audit_family_override(
+            last_input,
+            transcript_path,
+            human_turn_input=human_turn_input,
+        )
+        if is_cross_audit and is_carbon_authorized_role(w_name, brief, conf)
+        else None
+    )
     is_quarantined_scout = bool(worker_tags & QUARANTINED_SCOUT_TAGS) and not bool(
         worker_tags & _NEON_UPGRADE_TAGS
     )
@@ -2074,15 +2337,32 @@ def _evaluate_swarm_route_core(
             or bool(worker_tags & EXHAUSTED_FLAGS)
             or bool(turn_flags & EXHAUSTED_FLAGS)
         )
-        target_grunt = grunt_model(w_name, brief, exhausted_light, conf)
+        cooldown_light = (
+            cooldown_pools_override
+            if cooldown_pools_override is not None
+            else frozenset(
+                active_429_pools(
+                    transcript_path=transcript_path,
+                    now=now,
+                    cfg=conf,
+                ).keys()
+            )
+        )
+        grunt_pool_down_light = _is_grunt_pool_in_cooldown(w_name, brief, conf, cooldown_light)
+        grunt_eff_exh_light = exhausted_light or grunt_pool_down_light
+        target_grunt = grunt_model(w_name, brief, grunt_eff_exh_light, conf)
         overwrite = _resolve_grunt_overwrite(
             req_lower,
             target_grunt,
-            exhausted_light,
+            grunt_eff_exh_light,
             "[grunt-low]" in worker_tags,
             conf,
         )
-        regime = "failover grunt tier (Claude <= 2%)" if exhausted_light else "primary grunt tier"
+        regime = (
+            "failover grunt tier (transient 429 cooldown)"
+            if (not exhausted_light and grunt_pool_down_light)
+            else ("failover grunt tier (Claude <= 2%)" if exhausted_light else "primary grunt tier")
+        )
         return _make(
             "grunt.code_exclusivity_light_offload",
             f"Code-scoped exclusivity: light mechanical worker offloaded to {target_grunt} ({regime}).",
@@ -2114,6 +2394,23 @@ def _evaluate_swarm_route_core(
             conf, tier="high", claude_exhausted=exhausted_excl
         )
         if is_cross_audit and not is_quarantined_scout and is_carbon_authorized_role(w_name, brief, conf):
+            if audit_override is not None:
+                cross_target_ex, cross_rule_ex, cross_reason_ex = (
+                    _select_human_override_cross_audit_target(
+                        conf,
+                        audit_override,
+                        requested_model=req_model,
+                    )
+                )
+                overwrite = None if req_lower == cross_target_ex.lower() else cross_target_ex
+                return _make(
+                    cross_rule_ex,
+                    cross_reason_ex,
+                    overwrite_model=overwrite,
+                    effective_model=cross_target_ex,
+                    exhausted_state=exhausted_excl,
+                    exclusive_state=True,
+                )
             if conf.optimization_objective == "api_cost":
                 cross_target_ex, cross_rule_ex, cross_reason_ex = _select_cross_audit_target(
                     conf,
@@ -2302,18 +2599,30 @@ def _evaluate_swarm_route_core(
         or bool(worker_tags & EXHAUSTED_FLAGS)
         or bool(turn_flags & EXHAUSTED_FLAGS)
     )
+    cooldown_pools = (
+        cooldown_pools_override
+        if cooldown_pools_override is not None
+        else frozenset(
+            active_429_pools(
+                transcript_path=transcript_path,
+                now=now,
+                cfg=conf,
+            ).keys()
+        )
+    )
     opus_exhausted = _opus_specifically_exhausted(
         worker_tags,
         turn_flags,
         conf,
         opus_quota_override=opus_quota_override,
+        cooldown_pools=cooldown_pools,
     )
     builder_is_claude = model_family(conf.models.builder_xhigh) == "claude"
     eff_builder_xhigh, xhigh_failed_over = _effective_builder_slot(
-        conf, tier="xhigh", claude_exhausted=exhausted
+        conf, tier="xhigh", claude_exhausted=exhausted, cooldown_pools=cooldown_pools
     )
     eff_builder_high, high_failed_over = _effective_builder_slot(
-        conf, tier="high", claude_exhausted=exhausted
+        conf, tier="high", claude_exhausted=exhausted, cooldown_pools=cooldown_pools
     )
     builder_ok_spec = gem_rem >= spec_floor or (builder_is_claude and not exhausted)
     builder_ok_sub = gem_rem >= sub_floor or (builder_is_claude and not exhausted)
@@ -2324,11 +2633,17 @@ def _evaluate_swarm_route_core(
     # Stage 1: Explicit header [grunt] / [grunt-low] and quarantined [q-scout] / [scout-low]
     # always win before body quotes, legacy rewrites, or heuristics.
     if worker_tags & {"[grunt]", "[grunt-low]"}:
-        target_grunt = grunt_model(w_name, brief, exhausted, conf)
+        grunt_pool_down = _is_grunt_pool_in_cooldown(w_name, brief, conf, cooldown_pools)
+        grunt_eff_exhausted = exhausted or grunt_pool_down
+        target_grunt = grunt_model(w_name, brief, grunt_eff_exhausted, conf)
         overwrite = _resolve_grunt_overwrite(
-            req_lower, target_grunt, exhausted, "[grunt-low]" in worker_tags, conf
+            req_lower, target_grunt, grunt_eff_exhausted, "[grunt-low]" in worker_tags, conf
         )
-        regime = "failover grunt tier (Claude <= 2%)" if exhausted else "primary grunt tier"
+        regime = (
+            "failover grunt tier (transient 429 cooldown)"
+            if (not exhausted and grunt_pool_down)
+            else ("failover grunt tier (Claude <= 2%)" if exhausted else "primary grunt tier")
+        )
         return _make(
             "grunt.explicit_tag",
             f"Explicit grunt header tag routes to {target_grunt} ({regime}).",
@@ -2360,6 +2675,8 @@ def _evaluate_swarm_route_core(
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
             opus_exhausted=opus_exhausted,
+            cooldown_pools=cooldown_pools,
+            audit_family_override=audit_override,
         )
         is_failover_builder_target = (
             exhausted
@@ -2387,6 +2704,8 @@ def _evaluate_swarm_route_core(
                 now=now,
                 gemini_window_seconds_override=gemini_window_seconds_override,
                 req_lower=req_lower,
+                opus_exhausted=opus_exhausted,
+                cooldown_pools=cooldown_pools,
             )
             if overflow.lower() != conf.models.architect.lower():
                 overwrite = None if req_lower == overflow.lower() else overflow
@@ -2415,8 +2734,14 @@ def _evaluate_swarm_route_core(
             "Superseded legacy model ID rewritten to Alloy target",
         )
     if (
-        "hydrogen-xhigh" in req_lower or "hydrogen (xhigh)" in req_lower
-    ) and not _pool_allows_hydrogen_xhigh(conf):
+        ("hydrogen-xhigh" in req_lower or "hydrogen (xhigh)" in req_lower)
+        and not _pool_allows_hydrogen_xhigh(conf)
+        and not (
+            is_cross_audit
+            and audit_override in ("hydrogen", "gemini")
+            and is_carbon_authorized_role(w_name, brief, conf)
+        )
+    ):
         return _rewrite_via_alloy(
             "hydrogen.xhigh_pareto_rewrite",
             "Pareto-dominated Hydrogen XHigh request rewritten to Alloy target",
@@ -2424,9 +2749,15 @@ def _evaluate_swarm_route_core(
 
     # Stage 3: Untagged Grunt Work
     if is_grunt_task(w_name, brief, conf) and not (worker_tags & _NON_GRUNT_TAGS):
-        target_grunt = grunt_model(w_name, brief, exhausted, conf)
-        overwrite = _resolve_grunt_overwrite(req_lower, target_grunt, exhausted, False, conf)
-        regime = "failover grunt tier (Claude <= 2%)" if exhausted else "primary grunt tier"
+        grunt_pool_down = _is_grunt_pool_in_cooldown(w_name, brief, conf, cooldown_pools)
+        grunt_eff_exhausted = exhausted or grunt_pool_down
+        target_grunt = grunt_model(w_name, brief, grunt_eff_exhausted, conf)
+        overwrite = _resolve_grunt_overwrite(req_lower, target_grunt, grunt_eff_exhausted, False, conf)
+        regime = (
+            "failover grunt tier (transient 429 cooldown)"
+            if (not exhausted and grunt_pool_down)
+            else ("failover grunt tier (Claude <= 2%)" if exhausted else "primary grunt tier")
+        )
         return _make(
             "grunt.heuristic",
             f"Untagged plumbing/mechanical worker routed to {target_grunt} ({regime}).",
@@ -2442,6 +2773,9 @@ def _evaluate_swarm_route_core(
                 conf,
                 claude_exhausted=exhausted,
                 opus_exhausted=opus_exhausted,
+                cooldown_pools=cooldown_pools,
+                audit_family_override=audit_override,
+                requested_model=req_model,
             )
             overwrite = None if req_lower == cross_target.lower() else cross_target
             return _make(
@@ -2473,6 +2807,24 @@ def _evaluate_swarm_route_core(
 
     if is_explicit_carbon:
         if not exhausted and "opus" in req_lower and opus_authorized(w_name, brief, conf):
+            if opus_exhausted or _is_pool_cooled_down(req_model, cooldown_pools):
+                forensic_fb = _select_forensic_target(
+                    conf,
+                    claude_exhausted=False,
+                    opus_exhausted=opus_exhausted,
+                    cooldown_pools=cooldown_pools,
+                    gemini_quota_override=gemini_quota_override,
+                    now=now,
+                )
+                if forensic_fb is not None and forensic_fb[0].lower() != req_lower:
+                    fb_model, fb_rule, fb_reason = forensic_fb
+                    return _make(
+                        fb_rule,
+                        fb_reason,
+                        overwrite_model=fb_model,
+                        effective_model=fb_model,
+                        exhausted_state=False,
+                    )
             if (
                 prose_cap_reached
                 and not is_build_override
@@ -2489,6 +2841,8 @@ def _evaluate_swarm_route_core(
                     now=now,
                     gemini_window_seconds_override=gemini_window_seconds_override,
                     req_lower=req_lower,
+                    opus_exhausted=opus_exhausted,
+                    cooldown_pools=cooldown_pools,
                 )
                 if target.lower() != conf.models.architect.lower():
                     overwrite = None if req_lower == target.lower() else target
@@ -2525,6 +2879,8 @@ def _evaluate_swarm_route_core(
                     now=now,
                     gemini_window_seconds_override=gemini_window_seconds_override,
                     req_lower=req_lower,
+                    opus_exhausted=opus_exhausted,
+                    cooldown_pools=cooldown_pools,
                 )
                 if target.lower() != conf.models.architect.lower():
                     overwrite = None if req_lower == target.lower() else target
@@ -2581,6 +2937,8 @@ def _evaluate_swarm_route_core(
                 now=now,
                 gemini_window_seconds_override=gemini_window_seconds_override,
                 req_lower=req_lower,
+                opus_exhausted=opus_exhausted,
+                cooldown_pools=cooldown_pools,
             )
             if target.lower() != conf.models.architect.lower():
                 overwrite = None if req_lower == target.lower() else target
@@ -2603,7 +2961,9 @@ def _evaluate_swarm_route_core(
 
     # Stage 5: Explicit Builder requests & 3-tier dyad/research/kernel/high/scout routing
     healthy_step_target = _trivial_stepdown_target(conf, claude_exhausted=False)
-    step_target = _trivial_stepdown_target(conf, claude_exhausted=exhausted)
+    step_target = _trivial_stepdown_target(
+        conf, claude_exhausted=exhausted, cooldown_pools=cooldown_pools
+    )
     step_failed_over = (
         exhausted
         and model_family(healthy_step_target) == "claude"
@@ -2997,6 +3357,25 @@ def _evaluate_swarm_route_core(
     # Stage 7: Normal Regime: Explicit Claude & GPT requests
     if ("opus" in req_lower and "claude" in req_lower) or req_lower == conf.models.forensic.lower():
         if opus_authorized(w_name, brief, conf):
+            if opus_exhausted or _is_pool_cooled_down(req_model, cooldown_pools):
+                forensic_fb = _select_forensic_target(
+                    conf,
+                    claude_exhausted=False,
+                    opus_exhausted=opus_exhausted,
+                    cooldown_pools=cooldown_pools,
+                    gemini_quota_override=gemini_quota_override,
+                    now=now,
+                )
+                if forensic_fb is not None:
+                    fb_model, fb_rule, fb_reason = forensic_fb
+                    overwrite = None if req_lower == fb_model.lower() else fb_model
+                    return _make(
+                        fb_rule,
+                        fb_reason,
+                        overwrite_model=overwrite,
+                        effective_model=fb_model,
+                        exhausted_state=False,
+                    )
             if (
                 prose_cap_reached
                 and not is_build_override
@@ -3013,6 +3392,8 @@ def _evaluate_swarm_route_core(
                     now=now,
                     gemini_window_seconds_override=gemini_window_seconds_override,
                     req_lower=req_lower,
+                    opus_exhausted=opus_exhausted,
+                    cooldown_pools=cooldown_pools,
                 )
                 if target.lower() != conf.models.architect.lower():
                     overwrite = None if req_lower == target.lower() else target
@@ -3051,6 +3432,32 @@ def _evaluate_swarm_route_core(
         )
 
     if req_lower.startswith(("claude-", "claude ")):
+        if _is_pool_cooled_down(req_model, cooldown_pools):
+            target = (
+                grunt_model(w_name, brief, True, conf)
+                if is_grunt_task(w_name, brief, conf)
+                else neon_builder_model(
+                    w_name,
+                    brief,
+                    conf,
+                    claude_exhausted=True,
+                    gemini_quota_override=gemini_quota_override,
+                    gemini_reset_ts_override=gemini_reset_ts_override,
+                    now=now,
+                    gemini_window_seconds_override=gemini_window_seconds_override,
+                )
+            )
+            overwrite = None if req_lower == target.lower() else target
+            return _make(
+                "claude.exhausted_failover",
+                (
+                    f"Requested Claude pool ({model_pool_for(req_model)}) is in transient 429 cooldown; "
+                    f"failed over to {target}."
+                ),
+                overwrite_model=overwrite,
+                effective_model=target,
+                exhausted_state=False,
+            )
         if "[sonnet]" in worker_tags or gem_rem < spec_floor:
             return _make(
                 "sonnet.explicit_override",
@@ -3078,7 +3485,11 @@ def _evaluate_swarm_route_core(
 
     if req_lower.startswith("gpt-"):
         if (
-            (gpt_quota_override is not None or claude_quota_override is None)
+            (
+                gpt_quota_override is not None
+                or claude_quota_override is None
+                or "gpt" in cooldown_pools
+            )
             and gem_rem > conf.thresholds.gemini_min_fallback_quota
             and gpt_pool_exhausted(
                 now=now,
@@ -3148,6 +3559,26 @@ def _evaluate_swarm_route_core(
         )
 
     # Stage 8: Omitted / default model -> Alloy classification
+    if (worker_tags & _FORENSIC_TAGS) and opus_authorized(w_name, brief, conf):
+        forensic_pick = _select_forensic_target(
+            conf,
+            claude_exhausted=exhausted,
+            opus_exhausted=opus_exhausted,
+            cooldown_pools=cooldown_pools,
+            gemini_quota_override=gemini_quota_override,
+            now=now,
+        )
+        if forensic_pick is not None and forensic_pick[0].lower() != conf.models.forensic.lower():
+            fb_model, fb_rule, fb_reason = forensic_pick
+            overwrite = None if req_lower == fb_model.lower() else fb_model
+            return _make(
+                fb_rule,
+                fb_reason,
+                overwrite_model=overwrite,
+                effective_model=fb_model,
+                exhausted_state=exhausted,
+            )
+
     target = classify_alloy_worker(
         w_name,
         brief,
@@ -3158,6 +3589,7 @@ def _evaluate_swarm_route_core(
         now=now,
         gemini_window_seconds_override=gemini_window_seconds_override,
         opus_exhausted=opus_exhausted,
+        cooldown_pools=cooldown_pools,
     )
     if (
         prose_cap_reached
@@ -3175,6 +3607,8 @@ def _evaluate_swarm_route_core(
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
             req_lower=req_lower,
+            opus_exhausted=opus_exhausted,
+            cooldown_pools=cooldown_pools,
         )
         if overflow.lower() != conf.models.architect.lower():
             overwrite = None if req_lower == overflow.lower() else overflow
@@ -3207,6 +3641,7 @@ _AUDITOR_ALLOWED_RULES: frozenset[str] = frozenset({
     "cross_audit.non_frontier",
     "cross_audit.sonnet_fallback",
     "cross_audit.dyad_fallback",
+    "cross_audit.human_family_override",
     "opus.gated",
     "claude.exhausted_failover",
     "argon.superseded",
@@ -3220,6 +3655,7 @@ _PROSE_AUDIT_ALLOWED_RULES: frozenset[str] = _AUDITOR_ALLOWED_RULES - {
     "cross_audit.non_frontier",
     "cross_audit.sonnet_fallback",
     "cross_audit.dyad_fallback",
+    "cross_audit.human_family_override",
 }
 
 
@@ -3367,6 +3803,7 @@ def apply_route_state_update(
             "grunt.explicit_tag",
             "grunt.heuristic",
             "grunt.code_exclusivity_light_offload",
+            "cross_audit.human_family_override",
         )
         and (
             eff_low in builder_models
@@ -3401,6 +3838,7 @@ def apply_route_state_update(
                     "cross_audit.non_frontier",
                     "cross_audit.sonnet_fallback",
                     "cross_audit.dyad_fallback",
+                    "cross_audit.human_family_override",
                 )
             )
             and not (worker_tags & _ARCHITECT_BUILD_TAGS)

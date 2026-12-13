@@ -6,6 +6,7 @@ import json
 import os
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import fields as dc_fields
 from dataclasses import replace as dc_replace
 from unittest import mock
 
@@ -2413,6 +2414,384 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         )
         self.assertEqual(exp_code_excl.rule_id, "exclusivity.neon")
         self.assertEqual(exp_code_excl.effective_model, cfg.models.builder_xhigh)
+
+    def test_thresholds_complete_merge_override_roundtrip_and_429_cooldown_aliasing(self) -> None:
+        from eutectic.config import (
+            _FLOAT_THRESHOLD_FIELDS,
+            _INT_THRESHOLD_FIELDS,
+            Thresholds,
+            _merge_override,
+        )
+
+        dc_field_names = {f.name for f in dc_fields(Thresholds)}
+        self.assertEqual(_INT_THRESHOLD_FIELDS | _FLOAT_THRESHOLD_FIELDS, dc_field_names)
+        self.assertEqual(_INT_THRESHOLD_FIELDS & _FLOAT_THRESHOLD_FIELDS, frozenset())
+
+        base = RouterConfig.default("antigravity")
+        self.assertEqual(base.thresholds.capacity_429_cooldown_seconds, 180.0)
+        self.assertEqual(base.thresholds.transient_429_cooldown_seconds, 900.0)
+        self.assertEqual(base.thresholds.max_worker_context_delta_tokens, 180_000)
+        self.assertEqual(base.thresholds.hard_max_worker_context_delta_tokens, 300_000)
+        self.assertEqual(base.thresholds.hard_max_worker_context_tokens, 400_000)
+
+        # Every Thresholds field must survive _merge_override cleanly with zero dropped fields.
+        raw_all: dict[str, int | float] = {}
+        for idx, f in enumerate(dc_fields(Thresholds), start=1):
+            cur_val = getattr(base.thresholds, f.name)
+            if f.name in _INT_THRESHOLD_FIELDS:
+                raw_all[f.name] = int(cur_val) + idx * 7 + 1
+            else:
+                raw_all[f.name] = round(float(cur_val) + idx * 0.25 + 0.125, 4)
+        merged_all = _merge_override(base, {"thresholds": raw_all}, "test-all")
+        for f_name, expected in raw_all.items():
+            actual = getattr(merged_all.thresholds, f_name)
+            if isinstance(expected, float):
+                self.assertAlmostEqual(actual, expected, places=6, msg=f_name)
+            else:
+                self.assertEqual(actual, expected, msg=f_name)
+
+        # Bidirectional aliasing between transient_429_cooldown_seconds and capacity_429_cooldown_seconds.
+        only_transient = _merge_override(
+            base,
+            {"thresholds": {"transient_429_cooldown_seconds": 1200.0}},
+            "test-transient-only",
+        )
+        self.assertEqual(only_transient.thresholds.transient_429_cooldown_seconds, 1200.0)
+        self.assertEqual(only_transient.thresholds.capacity_429_cooldown_seconds, 1200.0)
+
+        only_capacity = _merge_override(
+            base,
+            {"thresholds": {"capacity_429_cooldown_seconds": 450.0}},
+            "test-capacity-only",
+        )
+        self.assertEqual(only_capacity.thresholds.capacity_429_cooldown_seconds, 450.0)
+        self.assertEqual(only_capacity.thresholds.transient_429_cooldown_seconds, 450.0)
+
+        both_explicit = _merge_override(
+            base,
+            {
+                "thresholds": {
+                    "capacity_429_cooldown_seconds": 240.0,
+                    "transient_429_cooldown_seconds": 720.0,
+                }
+            },
+            "test-both",
+        )
+        self.assertEqual(both_explicit.thresholds.capacity_429_cooldown_seconds, 240.0)
+        self.assertEqual(both_explicit.thresholds.transient_429_cooldown_seconds, 720.0)
+
+    def test_automatic_opus_sonnet_architect_429_cascade_without_manual_flags(self) -> None:
+        cfg = RouterConfig.default("antigravity")
+        t0 = 1797200000.0
+        conv = "conv-auto-429-cascade"
+
+        def _write_pool_cache(pools: dict[str, float]) -> None:
+            snap: dict[str, object] = {
+                "ts": t0 + 10.0,
+                "step_ts": t0,
+                "exhausted": False,
+                "claude_rem": 1.0,
+                "claude_reset_ts": None,
+                "gpt_rem": 1.0,
+                "gpt_reset_ts": None,
+                "gemini_rem": 0.95,
+                "source": "transcript",
+            }
+            if pools:
+                snap["pool_429_ts"] = pools
+            self.cache_path.write_text(json.dumps(snap), encoding="utf-8")
+
+        cases = (
+            (
+                "cross_audit_omitted",
+                "audit-cross",
+                "",
+                "@audit-cross [cross-audit]\nClean-room Stage 4 audit of git diff -- src/ tests/. Do NOT edit files.",
+            ),
+            (
+                "triad_audit_omitted",
+                "audit-triad",
+                "",
+                "@audit-triad [triad-audit]\nClean-room Stage 4 triad audit of git diff -- src/. Do NOT edit files.",
+            ),
+            (
+                "forensic_omitted",
+                "audit-forensic",
+                "",
+                "@audit-forensic [forensic]\nRoot cause audit of race condition in quota.py. Do NOT edit files.",
+            ),
+            (
+                "forensic_explicit_opus",
+                "audit-forensic-explicit",
+                cfg.models.forensic,
+                "@audit-forensic-explicit [forensic]\nRoot cause audit of race condition in quota.py. Do NOT edit files.",
+            ),
+        )
+
+        # 1. Healthy cache: all four route to claude-opus-5-5-high.
+        _write_pool_cache({})
+        for label, w_name, req_model, brief in cases:
+            with self.subTest(phase="healthy", case=label):
+                exp = explain_swarm_route(
+                    {"action": "add", "name": w_name, "model": req_model, "brief": brief},
+                    cfg=cfg,
+                    claude_quota_override=1.0,
+                    gemini_quota_override=0.95,
+                    now=t0 + 20.0,
+                )
+                self.assertEqual(exp.effective_model, cfg.models.forensic)
+
+        # 2. Only claude-opus in transient 429 cooldown (NO manual flags): cascades to claude-sonnet-5-5-high.
+        _write_pool_cache({"claude-opus": t0})
+        for label, w_name, req_model, brief in cases:
+            with self.subTest(phase="opus_429", case=label):
+                exp = explain_swarm_route(
+                    {"action": "add", "name": w_name, "model": req_model, "brief": brief},
+                    cfg=cfg,
+                    claude_quota_override=1.0,
+                    gemini_quota_override=0.95,
+                    now=t0 + 20.0,
+                )
+                self.assertEqual(exp.rule_id, "cross_audit.sonnet_fallback")
+                self.assertEqual(exp.effective_model, cfg.models.grunt_high)
+                self.assertEqual(exp.overwrite_model, cfg.models.grunt_high)
+
+        # 3. Both claude-opus and claude-sonnet in 429 cooldown (NO manual flags): cascades to gemini-4-carbon-high.
+        _write_pool_cache({"claude-opus": t0, "claude-sonnet": t0})
+        for label, w_name, req_model, brief in cases:
+            with self.subTest(phase="opus_and_sonnet_429", case=label):
+                exp = explain_swarm_route(
+                    {"action": "add", "name": w_name, "model": req_model, "brief": brief},
+                    cfg=cfg,
+                    claude_quota_override=1.0,
+                    gemini_quota_override=0.95,
+                    now=t0 + 20.0,
+                )
+                self.assertEqual(exp.rule_id, "cross_audit.dyad_fallback")
+                self.assertEqual(exp.effective_model, cfg.models.architect)
+                self.assertEqual(exp.overwrite_model, cfg.models.architect)
+
+        # 4. Stored Auditor action="model" switch to Opus follows the exact same automatic cascade.
+        _write_pool_cache({})
+        explain_swarm_route(
+            {
+                "action": "add",
+                "name": "stored-auditor",
+                "model": cfg.models.architect,
+                "brief": "@stored-auditor [architect]\nClean-room Stage 4 audit of git diff -- src/. Do NOT edit files.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            conv_id=conv,
+            now=t0 + 5.0,
+        )
+        _write_pool_cache({"claude-opus": t0})
+        exp_sw_sonnet = explain_swarm_route(
+            {"action": "model", "name": "stored-auditor", "model": cfg.models.forensic},
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            conv_id=conv,
+            now=t0 + 25.0,
+        )
+        self.assertEqual(exp_sw_sonnet.rule_id, "cross_audit.sonnet_fallback")
+        self.assertEqual(exp_sw_sonnet.effective_model, cfg.models.grunt_high)
+
+        _write_pool_cache({"claude-opus": t0, "claude-sonnet": t0})
+        exp_sw_arch = explain_swarm_route(
+            {"action": "model", "name": "stored-auditor", "model": cfg.models.forensic},
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            conv_id=conv,
+            now=t0 + 30.0,
+        )
+        self.assertEqual(exp_sw_arch.rule_id, "cross_audit.dyad_fallback")
+        self.assertEqual(exp_sw_arch.effective_model, cfg.models.architect)
+
+        # 5. After 900s cooldown expiry, [cross-audit] automatically returns to claude-opus-5-5-high.
+        exp_recovered = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "audit-recovered",
+                "model": "",
+                "brief": "@audit-recovered [cross-audit]\nClean-room Stage 4 audit of git diff -- src/. Do NOT edit files.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 901.0,
+        )
+        self.assertEqual(exp_recovered.rule_id, "cross_audit.forensic")
+        self.assertEqual(exp_recovered.effective_model, cfg.models.forensic)
+
+    def test_per_pool_429_failover_on_grunt_and_isolation_across_pools(self) -> None:
+        cfg = RouterConfig.default("antigravity")
+        t0 = 1797300000.0
+
+        def _write_pool_cache(pools: dict[str, float]) -> None:
+            self.cache_path.write_text(
+                json.dumps(
+                    {
+                        "ts": t0 + 5.0,
+                        "step_ts": t0,
+                        "exhausted": False,
+                        "claude_rem": 1.0,
+                        "claude_reset_ts": None,
+                        "gpt_rem": 1.0,
+                        "gpt_reset_ts": None,
+                        "gemini_rem": 0.95,
+                        "pool_429_ts": pools,
+                        "source": "transcript",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        # 1. Only claude-opus in 429 cooldown: [grunt], [grunt-low], and untagged grunt stay on Sonnet.
+        _write_pool_cache({"claude-opus": t0})
+        exp_g_iso = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "run-tests",
+                "model": "",
+                "brief": "@run-tests [grunt]\nRun unittest suite and report summary.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_g_iso.rule_id, "grunt.explicit_tag")
+        self.assertEqual(exp_g_iso.effective_model, cfg.models.grunt_high)
+
+        exp_glow_iso = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "commit-sync",
+                "model": "",
+                "brief": "@commit-sync [grunt-low]\nUpdate changelog formatting.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_glow_iso.rule_id, "grunt.explicit_tag")
+        self.assertEqual(exp_glow_iso.effective_model, cfg.models.grunt_low)
+
+        exp_heur_iso = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "sync-status",
+                "model": "",
+                "brief": "Summarize completed validation run in project notes.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_heur_iso.rule_id, "grunt.heuristic")
+        self.assertEqual(exp_heur_iso.effective_model, cfg.models.grunt_high)
+
+        # 2. claude-sonnet in 429 cooldown: [grunt], [grunt-low], untagged grunt, and explicit Sonnet fail over.
+        _write_pool_cache({"claude-sonnet": t0})
+        exp_g_fo = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "run-tests",
+                "model": cfg.models.grunt_high,
+                "brief": "@run-tests [grunt]\nRun unittest suite and report summary.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_g_fo.rule_id, "grunt.explicit_tag")
+        self.assertEqual(exp_g_fo.effective_model, cfg.models.failover_grunt_high)
+        self.assertEqual(exp_g_fo.overwrite_model, cfg.models.failover_grunt_high)
+        self.assertIn("429 cooldown", exp_g_fo.reason)
+
+        exp_glow_fo = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "commit-sync",
+                "model": "",
+                "brief": "@commit-sync [grunt-low]\nUpdate changelog formatting.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_glow_fo.rule_id, "grunt.explicit_tag")
+        self.assertEqual(exp_glow_fo.effective_model, cfg.models.failover_grunt_low)
+        self.assertEqual(exp_glow_fo.overwrite_model, cfg.models.failover_grunt_low)
+
+        exp_heur_fo = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "sync-status",
+                "model": "",
+                "brief": "Summarize completed validation run in project notes.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_heur_fo.rule_id, "grunt.heuristic")
+        self.assertEqual(exp_heur_fo.effective_model, cfg.models.failover_grunt_high)
+        self.assertEqual(exp_heur_fo.overwrite_model, cfg.models.failover_grunt_high)
+
+        exp_explicit_sonnet_fo = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "sonnet-override",
+                "model": cfg.models.grunt_high,
+                "brief": "@sonnet-override [sonnet]\nImplement helper module in src/util.py.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_explicit_sonnet_fo.rule_id, "claude.exhausted_failover")
+        self.assertEqual(exp_explicit_sonnet_fo.effective_model, cfg.models.builder_xhigh)
+
+        # 3. gpt in 429 cooldown fails over explicit GPT while leaving [grunt] on Sonnet.
+        _write_pool_cache({"gpt": t0})
+        exp_gpt_fo = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "gpt-impl",
+                "model": "gpt-5.4-high",
+                "brief": "Implement concurrency dispatcher in src/worker.py.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_gpt_fo.rule_id, "claude.exhausted_failover")
+        self.assertEqual(exp_gpt_fo.effective_model, cfg.models.builder_xhigh)
+
+        exp_g_with_gpt_429 = explain_swarm_route(
+            {
+                "action": "add",
+                "name": "run-tests-2",
+                "model": "",
+                "brief": "@run-tests-2 [grunt]\nRun unittest suite and report summary.",
+            },
+            cfg=cfg,
+            claude_quota_override=1.0,
+            gemini_quota_override=0.95,
+            now=t0 + 15.0,
+        )
+        self.assertEqual(exp_g_with_gpt_429.effective_model, cfg.models.grunt_high)
 
 
 if __name__ == "__main__":

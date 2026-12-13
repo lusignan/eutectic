@@ -1210,7 +1210,7 @@ def _suite_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "0.4.0"
+    return "0.4.1"
 
 
 def _run_self_test(env_roots: str | None = None) -> int:

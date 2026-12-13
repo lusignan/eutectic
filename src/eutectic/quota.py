@@ -30,6 +30,30 @@ _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS: tuple[str, ...] = (
     "gpt",
 )
 
+TRANSIENT_429_POOLS: frozenset[str] = frozenset({
+    "claude-opus",
+    "claude-sonnet",
+    "claude-haiku",
+    "gpt",
+    "gemini",
+})
+
+_TRANSIENT_429_ERROR_FRAMING_TOKENS: tuple[str, ...] = (
+    "error",
+    "failed",
+    "http 429",
+    "code 429",
+    "status 429",
+    "resource_exhausted",
+    "too many requests",
+    "rate limit",
+    "rate_limit",
+    "overloaded",
+)
+
+_POOL_WORD_GPT_RE = re.compile(r"\bgpt(?:[-_][a-z0-9.]+)?\b", re.IGNORECASE)
+_POOL_WORD_GEMINI_RE = re.compile(r"\bgemini(?:[-_][a-z0-9.]+)?\b", re.IGNORECASE)
+
 _TAIL_QUOTA_SIGNAL_TOKENS: tuple[bytes, ...] = (
     b"429",
     b"resource_exhausted",
@@ -139,12 +163,124 @@ def _extract_system_alert_text(content: str) -> str:
     return "\n".join(kept)
 
 
+def model_pool_for(model_name: str) -> str | None:
+    """Normalize a model identifier or display alias to its transient 429 cooldown pool key."""
+    low = (model_name or "").strip().lower()
+    if not low:
+        return None
+    if low in TRANSIENT_429_POOLS:
+        return low
+    if "opus" in low:
+        return "claude-opus"
+    if "sonnet" in low:
+        return "claude-sonnet"
+    if "haiku" in low:
+        return "claude-haiku"
+    if (
+        "gpt" in low
+        or "codex" in low
+        or low in ("o1", "o3", "o4")
+        or low.startswith(("o1-", "o3-", "o4-"))
+    ):
+        return "gpt"
+    if "gemini" in low or any(tok in low for tok in ("carbon", "neon", "hydrogen", "argon")):
+        return "gemini"
+    return None
+
+
+def _infer_pools_from_error_text(text_low: str, model_hint: str = "") -> set[str]:
+    """Identify normalized transient-429 pool keys from a model hint and scrubbed alert text."""
+    pools: set[str] = set()
+    hinted = model_pool_for(model_hint)
+    if hinted is not None:
+        pools.add(hinted)
+    if not text_low:
+        return pools
+    if "opus" in text_low:
+        pools.add("claude-opus")
+    if "sonnet" in text_low:
+        pools.add("claude-sonnet")
+    if "haiku" in text_low:
+        pools.add("claude-haiku")
+    if _POOL_WORD_GPT_RE.search(text_low):
+        pools.add("gpt")
+    if _POOL_WORD_GEMINI_RE.search(text_low):
+        pools.add("gemini")
+    return pools
+
+
+def _transient_429_cooldown_seconds(conf: RouterConfig) -> float:
+    """Return the effective per-pool transient HTTP 429 cooldown window in seconds."""
+    th = conf.thresholds
+    if th.transient_429_cooldown_seconds != 900.0:
+        return float(th.transient_429_cooldown_seconds)
+    if th.capacity_429_cooldown_seconds != 180.0:
+        return float(th.capacity_429_cooldown_seconds)
+    return float(th.transient_429_cooldown_seconds)
+
+
+def _in_pool_429_cooldown(
+    error_ts: float | None,
+    now: float,
+    conf: RouterConfig,
+) -> bool:
+    """Return True while a per-pool 429 error_ts remains inside the transient cooldown window."""
+    if error_ts is None or error_ts <= 0.0:
+        return False
+    cooldown = _transient_429_cooldown_seconds(conf)
+    if cooldown <= 0.0:
+        return False
+    return 0.0 <= (now - error_ts) < cooldown
+
+
+def _extract_active_pool_429_ts(
+    source: dict[str, Any] | None,
+    now: float,
+    conf: RouterConfig,
+) -> dict[str, float]:
+    """Return normalized {pool: error_ts} entries from `source` still inside transient 429 cooldown."""
+    if not isinstance(source, dict):
+        return {}
+    raw = source.get("pool_429_ts")
+    if not isinstance(raw, dict):
+        return {}
+    active: dict[str, float] = {}
+    for raw_pool, raw_ts in raw.items():
+        pool = model_pool_for(str(raw_pool))
+        ts = _as_float(raw_ts)
+        if pool is not None and ts is not None and _in_pool_429_cooldown(ts, now, conf):
+            active[pool] = max(active.get(pool, 0.0), ts)
+    return active
+
+
+def _merge_active_pool_429_ts(
+    target: dict[str, Any],
+    cached: dict[str, Any] | None,
+    now: float,
+    conf: RouterConfig,
+    extra: dict[str, float] | None = None,
+) -> None:
+    """Merge all active per-pool transient 429 timestamps into `target` without clearing active windows."""
+    merged = _extract_active_pool_429_ts(cached, now, conf)
+    for pool, ts in _extract_active_pool_429_ts(target, now, conf).items():
+        merged[pool] = max(merged.get(pool, 0.0), ts)
+    if extra:
+        for raw_pool, raw_ts in extra.items():
+            norm_pool = model_pool_for(str(raw_pool))
+            if norm_pool is not None and _in_pool_429_cooldown(raw_ts, now, conf):
+                merged[norm_pool] = max(merged.get(norm_pool, 0.0), float(raw_ts))
+    if merged:
+        target["pool_429_ts"] = merged
+    else:
+        target.pop("pool_429_ts", None)
+
+
 def _clear_expired_reset_windows(
     snap: dict[str, Any],
     now: float,
     conf: RouterConfig,
 ) -> None:
-    """Clear expired Claude/GPT reset timestamps and replenish stale exhausted fractions."""
+    """Clear expired Claude/GPT reset timestamps, prune expired pool 429s, and replenish stale zeros."""
     th = conf.thresholds
     c_rst = _as_float(snap.get("claude_reset_ts"))
     if c_rst is not None and c_rst > 0.0 and now >= c_rst:
@@ -159,6 +295,7 @@ def _clear_expired_reset_windows(
         g_rem = _as_float(snap.get("gpt_rem"))
         if g_rem is None or g_rem <= th.claude_exhausted_threshold:
             snap["gpt_rem"] = 1.0
+    _merge_active_pool_429_ts(snap, None, now, conf)
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -437,26 +574,27 @@ def _transcript_tail_invalidates_cache(
     return False, effective_path
 
 
-def _roster_worker_uses_third_party_model(
+def _roster_worker_effective_model(
     worker_name: str,
     roster_data: dict[str, Any],
-    cand_path: Path,
+    cand_path: Path | None,
     transcript_path: str,
     event_ts: float = 0.0,
-) -> bool:
-    """Return True when the matching worker_roster.json entry runs on a Claude/third-party model."""
+) -> str:
+    """Return the lowercased effective_model for the matching worker_roster.json entry, or ''."""
     w_low = worker_name.strip().lower()
     if not w_low or not roster_data:
-        return False
+        return ""
     conv_hints: set[str] = set()
     if transcript_path:
         conv_hints.add(transcript_path.strip().lower())
-    conv_hints.add(str(cand_path).lower())
-    conv_hints.add(str(cand_path.with_name("transcript.jsonl")).lower())
-    if cand_path.parent.name == "logs" and cand_path.parent.parent.name == ".system_generated":
-        conv_dir = cand_path.parent.parent.parent.name.strip().lower()
-        if conv_dir:
-            conv_hints.add(conv_dir)
+    if cand_path is not None:
+        conv_hints.add(str(cand_path).lower())
+        conv_hints.add(str(cand_path.with_name("transcript.jsonl")).lower())
+        if cand_path.parent.name == "logs" and cand_path.parent.parent.name == ".system_generated":
+            conv_dir = cand_path.parent.parent.parent.name.strip().lower()
+            if conv_dir:
+                conv_hints.add(conv_dir)
 
     matches: list[tuple[bool, float, str]] = []
     suffix = f":{w_low}"
@@ -486,8 +624,22 @@ def _roster_worker_uses_third_party_model(
         matches.append((is_conv_match, ts, eff))
 
     if not matches:
-        return False
+        return ""
     _, _, best_eff = max(matches, key=lambda item: (item[0], item[1]))
+    return best_eff
+
+
+def _roster_worker_uses_third_party_model(
+    worker_name: str,
+    roster_data: dict[str, Any],
+    cand_path: Path,
+    transcript_path: str,
+    event_ts: float = 0.0,
+) -> bool:
+    """Return True when the matching worker_roster.json entry runs on a Claude/third-party model."""
+    best_eff = _roster_worker_effective_model(
+        worker_name, roster_data, cand_path, transcript_path, event_ts=event_ts
+    )
     return any(tok in best_eff for tok in _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS)
 
 
@@ -509,6 +661,7 @@ def poll_transcripts_for_quota(
     best_warn_gpt: tuple[float, float, float | None] | None = None
     best_err: dict[str, Any] | None = None
     best_err_ts = min_error_ts
+    best_pool_429_ts: dict[str, float] = {}
     roster_cache: dict[str, Any] | None = None
 
     def _get_roster() -> dict[str, Any]:
@@ -656,12 +809,22 @@ def poll_transcripts_for_quota(
                 line_low = line.lower()
                 has_third_party = "third-party quota reached" in line_low
                 has_quota_warn = "[quota]" in line_low
-                has_worker_crash = (
-                    "swarm" in line_low
-                    and "worker" in line_low
-                    and any(m in line_low for m in QUOTA_ERROR_MARKERS)
+                has_line_err = any(m in line_low for m in QUOTA_ERROR_MARKERS)
+                has_worker_crash = "swarm" in line_low and "worker" in line_low and has_line_err
+                has_model_429 = has_line_err and any(
+                    tok in line_low
+                    for tok in (
+                        "claude-opus",
+                        "claude-sonnet",
+                        "claude-haiku",
+                        "opus",
+                        "sonnet",
+                        "haiku",
+                        "gpt-",
+                        "gemini-",
+                    )
                 )
-                if not (has_third_party or has_quota_warn or has_worker_crash):
+                if not (has_third_party or has_quota_warn or has_worker_crash or has_model_429):
                     continue
                 try:
                     step_obj = json.loads(line)
@@ -698,23 +861,45 @@ def poll_transcripts_for_quota(
                             best_warn_gemini = (step_ts, rem, rst)
 
                 has_err_marker = any(m in content_low for m in QUOTA_ERROR_MARKERS)
-                is_third_party_err = has_err_marker and "third-party quota reached" in content_low
-                if not is_third_party_err and has_err_marker:
+                is_third_party_msg = has_err_marker and "third-party quota reached" in content_low
+                crash_third_party = False
+                err_pools: set[str] = set()
+                matched_crash = False
+                if has_err_marker:
                     for m_crash in _SWARM_WORKER_CRASH_RE.finditer(content):
-                        if any(
-                            tok in content_low for tok in _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS
-                        ) or _roster_worker_uses_third_party_model(
+                        matched_crash = True
+                        w_eff = _roster_worker_effective_model(
                             m_crash.group(1),
                             _get_roster(),
                             cand,
                             transcript_path,
                             event_ts=step_ts,
-                        ):
-                            is_third_party_err = True
-                            break
+                        )
+                        err_pools |= _infer_pools_from_error_text(content_low, w_eff)
+                        if any(
+                            tok in content_low for tok in _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS
+                        ) or any(tok in w_eff for tok in _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS):
+                            crash_third_party = True
+                    if is_third_party_msg or (
+                        not matched_crash
+                        and any(tok in content_low for tok in _TRANSIENT_429_ERROR_FRAMING_TOKENS)
+                    ):
+                        err_pools |= _infer_pools_from_error_text(content_low)
+                    if err_pools and step_ts > 0.0 and _in_pool_429_cooldown(step_ts, now, conf):
+                        for pool_key in err_pools:
+                            if step_ts > best_pool_429_ts.get(pool_key, 0.0):
+                                best_pool_429_ts[pool_key] = step_ts
+
+                err_rst = (
+                    parse_reset_timestamp(content, step_ts if step_ts > 0.0 else now)
+                    if has_err_marker
+                    else None
+                )
+                is_third_party_err = is_third_party_msg or (
+                    crash_third_party and (err_rst is not None or not err_pools)
+                )
 
                 if is_third_party_err and step_ts > best_err_ts:
-                    err_rst = parse_reset_timestamp(content, step_ts if step_ts > 0.0 else now)
                     grace_s = max(th.legacy_exhausted_grace_seconds, th.capacity_429_cooldown_seconds)
                     err_active = (
                         (err_rst is not None and now < err_rst)
@@ -880,6 +1065,7 @@ def poll_transcripts_for_quota(
             bm_gpt_rem = _as_float(best_models.get("gpt_rem"))
             if bm_gpt_rem is None or bm_gpt_rem > th.claude_exhausted_threshold:
                 best_models["gpt_reset_ts"] = None
+            _merge_active_pool_429_ts(best_models, None, now, conf, extra=best_pool_429_ts)
             return best_models
         if in_cooldown or not (
             best_err["claude_reset_ts"] is None
@@ -894,7 +1080,7 @@ def poll_transcripts_for_quota(
             if gem_rem is None:
                 gem_rem = gemini_remaining_fraction(cache_file=cache_file, now=now)
             models_step_ts = float(best_models["step_ts"]) if best_models is not None else 0.0
-            return {
+            err_result: dict[str, Any] = {
                 "ts": max(err_step_ts, models_step_ts),
                 "step_ts": models_step_ts if best_models is not None else err_step_ts,
                 "error_ts": err_step_ts,
@@ -910,8 +1096,50 @@ def poll_transcripts_for_quota(
                 ),
                 "source": "transcript",
             }
+            _merge_active_pool_429_ts(err_result, None, now, conf, extra=best_pool_429_ts)
+            return err_result
 
-    return best_models
+    if best_models is not None:
+        _merge_active_pool_429_ts(best_models, None, now, conf, extra=best_pool_429_ts)
+        return best_models
+
+    if best_pool_429_ts:
+        cached_q = read_quota_cache(cache_file)
+        cached_active_pools = _extract_active_pool_429_ts(cached_q, now, conf)
+        has_new_pool_429 = cached_q is None or any(
+            ts > cached_active_pools.get(pool, 0.0) for pool, ts in best_pool_429_ts.items()
+        )
+        if has_new_pool_429:
+            pool_claude_rem = _as_float(cached_q.get("claude_rem")) if cached_q is not None else None
+            pool_gem_rem = _cached_effective_gemini_rem(cached_q, now) if cached_q is not None else None
+            if pool_gem_rem is None:
+                pool_gem_rem = gemini_remaining_fraction(cache_file=cache_file, now=now)
+            pool_snap: dict[str, Any] = {
+                "ts": max(best_pool_429_ts.values()),
+                "step_ts": (_as_float(cached_q.get("step_ts")) or 0.0) if cached_q is not None else 0.0,
+                "exhausted": bool(cached_q.get("exhausted", False)) if cached_q is not None else False,
+                "claude_rem": pool_claude_rem if pool_claude_rem is not None else 1.0,
+                "claude_reset_ts": (
+                    _as_float(cached_q.get("claude_reset_ts")) if cached_q is not None else None
+                ),
+                "gpt_rem": _as_float(cached_q.get("gpt_rem")) if cached_q is not None else None,
+                "gpt_reset_ts": _as_float(cached_q.get("gpt_reset_ts")) if cached_q is not None else None,
+                "gemini_rem": pool_gem_rem,
+                "gemini_reset_ts": (
+                    _as_float(cached_q.get("gemini_reset_ts")) if cached_q is not None else None
+                ),
+                "gemini_window_seconds": (
+                    _as_float(cached_q.get("gemini_window_seconds")) if cached_q is not None else None
+                ),
+                "source": "transcript",
+            }
+            cached_err_ts = _as_float(cached_q.get("error_ts")) if cached_q is not None else None
+            if cached_err_ts is not None and cached_err_ts > 0.0:
+                pool_snap["error_ts"] = cached_err_ts
+            _merge_active_pool_429_ts(pool_snap, cached_q, now, conf, extra=best_pool_429_ts)
+            return pool_snap
+
+    return None
 
 
 def poll_ls_for_quota(
@@ -1464,6 +1692,7 @@ def _reconcile_and_persist_quota(
 
         _preserve_cached_error_exhaustion(merged, cached, now, conf)
         _clear_expired_reset_windows(merged, now, conf)
+        _merge_active_pool_429_ts(merged, cached, now, conf)
         _apply_transcript_cursor(merged, tr_cursor)
         atomic_write_json(target_cache, merged)
         return bool(merged["exhausted"]), merged
@@ -1483,6 +1712,7 @@ def _reconcile_and_persist_quota(
             merged["gemini_window_seconds"] = ls_snap.get("gemini_window_seconds")
             merged["ts"] = now
             _preserve_cached_gpt_exhaustion(merged, cached, now, conf)
+            _merge_active_pool_429_ts(merged, cached, now, conf)
             _apply_transcript_cursor(merged, tr_cursor)
             atomic_write_json(target_cache, merged)
             eff_merged_gem = _cached_effective_gemini_rem(merged, now)
@@ -1496,6 +1726,7 @@ def _reconcile_and_persist_quota(
             if err_ts is not None:
                 ls_out["error_ts"] = err_ts
         _preserve_cached_gpt_exhaustion(ls_out, cached, now, conf)
+        _merge_active_pool_429_ts(ls_out, cached, now, conf)
         _apply_transcript_cursor(ls_out, tr_cursor)
         atomic_write_json(target_cache, ls_out)
         return bool(ls_out["exhausted"]), ls_out
@@ -1505,6 +1736,7 @@ def _reconcile_and_persist_quota(
         if still_exhausted is True:
             refreshed = dict(cached)
             refreshed["ts"] = now
+            _merge_active_pool_429_ts(refreshed, cached, now, conf)
             _apply_transcript_cursor(refreshed, tr_cursor)
             atomic_write_json(target_cache, refreshed)
             return True, refreshed
@@ -1537,7 +1769,7 @@ def _reconcile_and_persist_quota(
             atomic_write_json(target_cache, expired_grace)
             return False, expired_grace
         step_ts = _as_float(cached.get("step_ts"))
-        if step_ts is not None:
+        if step_ts is not None or cached.get("pool_429_ts"):
             refreshed = dict(cached)
             _clear_expired_reset_windows(refreshed, now, conf)
             refreshed["ts"] = now
@@ -1597,6 +1829,18 @@ def gpt_pool_exhausted(
         )
     if cached is None:
         return False
+
+    active_pools = _extract_active_pool_429_ts(cached, cur_now, conf)
+    if "gpt" in active_pools:
+        if gem_rem is None:
+            cached_gem = _cached_effective_gemini_rem(cached, cur_now)
+            gem_rem = (
+                cached_gem
+                if cached_gem is not None
+                else gemini_remaining_fraction(cache_file=target_cache, now=cur_now)
+            )
+        if gem_rem > th.gemini_min_fallback_quota:
+            return True
 
     gpt_rem = _as_float(cached.get("gpt_rem"))
     if gpt_rem is None or gpt_rem > th.claude_exhausted_threshold:
@@ -1695,6 +1939,60 @@ def claude_pool_exhausted(
     return exhausted
 
 
+def active_429_pools(
+    *,
+    transcript_path: str = "",
+    now: float | None = None,
+    cfg: RouterConfig | None = None,
+    cache_file: Path | None = None,
+) -> dict[str, float]:
+    """Return {pool_key: error_ts} for all pools currently inside transient HTTP 429 cooldown."""
+    conf = cfg or RouterConfig.default()
+    th = conf.thresholds
+    cur_now = time.time() if now is None else now
+    target_cache = cache_file or quota_cache_path()
+    cached = read_quota_cache(target_cache)
+
+    if cached is not None:
+        tail_invalidated, eff_tr_path = _transcript_tail_invalidates_cache(
+            transcript_path, cached, target_cache, conf
+        )
+        cached_ts = _as_float(cached.get("ts"))
+        ttl_stale = bool(transcript_path) and (
+            cached_ts is None or not (0.0 <= (cur_now - cached_ts) <= th.quota_cache_ttl_seconds)
+        )
+        if tail_invalidated or ttl_stale:
+            _, cached = _reconcile_and_persist_quota(
+                eff_tr_path or transcript_path, cur_now, conf, target_cache, cached
+            )
+    elif transcript_path:
+        _, cached = _reconcile_and_persist_quota(
+            transcript_path, cur_now, conf, target_cache, None
+        )
+
+    return _extract_active_pool_429_ts(cached, cur_now, conf)
+
+
+def is_pool_in_429_cooldown(
+    model_or_pool: str,
+    *,
+    transcript_path: str = "",
+    now: float | None = None,
+    cfg: RouterConfig | None = None,
+    cache_file: Path | None = None,
+) -> bool:
+    """Return True when the normalized pool for `model_or_pool` is in transient 429 cooldown."""
+    pool = model_pool_for(model_or_pool)
+    if pool is None:
+        return False
+    return pool in active_429_pools(
+        transcript_path=transcript_path,
+        now=now,
+        cfg=cfg,
+        cache_file=cache_file,
+    )
+
+
 def handle_post_tool_use(
     payload: dict[str, Any],
     cfg: RouterConfig | None = None,
@@ -1727,27 +2025,82 @@ def handle_post_tool_use(
     err_raw = str(payload.get("error") or "")
     err = err_raw.lower()
     req_model = str((raw_args or {}).get("model") or "").lower() if isinstance(raw_args, dict) else ""
+    if not req_model and isinstance(raw_args, dict):
+        w_arg = str(raw_args.get("name") or "").strip()
+        if w_arg:
+            roster_path = worker_roster_state_path()
+            try:
+                if roster_path.is_file():
+                    r_data = json.loads(roster_path.read_text(encoding="utf-8"))
+                    if isinstance(r_data, dict):
+                        req_model = _roster_worker_effective_model(
+                            w_arg, r_data, None, transcript_path, event_ts=cur_now
+                        )
+            except (OSError, ValueError):
+                pass
     is_claude_or_third_party = (not req_model) or any(
         tok in req_model for tok in _CLAUDE_OR_THIRD_PARTY_MODEL_TOKENS
     )
-    if err and any(m in err for m in QUOTA_ERROR_MARKERS) and is_claude_or_third_party:
+    if err and any(m in err for m in QUOTA_ERROR_MARKERS):
         parsed_rst = parse_reset_timestamp(err_raw, cur_now)
-        err_snap: dict[str, Any] = {
-            "ts": cur_now,
-            "error_ts": cur_now,
-            "exhausted": True,
-            "claude_rem": 0.0,
-            "claude_reset_ts": parsed_rst,
-            "gpt_rem": 0.0,
-            "gpt_reset_ts": parsed_rst,
-            "gemini_rem": gemini_remaining_fraction(cache_file=target_cache),
-            "source": "post_tool_error",
-        }
-        if prev_step_ts > 0.0:
-            err_snap["step_ts"] = prev_step_ts
-        _apply_transcript_cursor(err_snap, tr_cursor)
-        atomic_write_json(target_cache, err_snap)
-        return {}
+        is_third_party_msg = "third-party quota reached" in err
+        pools = _infer_pools_from_error_text(err, req_model)
+        is_bucket_exhaustion = (
+            is_third_party_msg
+            or (parsed_rst is not None and is_claude_or_third_party)
+            or (not pools and is_claude_or_third_party)
+        )
+        if is_bucket_exhaustion:
+            err_snap: dict[str, Any] = {
+                "ts": cur_now,
+                "error_ts": cur_now,
+                "exhausted": True,
+                "claude_rem": 0.0,
+                "claude_reset_ts": parsed_rst,
+                "gpt_rem": 0.0,
+                "gpt_reset_ts": parsed_rst,
+                "gemini_rem": gemini_remaining_fraction(cache_file=target_cache),
+                "source": "post_tool_error",
+            }
+            if prev_step_ts > 0.0:
+                err_snap["step_ts"] = prev_step_ts
+            _merge_active_pool_429_ts(
+                err_snap,
+                cached,
+                cur_now,
+                conf,
+                extra={p: cur_now for p in pools},
+            )
+            _apply_transcript_cursor(err_snap, tr_cursor)
+            atomic_write_json(target_cache, err_snap)
+            return {}
+        if pools:
+            pool_err_snap: dict[str, Any] = (
+                dict(cached)
+                if cached is not None
+                else {
+                    "exhausted": False,
+                    "claude_rem": 1.0,
+                    "claude_reset_ts": None,
+                    "gpt_rem": None,
+                    "gpt_reset_ts": None,
+                    "gemini_rem": gemini_remaining_fraction(cache_file=target_cache),
+                    "source": "post_tool_error",
+                }
+            )
+            pool_err_snap["ts"] = cur_now
+            if prev_step_ts > 0.0 and "step_ts" not in pool_err_snap:
+                pool_err_snap["step_ts"] = prev_step_ts
+            _merge_active_pool_429_ts(
+                pool_err_snap,
+                cached,
+                cur_now,
+                conf,
+                extra={p: cur_now for p in pools},
+            )
+            _apply_transcript_cursor(pool_err_snap, tr_cursor)
+            atomic_write_json(target_cache, pool_err_snap)
+            return {}
 
     eff_min_step_ts, eff_min_err_ts = _transcript_poll_watermarks(cached, cur_now, conf)
     tr_snap = poll_transcripts_for_quota(
@@ -1763,6 +2116,7 @@ def handle_post_tool_use(
         if out_snap.get("gpt_rem") is None:
             _preserve_cached_gpt_exhaustion(out_snap, cached, cur_now, conf)
         _preserve_cached_error_exhaustion(out_snap, cached, cur_now, conf)
+        _merge_active_pool_429_ts(out_snap, cached, cur_now, conf)
         tr_step_ts = _as_float(tr_snap.get("step_ts")) or 0.0
         out_err_ts = _as_float(out_snap.get("error_ts"))
         is_stale_unflushed = is_swarm_models and (

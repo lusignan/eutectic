@@ -14,7 +14,10 @@ _T = TypeVar("_T")
 ALLOWED_FAMILIES: frozenset[str] = frozenset({"claude", "gemini"})
 CONTRAST_MODES: frozenset[str] = frozenset({"difference", "balance", "concentration", "paired_median"})
 MAX_PROBE_SECONDS: float = 30.0
-_HEX, _POS, _NEG = frozenset("0123456789abcdef"), frozenset({"+", "+1", "pos", "positive"}), frozenset({"-", "-1", "neg", "negative"})
+_HEX = frozenset("0123456789abcdef")
+_POS = frozenset({"+", "+1", "pos", "positive"})
+_NEG = frozenset({"-", "-1", "neg", "negative"})
+_ZERO = frozenset({"0", "null", "zero", "none"})
 class DisagreementError(ValueError):
     """Raised when blinded commitment, reveal, probe selection, or settlement fails."""
 def _err(msg: str) -> NoReturn:
@@ -45,6 +48,53 @@ def _norm_family(family: str) -> str:
     return fam if isinstance(family, str) and (fam := family.strip().lower()) in ALLOWED_FAMILIES else _err(f"family must be one of {sorted(ALLOWED_FAMILIES)}, got {family!r}")
 def _norm_sign(raw: Any) -> int:
     return (1 if raw > 0 else -1) if not isinstance(raw, bool) and isinstance(raw, (int, float)) and isfinite(raw) and raw != 0 else ((1 if tok in _POS else -1) if isinstance(raw, str) and (tok := raw.strip().lower()) in (_POS | _NEG) else _err(f"Invalid non-zero prediction sign: {raw!r}"))
+
+
+def _norm_null_sign(raw: Any) -> int:
+    if not isinstance(raw, bool) and isinstance(raw, (int, float)) and isfinite(raw) and raw == 0:
+        return 0
+    if isinstance(raw, str) and raw.strip().lower() in _ZERO:
+        return 0
+    return _norm_sign(raw)
+
+
+def _norm_null_baseline(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        _err("null_baseline must be a mapping")
+    mech = raw.get("mechanism")
+    if not isinstance(mech, str) or not mech.strip():
+        _err("null_baseline requires non-empty 'mechanism'")
+    sign_val: int | None = _norm_null_sign(raw["sign"]) if "sign" in raw and raw["sign"] is not None else None
+    raw_preds = raw.get("predictions")
+    preds: dict[str, int] = {}
+    if raw_preds is not None:
+        if not isinstance(raw_preds, Mapping):
+            _err("null_baseline 'predictions' must be a mapping")
+        preds = {str(k): _norm_null_sign(v) for k, v in raw_preds.items()}
+    if sign_val is None and not preds:
+        _err("null_baseline requires 'sign' or non-empty 'predictions'")
+    return {"mechanism": mech.strip(), "sign": sign_val, "predictions": preds}
+
+
+def _null_sign_for(nb: Mapping[str, Any] | None, probe_id: str, consensus_sign: int) -> int | None:
+    if nb is None:
+        return -consensus_sign
+    preds = nb.get("predictions")
+    if isinstance(preds, Mapping) and probe_id in preds:
+        return int(preds[probe_id])
+    if nb.get("sign") is not None:
+        return int(nb["sign"])
+    return None
+
+
+def _consensus_opposes_null(consensus_sign: int, null_sign: int | None) -> bool:
+    if null_sign is None:
+        return False
+    if null_sign == 0:
+        return consensus_sign != 0
+    return consensus_sign * null_sign < 0
 def _floats(raw: Any, label: str) -> list[float]:
     vals = [float(raw)] if not isinstance(raw, bool) and isinstance(raw, (int, float)) and isfinite(float(raw)) else (_err(f"{label} must be a non-empty numeric sequence") if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or not raw else [float(x) for x in raw if not isinstance(x, bool) and isinstance(x, (int, float)) and isfinite(float(x))])
     return vals if isinstance(raw, (int, float)) or len(vals) == len(raw) else _err(f"{label} must contain only finite real numbers")
@@ -77,53 +127,260 @@ def evaluate_contrast(contrast: str, measurements: Mapping[str, Any]) -> float:
 def seal(case: str, family: str, proposal: Mapping[str, Any], nonce: str) -> str:
     return _err("case and nonce must be non-empty strings and proposal must be a mapping") if not isinstance(case, str) or not case.strip() or not isinstance(nonce, str) or not nonce.strip() or not isinstance(proposal, Mapping) else sha256_json({"case": case.strip(), "family": _norm_family(family), "proposal": dict(proposal), "nonce": nonce})
 class DisagreementResolver:
-    """Blinded cross-family commitment resolver settling mechanism disputes in 1 probe turn."""
-    def __init__(self, store: CurriculumStore | None = None, *, probes: Sequence[ProbeSpec] = (), max_probe_seconds: float = MAX_PROBE_SECONDS) -> None:
+    """Blinded cross-family commitment resolver settling mechanism disputes or consensus vs. null in 1 probe turn."""
+
+    def __init__(
+        self,
+        store: CurriculumStore | None = None,
+        *,
+        probes: Sequence[ProbeSpec] = (),
+        max_probe_seconds: float = MAX_PROBE_SECONDS,
+        allow_consensus: bool = False,
+    ) -> None:
         self._local: dict[str, Any] = {}
-        self._store, self._probes, self.max_probe_seconds = store, {p.probe_id: p for p in probes}, float(max_probe_seconds)
+        self._store = store
+        self._probes = {p.probe_id: p for p in probes}
+        self.max_probe_seconds = float(max_probe_seconds)
+        self.allow_consensus = bool(allow_consensus)
+
     seal = staticmethod(seal)
+
     def register_probe(self, probe: ProbeSpec) -> None:
         self._probes[probe.probe_id] = probe
+
     def _mutate(self, fn: Callable[[dict[str, Any]], _T]) -> _T:
         return self._store.transact(lambda d: fn(d.setdefault("dyad", {}))) if self._store is not None else fn(self._local)
+
+    def register_null_baseline(self, case: str, null_baseline: Mapping[str, Any]) -> dict[str, Any]:
+        cid = case.strip() if isinstance(case, str) else ""
+        if not cid:
+            _err("Valid case id required")
+        nb = _norm_null_baseline(null_baseline)
+        assert nb is not None
+
+        def _apply(dyad: dict[str, Any]) -> dict[str, Any]:
+            st = dyad.setdefault("cases", {}).setdefault(cid, {"commits": {}, "reveals": {}, "settlement": None})
+            if st.get("settlement") is not None:
+                _err(f"Case {cid!r} already settled")
+            st["null_baseline"] = nb
+            st["allow_consensus"] = True
+            return dict(nb)
+
+        return self._mutate(_apply)
+
     def commit(self, case: str, family: str, commitment_sha256: str) -> str:
         cid, fam, dig = case.strip() if isinstance(case, str) else "", _norm_family(family), commitment_sha256.strip().lower() if isinstance(commitment_sha256, str) else ""
+
         def _apply(dyad: dict[str, Any]) -> str:
             st = dyad.setdefault("cases", {}).setdefault(cid, {"commits": {}, "reveals": {}, "settlement": None})
             st["commits"][fam] = _err(f"Case {cid!r} already settled or family {fam!r} already committed") if st.get("settlement") is not None or fam in st["commits"] else dig
             return dig
+
         return _err("Valid case id and 64-char hex SHA-256 commitment required") if not cid or len(dig) != 64 or not set(dig) <= _HEX else self._mutate(_apply)
-    def reveal(self, case: str, family: str, proposal: Mapping[str, Any], nonce: str) -> dict[str, Any]:
+
+    def reveal(
+        self,
+        case: str,
+        family: str,
+        proposal: Mapping[str, Any],
+        nonce: str,
+        *,
+        null_baseline: Mapping[str, Any] | None = None,
+        allow_consensus: bool | None = None,
+    ) -> dict[str, Any]:
         cid, fam, expected = case.strip() if isinstance(case, str) else "", _norm_family(family), seal(case, family, proposal, nonce)
         mech, raw_preds = proposal.get("mechanism"), proposal.get("predictions")
         mech_s, preds = _err("proposal requires non-empty 'mechanism' and 'predictions' mapping") if not isinstance(mech, str) or not mech.strip() or not isinstance(raw_preds, Mapping) or not raw_preds else (mech.strip(), {str(k): _norm_sign(v) for k, v in raw_preds.items()})
+        norm_nb = _norm_null_baseline(null_baseline) if null_baseline is not None else None
+
         def _apply(dyad: dict[str, Any]) -> dict[str, Any]:
             st0 = dyad.get("cases", {}).get(cid)
             st = st0 if isinstance(st0, dict) and set(st0["commits"]) == ALLOWED_FAMILIES and st0.get("settlement") is None and fam not in st0["reveals"] else _err("Both claude and gemini must commit before a single reveal")
             other_r = _err("Commitment SHA-256 verification failed") if not hmac.compare_digest(str(st["commits"][fam]), expected) else st["reveals"].get("gemini" if fam == "claude" else "claude")
-            opp: list[str] = [] if other_r is None else (_err("Cross-family proposals must posit distinct mechanisms") if str(other_r["mechanism"]).strip().lower() == mech_s.lower() else (op if (op := sorted(pid for pid in self._probes if pid in preds and pid in other_r["predictions"] and preds[pid] * int(other_r["predictions"][pid]) < 0)) else _err("Proposals require >= 1 opposite-sign prediction on registered probes")))
+            if norm_nb is not None:
+                st["null_baseline"] = norm_nb
+            if allow_consensus is True or norm_nb is not None:
+                st["allow_consensus"] = True
+            eff_nb = st.get("null_baseline") if isinstance(st.get("null_baseline"), dict) else None
+            eff_allow_cons = (
+                (allow_consensus is True)
+                or bool(st.get("allow_consensus", False))
+                or (eff_nb is not None)
+                or self.allow_consensus
+            )
+            opp: list[str] = []
+            cons: list[str] = []
+            if other_r is not None:
+                other_preds = other_r["predictions"]
+                same_mech = str(other_r["mechanism"]).strip().lower() == mech_s.lower()
+                opp = sorted(
+                    pid
+                    for pid in self._probes
+                    if pid in preds and pid in other_preds and preds[pid] * int(other_preds[pid]) < 0
+                )
+                if eff_allow_cons:
+                    cons = sorted(
+                        pid
+                        for pid in self._probes
+                        if pid in preds
+                        and pid in other_preds
+                        and preds[pid] == int(other_preds[pid])
+                        and _consensus_opposes_null(preds[pid], _null_sign_for(eff_nb, pid, preds[pid]))
+                    )
+                    if not ((opp and not same_mech) or cons):
+                        _err("Proposals require >= 1 opposite-sign probe or consensus prediction opposing null_baseline")
+                else:
+                    if same_mech:
+                        _err("Cross-family proposals must posit distinct mechanisms")
+                    if not opp:
+                        _err("Proposals require >= 1 opposite-sign prediction on registered probes")
             st["reveals"][fam] = {"mechanism": mech_s, "predictions": preds, "proposal": dict(proposal)}
-            return {"case_id": cid, "family": fam, "mechanism": mech_s, "both_revealed": len(st["reveals"]) == 2, "opposite_probes": opp}
+            return {
+                "case_id": cid,
+                "family": fam,
+                "mechanism": mech_s,
+                "both_revealed": len(st["reveals"]) == 2,
+                "opposite_probes": opp,
+                "consensus_probes": cons,
+            }
+
         return self._mutate(_apply)
-    def select_probe(self, case: str) -> ProbeSpec:
+
+    def select_probe(
+        self,
+        case: str,
+        *,
+        null_baseline: Mapping[str, Any] | None = None,
+        allow_consensus: bool | None = None,
+    ) -> ProbeSpec:
         cid, root = (case.strip() if isinstance(case, str) else ""), (self._store.read_snapshot().get("dyad") if self._store is not None else self._local)
         st0 = root.get("cases", {}).get(cid) if isinstance(root, dict) and isinstance(root.get("cases"), dict) else None
         st = st0 if isinstance(st0, dict) and set(st0.get("reveals", {})) == ALLOWED_FAMILIES else _err("Both families must reveal before selecting a probe")
         pc, pg = st["reveals"]["claude"]["predictions"], st["reveals"]["gemini"]["predictions"]
-        cands = [p for pid, p in self._probes.items() if p.cost_seconds < self.max_probe_seconds and pid in pc and pid in pg and int(pc[pid]) * int(pg[pid]) < 0]
-        return min(cands, key=lambda p: (p.cost_seconds, p.probe_id)) if cands else _err(f"No opposite-sign registered probe under {self.max_probe_seconds}s")
-    def settle(self, case: str, measurements: Mapping[str, Any], *, probe_id: str | None = None) -> ResolutionReceipt:
-        cid, probe = case.strip() if isinstance(case, str) else "", self.select_probe(case)
-        val = _err(f"Must execute cheapest opposite-sign probe {probe.probe_id!r}, got {probe_id!r}") if probe_id is not None and probe_id != probe.probe_id else evaluate_contrast(probe.contrast, measurements)
-        obs = 1 if val > probe.threshold else (-1 if val < -probe.threshold else _err("Probe contrast is inconclusive within threshold"))
+        same_mech = (
+            str(st["reveals"]["claude"]["mechanism"]).strip().lower()
+            == str(st["reveals"]["gemini"]["mechanism"]).strip().lower()
+        )
+        opp_cands = [
+            p
+            for pid, p in self._probes.items()
+            if p.cost_seconds < self.max_probe_seconds
+            and pid in pc
+            and pid in pg
+            and int(pc[pid]) * int(pg[pid]) < 0
+        ]
+        if opp_cands and not same_mech:
+            return min(opp_cands, key=lambda p: (p.cost_seconds, p.probe_id))
+        eff_nb = (
+            _norm_null_baseline(null_baseline)
+            if null_baseline is not None
+            else (st.get("null_baseline") if isinstance(st.get("null_baseline"), dict) else None)
+        )
+        eff_allow_cons = (
+            (allow_consensus is True)
+            or bool(st.get("allow_consensus", False))
+            or (eff_nb is not None)
+            or self.allow_consensus
+        )
+        if eff_allow_cons:
+            cons_cands = [
+                p
+                for pid, p in self._probes.items()
+                if p.cost_seconds < self.max_probe_seconds
+                and pid in pc
+                and pid in pg
+                and int(pc[pid]) == int(pg[pid])
+                and _consensus_opposes_null(int(pc[pid]), _null_sign_for(eff_nb, pid, int(pc[pid])))
+            ]
+            if cons_cands:
+                return min(cons_cands, key=lambda p: (p.cost_seconds, p.probe_id))
+            _err(f"No opposite-sign or consensus-vs-null registered probe under {self.max_probe_seconds}s")
+        _err(f"No opposite-sign registered probe under {self.max_probe_seconds}s")
+
+    def settle(
+        self,
+        case: str,
+        measurements: Mapping[str, Any],
+        *,
+        probe_id: str | None = None,
+        null_baseline: Mapping[str, Any] | None = None,
+        allow_consensus: bool | None = None,
+    ) -> ResolutionReceipt:
+        cid = case.strip() if isinstance(case, str) else ""
+        norm_nb = _norm_null_baseline(null_baseline) if null_baseline is not None else None
+        probe = self.select_probe(case, null_baseline=norm_nb, allow_consensus=allow_consensus)
+        val = (
+            _err(f"Must execute cheapest eligible probe {probe.probe_id!r}, got {probe_id!r}")
+            if probe_id is not None and probe_id != probe.probe_id
+            else evaluate_contrast(probe.contrast, measurements)
+        )
+
         def _apply(dyad: dict[str, Any]) -> ResolutionReceipt:
             st = dyad["cases"][cid]
-            winner = _err(f"Case {cid!r} already settled in 1 turn") if st.get("settlement") is not None else ("claude" if int(st["reveals"]["claude"]["predictions"][probe.probe_id]) == obs else "gemini")
-            win_r = st["reveals"][winner]
-            digest = sha256_json({"case_id": cid, "probe_id": probe.probe_id, "contrast": probe.contrast, "observed_sign": obs, "winning_family": winner, "winning_mechanism": win_r["mechanism"], "winning_proposal": win_r["proposal"], "commitments": dict(st["commits"])})
-            receipt = ResolutionReceipt(cid, probe.probe_id, probe.contrast, val, obs, winner, str(win_r["mechanism"]), digest, 1)
+            if st.get("settlement") is not None:
+                _err(f"Case {cid!r} already settled in 1 turn")
+            rc, rg = st["reveals"]["claude"], st["reveals"]["gemini"]
+            sc, sg = int(rc["predictions"][probe.probe_id]), int(rg["predictions"][probe.probe_id])
+            is_consensus_probe = sc == sg
+            if is_consensus_probe:
+                eff_nb = (
+                    norm_nb
+                    if norm_nb is not None
+                    else (st.get("null_baseline") if isinstance(st.get("null_baseline"), dict) else None)
+                )
+                null_sign = _null_sign_for(eff_nb, probe.probe_id, sc)
+                if val > probe.threshold:
+                    obs = 1
+                elif val < -probe.threshold:
+                    obs = -1
+                elif null_sign == 0:
+                    obs = 0
+                else:
+                    _err("Probe contrast is inconclusive within threshold")
+                if obs == sc:
+                    winner = "consensus"
+                    mc, mg = str(rc["mechanism"]), str(rg["mechanism"])
+                    win_mech = mc if mc.strip().lower() == mg.strip().lower() else f"{mc} / {mg}"
+                    win_prop: dict[str, Any] = {"claude": rc["proposal"], "gemini": rg["proposal"]}
+                else:
+                    winner = "null_baseline"
+                    win_mech = (
+                        str(eff_nb["mechanism"])
+                        if isinstance(eff_nb, dict) and eff_nb.get("mechanism")
+                        else "null_baseline"
+                    )
+                    win_prop = (
+                        dict(eff_nb)
+                        if isinstance(eff_nb, dict)
+                        else {"mechanism": "null_baseline", "sign": null_sign}
+                    )
+            else:
+                obs = (
+                    1
+                    if val > probe.threshold
+                    else (-1 if val < -probe.threshold else _err("Probe contrast is inconclusive within threshold"))
+                )
+                winner = "claude" if sc == obs else "gemini"
+                win_r = st["reveals"][winner]
+                win_mech = str(win_r["mechanism"])
+                win_prop = win_r["proposal"]
+            digest = sha256_json(
+                {
+                    "case_id": cid,
+                    "probe_id": probe.probe_id,
+                    "contrast": probe.contrast,
+                    "observed_sign": obs,
+                    "winning_family": winner,
+                    "winning_mechanism": win_mech,
+                    "winning_proposal": win_prop,
+                    "commitments": dict(st["commits"]),
+                }
+            )
+            receipt = ResolutionReceipt(cid, probe.probe_id, probe.contrast, val, obs, winner, win_mech, digest, 1)
             st["settlement"], dyad.setdefault("locked_specs", {})[cid] = receipt.to_dict(), digest
             return receipt
+
         return self._mutate(_apply)
+
     resolve = settle
 __all__ = ["ALLOWED_FAMILIES", "CONTRAST_MODES", "MAX_PROBE_SECONDS", "DisagreementError", "DisagreementResolver", "ProbeSpec", "ResolutionReceipt", "evaluate_contrast", "seal"]

@@ -314,7 +314,9 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "hard_max_worker_turns",
     "hard_max_worker_transcript_bytes",
     "max_worker_context_tokens",
+    "max_worker_context_delta_tokens",
     "allow_long_worker_context_token_increment",
+    "hard_max_worker_context_delta_tokens",
     "hard_max_worker_context_tokens",
     "max_scout_worker_turns",
     "max_auditor_worker_turns",
@@ -349,6 +351,7 @@ _FLOAT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "quota_cache_ttl_seconds",
     "legacy_exhausted_grace_seconds",
     "capacity_429_cooldown_seconds",
+    "transient_429_cooldown_seconds",
     "claude_exhausted_threshold",
     "gemini_min_fallback_quota",
     "gemini_healthy_specialist_quota",
@@ -838,6 +841,7 @@ class Thresholds:
     quota_cache_ttl_seconds: float = 30.0
     legacy_exhausted_grace_seconds: float = 1800.0
     capacity_429_cooldown_seconds: float = 180.0
+    transient_429_cooldown_seconds: float = 900.0
     claude_exhausted_threshold: float = 0.02
     gemini_min_fallback_quota: float = 0.02
     gemini_healthy_specialist_quota: float = 0.02
@@ -855,8 +859,10 @@ class Thresholds:
     hard_max_worker_turns: int = 120
     hard_max_worker_transcript_bytes: int = 12_582_912
     max_worker_context_tokens: int = 220_000
+    max_worker_context_delta_tokens: int = 180_000
     allow_long_worker_context_token_increment: int = 40_000
-    hard_max_worker_context_tokens: int = 300_000
+    hard_max_worker_context_delta_tokens: int = 300_000
+    hard_max_worker_context_tokens: int = 400_000
     max_scout_worker_turns: int = 20
     max_auditor_worker_turns: int = 24
     max_grunt_worker_turns: int = 25
@@ -1076,6 +1082,20 @@ def _merge_override(
             val = raw_thresholds.get(field_name)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 float_updates[field_name] = float(val)
+        if (
+            "capacity_429_cooldown_seconds" in float_updates
+            and "transient_429_cooldown_seconds" not in float_updates
+        ):
+            float_updates["transient_429_cooldown_seconds"] = float_updates[
+                "capacity_429_cooldown_seconds"
+            ]
+        elif (
+            "transient_429_cooldown_seconds" in float_updates
+            and "capacity_429_cooldown_seconds" not in float_updates
+        ):
+            float_updates["capacity_429_cooldown_seconds"] = float_updates[
+                "transient_429_cooldown_seconds"
+            ]
         if int_updates or float_updates:
             thresholds = Thresholds(
                 max_inline_edits_lean=int_updates.get(
@@ -1106,6 +1126,9 @@ def _merge_override(
                 ),
                 capacity_429_cooldown_seconds=float_updates.get(
                     "capacity_429_cooldown_seconds", thresholds.capacity_429_cooldown_seconds
+                ),
+                transient_429_cooldown_seconds=float_updates.get(
+                    "transient_429_cooldown_seconds", thresholds.transient_429_cooldown_seconds
                 ),
                 claude_exhausted_threshold=float_updates.get(
                     "claude_exhausted_threshold", thresholds.claude_exhausted_threshold
@@ -1142,6 +1165,40 @@ def _merge_override(
                 ),
                 max_worker_transcript_bytes=int_updates.get(
                     "max_worker_transcript_bytes", thresholds.max_worker_transcript_bytes
+                ),
+                allow_long_worker_turn_increment=int_updates.get(
+                    "allow_long_worker_turn_increment",
+                    thresholds.allow_long_worker_turn_increment,
+                ),
+                allow_long_worker_byte_increment=int_updates.get(
+                    "allow_long_worker_byte_increment",
+                    thresholds.allow_long_worker_byte_increment,
+                ),
+                hard_max_worker_turns=int_updates.get(
+                    "hard_max_worker_turns", thresholds.hard_max_worker_turns
+                ),
+                hard_max_worker_transcript_bytes=int_updates.get(
+                    "hard_max_worker_transcript_bytes",
+                    thresholds.hard_max_worker_transcript_bytes,
+                ),
+                max_worker_context_tokens=int_updates.get(
+                    "max_worker_context_tokens", thresholds.max_worker_context_tokens
+                ),
+                max_worker_context_delta_tokens=int_updates.get(
+                    "max_worker_context_delta_tokens",
+                    thresholds.max_worker_context_delta_tokens,
+                ),
+                allow_long_worker_context_token_increment=int_updates.get(
+                    "allow_long_worker_context_token_increment",
+                    thresholds.allow_long_worker_context_token_increment,
+                ),
+                hard_max_worker_context_delta_tokens=int_updates.get(
+                    "hard_max_worker_context_delta_tokens",
+                    thresholds.hard_max_worker_context_delta_tokens,
+                ),
+                hard_max_worker_context_tokens=int_updates.get(
+                    "hard_max_worker_context_tokens",
+                    thresholds.hard_max_worker_context_tokens,
                 ),
                 max_scout_worker_turns=int_updates.get(
                     "max_scout_worker_turns", thresholds.max_scout_worker_turns

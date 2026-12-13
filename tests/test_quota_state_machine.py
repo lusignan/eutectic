@@ -15,13 +15,17 @@ from tests.helpers import (
 
 # isort: split
 from eutectic import (
+    TRANSIENT_429_POOLS,
     RouterConfig,
+    active_429_pools,
     claude_pool_exhausted,
     decide,
     effective_builder_xhigh_floors,
     explain_swarm_route,
     gemini_remaining_fraction,
     gpt_pool_exhausted,
+    is_pool_in_429_cooldown,
+    model_pool_for,
     parse_iso_utc,
     parse_pct_fraction,
     parse_reset_timestamp,
@@ -1381,6 +1385,277 @@ class TestQuotaStateMachine(RouterTestBase):
         extracted_leading = _extract_system_alert_text(plain_leading_429_plus_assignment)
         self.assertIn("Third-party quota reached", extracted_leading)
         self.assertNotIn("You have just started. Your assignment", extracted_leading)
+
+    def test_per_pool_transient_429_isolation_snapshot_immunity_and_expiry(self) -> None:
+        self.assertEqual(
+            TRANSIENT_429_POOLS,
+            frozenset({"claude-opus", "claude-sonnet", "claude-haiku", "gpt", "gemini"}),
+        )
+        self.assertEqual(model_pool_for("claude-opus-5-5-high"), "claude-opus")
+        self.assertEqual(model_pool_for("claude-sonnet-5-5-high"), "claude-sonnet")
+        self.assertEqual(model_pool_for("claude-haiku-4-5"), "claude-haiku")
+        self.assertEqual(model_pool_for("gpt-5.4-high"), "gpt")
+        self.assertEqual(model_pool_for("o3-mini"), "gpt")
+        self.assertEqual(model_pool_for("gemini-4-carbon-high"), "gemini")
+        self.assertEqual(model_pool_for("gemini-4-neon-xhigh"), "gemini")
+        self.assertIsNone(model_pool_for("unknown-model"))
+
+        t0 = 1797000000.0
+        env_clean = {
+            "EUTECTIC_CLAUDE_QUOTA": "",
+            "AGY_ROUTER_CLAUDE_QUOTA": "",
+            "EUTECTIC_GPT_QUOTA": "",
+            "AGY_ROUTER_GPT_QUOTA": "",
+            "EUTECTIC_GEMINI_QUOTA": "",
+            "AGY_ROUTER_GEMINI_QUOTA": "",
+        }
+        with mock.patch.dict(os.environ, env_clean):
+            # 1. Transient HTTP 429 on claude-opus isolates ONLY claude-opus (not sonnet, gpt, or gemini).
+            with mock.patch("eutectic.quota.time.time", return_value=t0):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "audit-opus",
+                                "model": "claude-opus-5-5-high",
+                            },
+                        },
+                        "error": "HTTP 429 Too Many Requests: transient capacity limit",
+                    }
+                )
+            pools_after_opus = active_429_pools(transcript_path=str(self.transcript_path), now=t0 + 10.0)
+            self.assertEqual(set(pools_after_opus.keys()), {"claude-opus"})
+            self.assertAlmostEqual(pools_after_opus["claude-opus"], t0, places=3)
+            self.assertTrue(is_pool_in_429_cooldown("claude-opus-5-5-high", now=t0 + 10.0))
+            self.assertFalse(is_pool_in_429_cooldown("claude-sonnet-5-5-high", now=t0 + 10.0))
+            self.assertFalse(is_pool_in_429_cooldown("gpt-5.4-high", now=t0 + 10.0))
+            self.assertFalse(is_pool_in_429_cooldown("gemini-4-carbon-high", now=t0 + 10.0))
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t0 + 10.0))
+            self.assertFalse(gpt_pool_exhausted(now=t0 + 10.0))
+
+            # 2. Newer 100% swarm(models) snapshot MUST NOT clear active transient 429 before 900s expiry.
+            t_snap = t0 + 120.0
+            self.transcript_full_path.write_text(
+                make_swarm_models_line(t_snap, "100%", "96%", gpt_pct="100%") + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch("eutectic.quota.time.time", return_value=t_snap + 1.0):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {"name": "swarm", "args": {"action": "models"}},
+                    }
+                )
+            persisted = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            self.assertFalse(persisted["exhausted"])
+            self.assertEqual(persisted["claude_rem"], 1.0)
+            self.assertIn("claude-opus", persisted.get("pool_429_ts", {}))
+            self.assertTrue(
+                is_pool_in_429_cooldown(
+                    "claude-opus-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t0 + 899.0,
+                )
+            )
+            self.assertFalse(
+                is_pool_in_429_cooldown(
+                    "claude-sonnet-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t0 + 899.0,
+                )
+            )
+
+            # 3. Exact 900s boundary: transient cooldown expires immediately at t0 + 900.0 and
+            #    prunes from quota_cache.json on the next TTL reconciliation.
+            self.assertFalse(
+                is_pool_in_429_cooldown(
+                    "claude-opus-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t0 + 900.0,
+                )
+            )
+            self.assertEqual(
+                active_429_pools(transcript_path=str(self.transcript_path), now=t0 + 905.0),
+                {},
+            )
+            self.assertEqual(
+                active_429_pools(transcript_path=str(self.transcript_path), now=t0 + 935.0),
+                {},
+            )
+            pruned = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            self.assertNotIn("pool_429_ts", pruned)
+
+            # 4. Separate transient 429s on claude-sonnet, gpt, and gemini stay isolated per pool.
+            t_sonnet = t0 + 1000.0
+            with mock.patch("eutectic.quota.time.time", return_value=t_sonnet):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "grunt-sonnet",
+                                "model": "claude-sonnet-5-5-high",
+                            },
+                        },
+                        "error": "RESOURCE_EXHAUSTED (status 429)",
+                    }
+                )
+            self.assertEqual(
+                set(active_429_pools(now=t_sonnet + 5.0).keys()),
+                {"claude-sonnet"},
+            )
+            self.assertFalse(is_pool_in_429_cooldown("claude-opus-5-5-high", now=t_sonnet + 5.0))
+            self.assertFalse(gpt_pool_exhausted(now=t_sonnet + 5.0))
+
+            t_gpt = t_sonnet + 20.0
+            with mock.patch("eutectic.quota.time.time", return_value=t_gpt):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "gpt-worker",
+                                "model": "gpt-5.4-high",
+                            },
+                        },
+                        "error": "HTTP 429 rate_limit exceeded",
+                    }
+                )
+            self.assertEqual(
+                set(active_429_pools(now=t_gpt + 5.0).keys()),
+                {"claude-sonnet", "gpt"},
+            )
+            self.assertTrue(gpt_pool_exhausted(now=t_gpt + 5.0))
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_gpt + 5.0))
+            self.assertFalse(is_pool_in_429_cooldown("claude-opus-5-5-high", now=t_gpt + 5.0))
+            self.assertFalse(is_pool_in_429_cooldown("gemini-4-carbon-high", now=t_gpt + 5.0))
+
+            t_gem = t_gpt + 20.0
+            with mock.patch("eutectic.quota.time.time", return_value=t_gem):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {
+                            "name": "swarm",
+                            "args": {
+                                "action": "add",
+                                "name": "gem-worker",
+                                "model": "gemini-4-neon-xhigh",
+                            },
+                        },
+                        "error": "HTTP 429 Too Many Requests",
+                    }
+                )
+            self.assertEqual(
+                set(active_429_pools(now=t_gem + 5.0).keys()),
+                {"claude-sonnet", "gpt", "gemini"},
+            )
+            self.assertFalse(is_pool_in_429_cooldown("claude-opus-5-5-high", now=t_gem + 5.0))
+
+    def test_worker_crash_roster_resolution_records_pool_429_and_survives_100pct_snapshot(self) -> None:
+        t_crash = 1797100000.0
+        t_snap = t_crash + 90.0
+        self.roster_state_path.write_text(
+            json.dumps(
+                {
+                    "conv1:audit-opus-1": {
+                        "role_class": "auditor",
+                        "effective_model": "claude-opus-5-5-high",
+                        "ts": t_crash - 30.0,
+                    },
+                    "conv1:grunt-sonnet-1": {
+                        "role_class": "grunt",
+                        "effective_model": "claude-sonnet-5-5-high",
+                        "ts": t_crash - 20.0,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # 1. Transcript worker crash WITHOUT model name in text or reset timestamp resolves via roster
+        #    to claude-opus ONLY and survives a newer 100% swarm(models) snapshot in the same transcript.
+        opus_crash = (
+            "<SYSTEM_MESSAGE>\n"
+            "[Message] timestamp=2026-12-13T10:00:00Z sender=system priority=MESSAGE_PRIORITY_HIGH "
+            'content=The subagent Swarm Worker (audit-opus-1) (worker) with id "a1b2c3d4" '
+            "encountered an error: RESOURCE_EXHAUSTED (code 429).\n"
+            "</SYSTEM_MESSAGE>"
+        )
+        self.transcript_full_path.write_text(
+            make_system_quota_error_line(t_crash, opus_crash)
+            + "\n"
+            + make_swarm_models_line(t_snap, "100%", "95%", gpt_pct="100%")
+            + "\n",
+            encoding="utf-8",
+        )
+        env_clean = {
+            "EUTECTIC_CLAUDE_QUOTA": "",
+            "AGY_ROUTER_CLAUDE_QUOTA": "",
+            "EUTECTIC_GPT_QUOTA": "",
+            "AGY_ROUTER_GPT_QUOTA": "",
+        }
+        with mock.patch.dict(os.environ, env_clean):
+            polled = poll_transcripts_for_quota(str(self.transcript_path), now=t_snap + 30.0)
+            self.assertIsNotNone(polled)
+            assert polled is not None
+            self.assertFalse(polled["exhausted"])
+            self.assertEqual(polled["claude_rem"], 1.0)
+            self.assertEqual(set(polled.get("pool_429_ts", {}).keys()), {"claude-opus"})
+            self.assertAlmostEqual(polled["pool_429_ts"]["claude-opus"], t_crash, places=2)
+
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_snap + 30.0))
+            self.assertTrue(
+                is_pool_in_429_cooldown(
+                    "claude-opus-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t_crash + 899.0,
+                )
+            )
+            self.assertFalse(
+                is_pool_in_429_cooldown(
+                    "claude-sonnet-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t_crash + 899.0,
+                )
+            )
+            self.assertFalse(
+                is_pool_in_429_cooldown(
+                    "claude-opus-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t_crash + 900.0,
+                )
+            )
+
+            # 2. PostToolUse error with omitted `model` resolves worker name from worker_roster.json.
+            t_post = t_crash + 1000.0
+            with mock.patch("eutectic.quota.time.time", return_value=t_post):
+                decide(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "transcriptPath": str(self.transcript_path),
+                        "toolCall": {
+                            "name": "swarm",
+                            "args": {"action": "model", "name": "grunt-sonnet-1"},
+                        },
+                        "error": "HTTP 429 Too Many Requests",
+                    }
+                )
+            pools_post = active_429_pools(now=t_post + 10.0)
+            self.assertEqual(set(pools_post.keys()), {"claude-sonnet"})
+            self.assertFalse(is_pool_in_429_cooldown("claude-opus-5-5-high", now=t_post + 10.0))
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_post + 10.0))
 
 
 if __name__ == "__main__":

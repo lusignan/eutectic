@@ -1548,7 +1548,7 @@ class TestV030Mechanisms(RouterTestBase):
         self.assertNotIn("\u2014", report)
 
     def test_v030_public_exports_hooks_matcher_and_version_parity(self) -> None:
-        self.assertEqual(__version__, "0.4.0")
+        self.assertEqual(__version__, "0.4.1")
         hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
         matcher = hooks_cfg["eutectic"]["PreToolUse"][0]["matcher"]
         self.assertIn("manage_task", matcher)
@@ -5204,6 +5204,204 @@ class TestLegacyBackwardCompatibility(RouterTestBase):
                         {"Path": exempt_path}, "", str(scout_tr), tool_name="write_file"
                     )
                 )
+
+    def test_btw_side_question_exemption_and_turn1_delta_replay_parity(self) -> None:
+        """/btw <side_question> turns bypass heavy parent read/executor budgets; Turn-1 delta matches replay."""
+        # 1. Live guard: heavy parent thread (>= 250 KB) with exhausted read/executor budgets.
+        self.transcript_path.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Inspect codebase."})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Working."})
+            + "\n",
+            encoding="utf-8",
+        )
+        self.transcript_full_path.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Inspect codebase."})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "p" * 260_000})
+            + "\n",
+            encoding="utf-8",
+        )
+        for i in range(12):
+            res = handle_read_or_executor_op(
+                {"Path": f"/repo/src/mod_{i}.py"},
+                "orchestrator (carbon)",
+                "conv-btw-live",
+                "Inspect codebase.",
+                str(self.transcript_path),
+                now=self.t0,
+                tool_name="read_file",
+            )
+            self.assertEqual(res["decision"], "allow")
+
+        # 13th normal read is denied.
+        deny_normal = handle_read_or_executor_op(
+            {"Path": "/repo/src/mod_12.py"},
+            "orchestrator (carbon)",
+            "conv-btw-live",
+            "Inspect codebase.",
+            str(self.transcript_path),
+            now=self.t0,
+            tool_name="read_file",
+        )
+        self.assertEqual(deny_normal["decision"], "deny")
+        self.assertIn("parent.scout_offload_required", deny_normal["reason"])
+
+        # Code-span mention of `<side_question>` does NOT bypass the guard once its turn budget is exhausted.
+        codespan_prompt = "Explain the `<side_question>` tag formatting."
+        for i in range(12):
+            res_cs = handle_read_or_executor_op(
+                {"Path": f"/repo/src/cs_{i}.py"},
+                "orchestrator (carbon)",
+                "conv-btw-live",
+                codespan_prompt,
+                str(self.transcript_path),
+                now=self.t0,
+                tool_name="read_file",
+            )
+            self.assertEqual(res_cs["decision"], "allow")
+        deny_codespan = handle_read_or_executor_op(
+            {"Path": "/repo/src/cs_12.py"},
+            "orchestrator (carbon)",
+            "conv-btw-live",
+            codespan_prompt,
+            str(self.transcript_path),
+            now=self.t0,
+            tool_name="read_file",
+        )
+        self.assertEqual(deny_codespan["decision"], "deny")
+        self.assertIn("parent.scout_offload_required", deny_codespan["reason"])
+
+        # Active <side_question> turn in last_input IS exempted even past the 12-read cap.
+        btw_prompt = "<side_question>Quickly check what mod_12.py exports?</side_question>"
+        for i in range(14):
+            allow_btw_read = handle_read_or_executor_op(
+                {"Path": f"/repo/src/btw_{i}.py"},
+                "orchestrator (carbon)",
+                "conv-btw-live",
+                btw_prompt,
+                str(self.transcript_path),
+                now=self.t0,
+                tool_name="read_file",
+            )
+            self.assertEqual(allow_btw_read["decision"], "allow")
+
+        allow_btw_decide = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": "orchestrator (carbon)",
+                "conversationId": "conv-btw-live",
+                "lastUserInput": "<side_question>Which file defines RouteExplanation?</side_question>",
+                "transcriptPath": str(self.transcript_path),
+                "toolCall": {"name": "read_file", "args": {"Path": "/repo/src/mod_12.py"}},
+            }
+        )
+        self.assertEqual(allow_btw_decide["decision"], "allow")
+
+        # Transcript system-row <side_question> context also exempts reads/commands even with empty last_input.
+        sys_btw_dir = self.tmp_dir / "sys_btw"
+        sys_btw_dir.mkdir(parents=True)
+        sys_btw_tr = sys_btw_dir / "transcript.jsonl"
+        sys_btw_full = sys_btw_dir / "transcript_full.jsonl"
+        sys_btw_full.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Main thread."}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "q" * 260_000}),
+                    json.dumps({"step_index": 2, "type": "SYSTEM_MESSAGE", "content": "<side_question>Ephemeral /btw context</side_question>"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        allow_sys_btw = handle_read_or_executor_op(
+            {"Path": "/repo/src/mod_12.py"},
+            "orchestrator (carbon)",
+            "conv-btw-live",
+            "",
+            str(sys_btw_tr),
+            now=self.t0,
+            tool_name="read_file",
+        )
+        self.assertEqual(allow_sys_btw["decision"], "allow")
+
+        # 2. Replay parity: <side_question> heavy parent turn incurs 0 scout-offload blocks.
+        btw_replay = self.tmp_dir / "btw_replay.jsonl"
+        btw_replay.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "source": "USER_EXPLICIT",
+                            "content": "<side_question>Quickly read files without mutating state</side_question>",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-carbon-high",
+                            "content": "z" * 260_000,
+                            "tool_calls": [
+                                {"name": "read_file", "args": {"Path": f"/repo/src/f_{i}.py"}}
+                                for i in range(14)
+                            ],
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        btw_summary = replay_transcripts(btw_replay)
+        self.assertEqual(btw_summary.prevented_hazards["parent_scout_offload_blocks"], 0)
+        self.assertEqual(btw_summary.prevented_hazards["parent_executor_drift_blocks"], 0)
+
+        # 3. Replay parity for Turn-1 delta token horizons (85K baseline -> 245K allowed -> 270K soft -> 390K hard).
+        def _usage_planner(step: int, total_k: int, *, with_edit: bool = False) -> str:
+            row: dict[str, object] = {
+                "step_index": step,
+                "type": "PLANNER_RESPONSE",
+                "usage": {"input_tokens": 5_000, "cache_read_input_tokens": (total_k - 5) * 1_000},
+            }
+            if with_edit:
+                row["tool_calls"] = [{"name": "edit_file", "args": {"Path": "/repo/src/core.py"}}]
+            return json.dumps(row)
+
+        delta_ok_tr = self.tmp_dir / "delta_ok_replay.jsonl"
+        delta_ok_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w [builder-xhigh]\nRefactor."}),
+                    _usage_planner(1, 85),  # Turn-1 baseline = 85K
+                    _usage_planner(2, 245, with_edit=True),  # +160K delta < +180K soft cap -> allowed
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_summary = replay_transcripts(delta_ok_tr)
+        self.assertEqual(ok_summary.prevented_hazards["worker_horizon_cap_blocks"], 0)
+
+        delta_hit_tr = self.tmp_dir / "delta_hit_replay.jsonl"
+        delta_hit_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w [builder-xhigh]\nRefactor."}),
+                    _usage_planner(1, 85),  # Turn-1 baseline = 85K
+                    _usage_planner(2, 270, with_edit=True),  # +185K >= +180K soft delta cap
+                    json.dumps({"step_index": 3, "type": "SYSTEM_MESSAGE", "content": "@w [allow-long-worker]"}),
+                    _usage_planner(4, 390, with_edit=True),  # +305K >= +300K hard delta cap
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        hit_summary = replay_transcripts(delta_hit_tr)
+        self.assertGreaterEqual(hit_summary.rule_counts.get("worker.context_horizon_exceeded", 0), 1)
+        self.assertGreaterEqual(hit_summary.rule_counts.get("worker.hard_horizon_exceeded", 0), 1)
 
 
 if __name__ == "__main__":

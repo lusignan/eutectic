@@ -161,6 +161,58 @@ _AUDIT_PATCH_NOUN_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SYSTEM_MESSAGE_BLOCK_RE = re.compile(
+    r"<SYSTEM_MESSAGE\b[^>]*>.*?</SYSTEM_MESSAGE>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_WORKER_ASSIGNMENT_BOILERPLATE_RE = re.compile(
+    r"<swarm_worker>|you\s+have\s+just\s+started\.\s*your\s+assignment|you\s+are\s+a\s+worker",
+    re.IGNORECASE,
+)
+
+_AUDIT_CLAUSE_SPLIT_RE = re.compile(
+    r"[.;,!?\n]+|\b(?:so|but|therefore)\b",
+    re.IGNORECASE,
+)
+
+_AUDIT_DIRECTIVE_NEG_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:do\s+not|don['\u2019]t|does\s+not|doesn['\u2019]t|did\s+not|didn['\u2019]t"
+    r"|never|must\s+not|mustn['\u2019]t|should\s+not|shouldn['\u2019]t"
+    r"|cannot|can['\u2019]t|will\s+not|won['\u2019]t|would\s+not|wouldn['\u2019]t"
+    r"|avoid|without|forbid\w*|prohibit\w*|refuse\s+to|rather\s+not|better\s+not"
+    r"|let['\u2019]s\s+not|please\s+not|not|no)"
+    r"\s+(?:(?:just|ever|actually|really|still|automatically|blindly|silently)\s+)*"
+    r")$",
+    re.IGNORECASE,
+)
+
+_NEGATED_CLAUSE_ACTION_RE = re.compile(
+    r"\b(?:do\s+not|don['\u2019]t|does\s+not|doesn['\u2019]t|did\s+not|didn['\u2019]t"
+    r"|never|must\s+not|mustn['\u2019]t|should\s+not|shouldn['\u2019]t"
+    r"|cannot|can['\u2019]t|will\s+not|won['\u2019]t|would\s+not|wouldn['\u2019]t"
+    r"|avoid|without|forbid\w*|prohibit\w*)\s+"
+    r"(?:(?:just|ever|actually|really|still)\s+)*"
+    r"(?:us(?:e|ing)|run(?:ning)?|rout(?:e|ing)|audit(?:ing)?|review(?:ing)?"
+    r"|switch(?:ing)?|swap(?:ping)?|pick(?:ing)?|choos(?:e|ing)|select(?:ing)?|skip(?:ping)?)\b",
+    re.IGNORECASE,
+)
+
+_OR_NOR_SUFFIX_RE = re.compile(r"\b(?:or|nor)\s+$", re.IGNORECASE)
+
+_AUDIT_OVERRIDE_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"(?P<neon>use\s+(?:gemini(?:-4)?-)?neon(?:-(?:high|xhigh|low))?)"
+    r"|(?P<hydrogen>use\s+(?:gemini(?:-4)?-)?hydrogen(?:-(?:high|xhigh|low))?)"
+    r"|(?P<carbon>use\s+(?:gemini(?:-4)?-)?carbon(?:-(?:high|xhigh|low))?)"
+    r"|(?P<gemini>use\s+gemini(?:-4(?:-(?:carbon|neon|hydrogen)(?:-(?:high|xhigh|low))?)?)?)"
+    r"|(?P<instead>instead\s+of\s+(?:claude\s+|claude-)?(?:opus|claude)(?:-[\w.-]+)?)"
+    r"|(?P<skip>skip(?:ping)?\s+(?:claude\s+|claude-)?(?:opus|claude)(?:-[\w.-]+)?)"
+    r")(?![-\w])",
+    re.IGNORECASE,
+)
+
 
 def strip_code_spans(text: str) -> str:
     """Strip fenced (```...```) and inline (`...`) markdown code spans."""
@@ -234,3 +286,47 @@ def is_code_scoped_exclusive(
     ):
         return True
     return bool((worker_tags | turn_flags) & CODE_EXCLUSIVITY_FLAGS)
+
+
+def extract_audit_family_override(text: str) -> str | None:
+    """Parse an explicit plain-English audit family override from genuine human turn input.
+
+    Returns ``"neon"``, ``"hydrogen"``, ``"gemini"``, or ``None``. Ignores fenced/inline
+    code spans, ``<SYSTEM_MESSAGE>`` envelopes, worker-assignment boilerplate, and negated
+    clauses (e.g. ``"do not use gemini"``, ``"don't skip opus"``, ``"never skip claude"``).
+    """
+    if not text or not text.strip():
+        return None
+    without_sys = _SYSTEM_MESSAGE_BLOCK_RE.sub(" ", text)
+    clean = strip_code_spans(without_sys)
+    if not clean.strip() or _WORKER_ASSIGNMENT_BOILERPLATE_RE.search(clean):
+        return None
+
+    specific_choice: str | None = None
+    has_generic_gemini = False
+    for clause in _AUDIT_CLAUSE_SPLIT_RE.split(clean):
+        if not clause.strip():
+            continue
+        for match in _AUDIT_OVERRIDE_PHRASE_RE.finditer(clause):
+            prefix = clause[: match.start()]
+            kind = match.lastgroup or ""
+            if _AUDIT_DIRECTIVE_NEG_PREFIX_RE.search(prefix):
+                continue
+            if kind == "instead":
+                if _NEGATED_CLAUSE_ACTION_RE.search(prefix):
+                    continue
+            elif _NEGATED_CLAUSE_ACTION_RE.search(prefix) and _OR_NOR_SUFFIX_RE.search(prefix):
+                continue
+
+            if kind in ("neon", "hydrogen", "carbon"):
+                specific_choice = kind
+            elif kind in ("gemini", "instead", "skip"):
+                has_generic_gemini = True
+
+    if specific_choice == "carbon":
+        return "gemini"
+    if specific_choice is not None:
+        return specific_choice
+    if has_generic_gemini:
+        return "gemini"
+    return None

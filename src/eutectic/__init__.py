@@ -81,6 +81,7 @@ from .guards import (
     handle_subagent,
     handle_swarm_wait,
     handle_workflow,
+    infer_active_human_turn_input,
     infer_claude_last_user_input,
     is_gemini_parent,
     is_handoff_git_command,
@@ -90,6 +91,8 @@ from .guards import (
     resolve_transcript_path,
 )
 from .quota import (
+    TRANSIENT_429_POOLS,
+    active_429_pools,
     cached_exhaustion_still_valid,
     claude_pool_exhausted,
     effective_builder_xhigh_floors,
@@ -97,6 +100,8 @@ from .quota import (
     gemini_remaining_fraction,
     gpt_pool_exhausted,
     handle_post_tool_use,
+    is_pool_in_429_cooldown,
+    model_pool_for,
     parse_iso_utc,
     parse_pct_fraction,
     parse_reset_timestamp,
@@ -129,6 +134,7 @@ from .text import (
     TEST_LOCK_TAGS,
     UNMENTIONED_POST_OVERRIDE_FLAGS,
     WORKER_EDIT_OVERRIDE_FLAGS,
+    extract_audit_family_override,
     extract_turn_flags,
     extract_worker_tags,
     is_carbon_neon_exclusive,
@@ -169,7 +175,7 @@ if TYPE_CHECKING:
 
     ProcedureLibrary: Any
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 _AUDIT_PACKET_EXPORTS: frozenset[str] = frozenset({
     "AuditPacket",
@@ -281,6 +287,7 @@ __all__ = [
     "STEPDOWN_OVERRIDE_FLAGS",
     "TEST_EDIT_OVERRIDE_FLAGS",
     "TEST_LOCK_TAGS",
+    "TRANSIENT_429_POOLS",
     "UNMENTIONED_POST_OVERRIDE_FLAGS",
     "WORKER_EDIT_OVERRIDE_FLAGS",
     "AlloyConfig",
@@ -299,6 +306,7 @@ __all__ = [
     "StructuralObligationMemory",
     "Thresholds",
     "__version__",
+    "active_429_pools",
     "apply_route_state_update",
     "build_audit_packet",
     "cached_exhaustion_still_valid",
@@ -327,6 +335,7 @@ __all__ = [
     "ensure_worker_diff_baseline",
     "evaluate_elastic_topology",
     "explain_swarm_route",
+    "extract_audit_family_override",
     "extract_turn_flags",
     "extract_worker_tags",
     "format_audit_packet",
@@ -351,6 +360,7 @@ __all__ = [
     "handle_swarm",
     "handle_swarm_wait",
     "handle_workflow",
+    "infer_active_human_turn_input",
     "infer_claude_last_user_input",
     "infer_transcript_model",
     "install_workspace_hooks",
@@ -367,6 +377,7 @@ __all__ = [
     "is_neon_xhigh_task",
     "is_parent_executor",
     "is_plumbing_grunt",
+    "is_pool_in_429_cooldown",
     "is_post_message_tool",
     "is_short_trivial_task",
     "is_spec_only_audit_dispatch",
@@ -376,6 +387,7 @@ __all__ = [
     "main",
     "mask_code_spans",
     "model_family",
+    "model_pool_for",
     "opus_authorized",
     "parse_iso_utc",
     "parse_pct_fraction",

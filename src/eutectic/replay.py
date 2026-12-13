@@ -22,7 +22,6 @@ from .alloy import (
 )
 from .config import RouterConfig, load_config
 from .guards import (
-    _SWARM_TRANSCRIPT_MARKERS,
     _VERIFY_CMD_RE,
     _VERIFY_FAIL_RE,
     _WORKER_HEADER_SCAN_BYTES,
@@ -37,6 +36,7 @@ from .guards import (
     _evaluate_worker_horizon_limits,
     _expand_truncated_tool_output,
     _extract_cmd_from_args,
+    _extract_genuine_human_message_text,
     _extract_header_role_tags,
     _extract_message_header_tags,
     _extract_own_board_seq,
@@ -44,8 +44,11 @@ from .guards import (
     _extract_system_message_override,
     _extract_worker_name_from_header,
     _flatten_content_text,
+    _has_side_question_tag,
     _infer_worker_role_max_turns,
+    _inspect_transcript_role,
     _is_architect_or_gemini_parent,
+    _is_assistant_stop_boundary,
     _is_command_tool,
     _is_exempt_agent_config_path,
     _is_exempt_parent_shell_command,
@@ -60,6 +63,7 @@ from .guards import (
     _is_swarm_tool_name,
     _parse_nonneg_int_arg,
     _parse_positive_seq,
+    _row_has_assistant_tool_calls,
     _transcript_conv_id,
     handle_schedule,
     handle_subagent,
@@ -656,36 +660,11 @@ def _classify_role_slot(exp: RouteExplanation, conf: RouterConfig) -> str:
 
 
 def _detect_head_is_worker(head_bytes: bytes, path: Path) -> bool:
-    """Detect whether a transcript belongs to a spawned worker from path or first 4 KB."""
+    """Detect whether a transcript starts directly as a spawned worker (excluding forked/root transcripts)."""
+    del head_bytes
     if "/subagents/" in _canonicalize_path(str(path)).lower():
         return True
-    head_text = head_bytes.decode("utf-8", errors="ignore")
-    first_line = head_text.splitlines()[0] if head_text else ""
-    if first_line:
-        try:
-            first_obj = json.loads(first_line)
-        except ValueError:
-            first_obj = None
-        if isinstance(first_obj, dict):
-            if bool(first_obj.get("isSidechain")):
-                return True
-            if first_obj.get("step_index") == 0 and first_obj.get("type") == "SYSTEM_MESSAGE":
-                return True
-            row_type_up = str(first_obj.get("type") or "").strip().upper()
-            row_src_up = str(first_obj.get("source") or "").strip().upper()
-            raw_msg = first_obj.get("message")
-            is_cc_user_root = not bool(first_obj.get("isSidechain")) and (
-                first_obj.get("type") == "user"
-                or (isinstance(raw_msg, dict) and raw_msg.get("role") == "user")
-            )
-            if (
-                row_type_up == "USER_INPUT"
-                or row_src_up == "USER_EXPLICIT"
-                or (is_cc_user_root and "<swarm_worker>" not in first_line.lower())
-            ):
-                return False
-    head_low = head_text.lower()
-    return any(marker in head_low for marker in _SWARM_TRANSCRIPT_MARKERS)
+    return _inspect_transcript_role(path) == "worker"
 
 
 def _exempt_trajectory_models(conf: RouterConfig) -> set[str]:
@@ -803,6 +782,10 @@ def _replay_single_file(
     qstate = _ReplayQuotaState()
 
     last_user_input = ""
+    human_turn_messages: list[str] = []
+    genuine_human_turn_input = ""
+    saw_turn_stop_since_human = False
+    last_stop_msg_id = ""
     active_model_name = ""
     last_ts = file_mtime
     transcript_bytes_so_far = 0
@@ -819,20 +802,56 @@ def _replay_single_file(
     exec_batches: list[str] = []
 
     worker_turns = 0
+    worker_turn1_context_tokens = 0
     worker_latest_context_tokens = 0
     worker_allow_long = False
     worker_allow_long_grant_turns = 0
     worker_allow_long_grant_bytes = 0
-    worker_allow_long_grant_ctx = 0
+    worker_allow_long_grant_ctx_delta = 0
+    is_side_question_turn = False
+    pending_system_side_question = False
+
+    def _record_human_turn_message(txt: str, *, is_genuine: bool) -> None:
+        nonlocal last_user_input, genuine_human_turn_input
+        nonlocal saw_turn_stop_since_human, last_stop_msg_id
+        if is_genuine:
+            if saw_turn_stop_since_human:
+                human_turn_messages.clear()
+                saw_turn_stop_since_human = False
+                last_stop_msg_id = ""
+            if txt:
+                human_turn_messages.append(txt)
+            joined = "\n".join(human_turn_messages) if human_turn_messages else txt
+            last_user_input = joined
+            genuine_human_turn_input = joined
+        else:
+            last_user_input = txt
+
+    def _observe_assistant_row_for_turn_window(
+        row_obj: dict[str, Any], row_msg: dict[str, Any]
+    ) -> None:
+        nonlocal saw_turn_stop_since_human, last_stop_msg_id
+        row_mid = str(row_msg.get("id") or row_obj.get("requestId") or "").strip()
+        if _row_has_assistant_tool_calls(row_obj):
+            if row_mid and row_mid == last_stop_msg_id:
+                saw_turn_stop_since_human = False
+                last_stop_msg_id = ""
+        elif _is_assistant_stop_boundary(row_obj):
+            saw_turn_stop_since_human = True
+            last_stop_msg_id = row_mid
 
     def _set_worker_allow_long(granted: bool) -> None:
         nonlocal worker_allow_long, worker_allow_long_grant_turns
-        nonlocal worker_allow_long_grant_bytes, worker_allow_long_grant_ctx
+        nonlocal worker_allow_long_grant_bytes, worker_allow_long_grant_ctx_delta
         worker_allow_long = granted
         if granted:
             worker_allow_long_grant_turns = worker_turns
             worker_allow_long_grant_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
-            worker_allow_long_grant_ctx = worker_latest_context_tokens
+            worker_allow_long_grant_ctx_delta = (
+                max(0, worker_latest_context_tokens - worker_turn1_context_tokens)
+                if (worker_latest_context_tokens > 0 and worker_turn1_context_tokens > 0)
+                else 0
+            )
     consecutive_failures = 0
     pending_claude_verify_ids: set[str] = set()
     pending_agy_calls: deque[tuple[str, bool]] = deque()
@@ -950,10 +969,11 @@ def _replay_single_file(
                 role_max_turns=role_max_turns,
                 transcript_bytes=worker_bytes,
                 latest_context_tokens=worker_latest_context_tokens,
+                turn1_context_tokens=worker_turn1_context_tokens,
                 allow_long_active=worker_allow_long,
                 allow_long_grant_turns=worker_allow_long_grant_turns,
                 allow_long_grant_bytes=worker_allow_long_grant_bytes,
-                allow_long_grant_context_tokens=worker_allow_long_grant_ctx,
+                allow_long_grant_context_delta_tokens=worker_allow_long_grant_ctx_delta,
                 cfg=conf,
             )
             if (not is_handoff_git_command(cmd) and role_max_turns > 0)
@@ -1025,10 +1045,11 @@ def _replay_single_file(
                         role_max_turns=role_max_turns,
                         transcript_bytes=worker_bytes,
                         latest_context_tokens=worker_latest_context_tokens,
+                        turn1_context_tokens=worker_turn1_context_tokens,
                         allow_long_active=worker_allow_long,
                         allow_long_grant_turns=worker_allow_long_grant_turns,
                         allow_long_grant_bytes=worker_allow_long_grant_bytes,
-                        allow_long_grant_context_tokens=worker_allow_long_grant_ctx,
+                        allow_long_grant_context_delta_tokens=worker_allow_long_grant_ctx_delta,
                         cfg=conf,
                     )
                     if role_max_turns > 0
@@ -1040,7 +1061,11 @@ def _replay_single_file(
                     acc.rule_counts[rule_id] = acc.rule_counts.get(rule_id, 0) + 1
             return
 
-        if turn_flags & PARENT_READ_OVERRIDE_FLAGS:
+        if (
+            (turn_flags & PARENT_READ_OVERRIDE_FLAGS)
+            or is_side_question_turn
+            or _has_side_question_tag(last_user_input)
+        ):
             return
 
         th = conf.thresholds
@@ -1146,10 +1171,11 @@ def _replay_single_file(
                     role_max_turns=role_max_turns,
                     transcript_bytes=worker_bytes,
                     latest_context_tokens=worker_latest_context_tokens,
+                    turn1_context_tokens=worker_turn1_context_tokens,
                     allow_long_active=worker_allow_long,
                     allow_long_grant_turns=worker_allow_long_grant_turns,
                     allow_long_grant_bytes=worker_allow_long_grant_bytes,
-                    allow_long_grant_context_tokens=worker_allow_long_grant_ctx,
+                    allow_long_grant_context_delta_tokens=worker_allow_long_grant_ctx_delta,
                     cfg=conf,
                 )
                 if role_max_turns > 0
@@ -1281,6 +1307,8 @@ def _replay_single_file(
             roster_entry=roster_entry,
             gpt_quota_override=gpt_ov,
             gemini_window_seconds_override=gem_win_ov,
+            cooldown_pools_override=frozenset(),
+            human_turn_input=genuine_human_turn_input,
         )
         acc.record_route(exp, action, conf)
 
@@ -1328,6 +1356,7 @@ def _replay_single_file(
                     is_worker = True
                     worker_fork_byte_offset = line_start_bytes
                     worker_turns = 0
+                    worker_turn1_context_tokens = 0
                     worker_latest_context_tokens = 0
                     _set_worker_allow_long(False)
                     board_cursor = _BoardCursorState()
@@ -1353,13 +1382,14 @@ def _replay_single_file(
                 if row_model:
                     active_model_name = row_model
 
-                # Claude Code user rows (distinguishing real prompts from tool_result rows)
-                if role == "user" or row_type == "user":
+                # Claude Code / Gemini CLI user rows (distinguishing real prompts from tool_result rows)
+                if role == "user" or row_type.lower() == "user":
                     content = msg.get("content")
                     if not is_worker and "<swarm_worker>" in _flatten_content_text(content).lower():
                         is_worker = True
                         worker_fork_byte_offset = line_start_bytes
                         worker_turns = 0
+                        worker_turn1_context_tokens = 0
                         worker_latest_context_tokens = 0
                         _set_worker_allow_long(False)
                         board_cursor = _BoardCursorState()
@@ -1369,7 +1399,14 @@ def _replay_single_file(
                         header_flags, _ = _extract_header_role_tags(head_text)
                         readonly_worker_role = _is_readonly_worker_header(head_text)
                     if isinstance(content, str):
-                        last_user_input = content
+                        _record_human_turn_message(
+                            content,
+                            is_genuine=_extract_genuine_human_message_text(obj) is not None,
+                        )
+                        is_side_question_turn = (
+                            _has_side_question_tag(content) or pending_system_side_question
+                        )
+                        pending_system_side_question = False
                         _reset_turn_edits()
                         _reset_task_polls()
                         board_cursor.ingest_notice_text(content, is_worker_assignment=is_worker)
@@ -1384,7 +1421,12 @@ def _replay_single_file(
                     elif isinstance(content, list):
                         has_tool_result = any(
                             isinstance(blk, dict)
-                            and str(blk.get("type") or "").strip().lower() == "tool_result"
+                            and (
+                                str(blk.get("type") or "").strip().lower()
+                                in ("tool_result", "function_response", "functionresponse")
+                                or "functionResponse" in blk
+                                or "function_response" in blk
+                            )
                             for blk in content
                         )
                         prompt_parts: list[str] = []
@@ -1414,7 +1456,11 @@ def _replay_single_file(
                                         consecutive_failures += 1
                                     else:
                                         consecutive_failures = 0
-                            elif btype == "text" and not has_tool_result:
+                            elif (
+                                btype in ("", "text")
+                                and not has_tool_result
+                                and isinstance(blk.get("text"), str)
+                            ):
                                 txt = str(blk.get("text") or "")
                                 prompt_parts.append(txt)
                                 if "@" in txt:
@@ -1422,28 +1468,51 @@ def _replay_single_file(
                                     pending_claude_verify_ids.clear()
                                     pending_agy_calls.clear()
                         if not has_tool_result and prompt_parts:
-                            last_user_input = "\n".join(prompt_parts)
+                            joined_prompt = "\n".join(prompt_parts)
+                            _record_human_turn_message(
+                                joined_prompt,
+                                is_genuine=_extract_genuine_human_message_text(obj) is not None,
+                            )
+                            is_side_question_turn = (
+                                _has_side_question_tag(joined_prompt)
+                                or pending_system_side_question
+                            )
+                            pending_system_side_question = False
                             _reset_turn_edits()
                             _reset_task_polls()
                             board_cursor.ingest_notice_text(
-                                last_user_input, is_worker_assignment=is_worker
+                                joined_prompt, is_worker_assignment=is_worker
                             )
-                            if "@" in last_user_input or worker_turns == 0:
+                            if "@" in joined_prompt or worker_turns == 0:
                                 _set_worker_allow_long(
                                     bool(
-                                        _extract_message_header_tags(last_user_input)
+                                        _extract_message_header_tags(joined_prompt)
                                         & LONG_WORKER_OVERRIDE_FLAGS
                                     )
                                 )
+                    else:
+                        gem_user_txt = _extract_genuine_human_message_text(obj)
+                        if gem_user_txt is not None:
+                            _record_human_turn_message(gem_user_txt, is_genuine=True)
+                            is_side_question_turn = (
+                                _has_side_question_tag(gem_user_txt)
+                                or pending_system_side_question
+                            )
+                            pending_system_side_question = False
+                            _reset_turn_edits()
+                            _reset_task_polls()
                     continue
 
                 # Claude Code assistant rows
                 if role == "assistant" or row_type == "assistant":
                     batch_idx += 1
+                    pending_system_side_question = False
                     if is_worker:
                         worker_turns += 1
                         row_ctx = _extract_row_context_tokens(obj, msg)
                         if row_ctx > 0:
+                            if worker_turn1_context_tokens == 0:
+                                worker_turn1_context_tokens = row_ctx
                             worker_latest_context_tokens = row_ctx
                     content = msg.get("content")
                     if isinstance(content, list):
@@ -1554,10 +1623,68 @@ def _replay_single_file(
                                     cc_cfg,
                                     is_worker_flag=is_worker,
                                 )
+                    _observe_assistant_row_for_turn_window(obj, msg)
+                    continue
+
+                # Gemini CLI gemini/model rows
+                if role in ("gemini", "model") or row_type.lower() in ("gemini", "model"):
+                    gem_calls: list[Any] = []
+                    call_sources: tuple[dict[str, Any], ...] = (
+                        (obj,) if msg is obj else (obj, msg)
+                    )
+                    for c_src in call_sources:
+                        for c_key in ("toolCalls", "tool_calls", "functionCalls", "function_calls"):
+                            c_val = c_src.get(c_key)
+                            if isinstance(c_val, list):
+                                gem_calls.extend(c_val)
+                    part_seqs: list[Any] = [msg.get("parts"), msg.get("content")]
+                    if msg is not obj:
+                        part_seqs.append(obj.get("parts"))
+                    for seq_val in part_seqs:
+                        if isinstance(seq_val, list):
+                            for blk in seq_val:
+                                if isinstance(blk, dict):
+                                    fc = blk.get("functionCall") or blk.get("function_call")
+                                    if isinstance(fc, dict):
+                                        gem_calls.append(fc)
+                    for gem_tc in gem_calls:
+                        if not isinstance(gem_tc, dict):
+                            continue
+                        raw_gem_fn = gem_tc.get("function")
+                        gem_fn: dict[str, Any] = (
+                            raw_gem_fn if isinstance(raw_gem_fn, dict) else gem_tc
+                        )
+                        gem_tname = str(
+                            gem_fn.get("name") or gem_tc.get("tool_name") or ""
+                        ).strip()
+                        if not gem_tname or not is_swarm_control_tool(gem_tname):
+                            continue
+                        raw_gem_a = (
+                            gem_fn.get("args")
+                            if "args" in gem_fn
+                            else (
+                                gem_fn.get("arguments")
+                                if "arguments" in gem_fn
+                                else (
+                                    gem_fn.get("input")
+                                    if "input" in gem_fn
+                                    else (
+                                        gem_tc.get("args")
+                                        if "args" in gem_tc
+                                        else gem_tc.get("input")
+                                    )
+                                )
+                            )
+                        )
+                        parsed_gem_a = _parse_tool_args(raw_gem_a)
+                        if parsed_gem_a is not None:
+                            _simulate_swarm_dispatch(parsed_gem_a, agy_cfg)
+                    _observe_assistant_row_for_turn_window(obj, msg)
                     continue
 
                 # Antigravity CHECKPOINT clears sticky [allow-long-worker]
                 if row_type_upper == "CHECKPOINT":
+                    worker_turn1_context_tokens = 0
                     worker_latest_context_tokens = 0
                     _set_worker_allow_long(False)
                     continue
@@ -1565,7 +1692,14 @@ def _replay_single_file(
                 # Antigravity USER_INPUT
                 if row_type_upper == "USER_INPUT":
                     txt = _flatten_content_text(obj.get("content"))
-                    last_user_input = txt
+                    _record_human_turn_message(
+                        txt,
+                        is_genuine=_extract_genuine_human_message_text(obj) is not None,
+                    )
+                    is_side_question_turn = (
+                        _has_side_question_tag(txt) or pending_system_side_question
+                    )
+                    pending_system_side_question = False
                     _reset_turn_edits()
                     _reset_task_polls()
                     sys_override = _extract_system_message_override(
@@ -1583,9 +1717,16 @@ def _replay_single_file(
                         pending_claude_verify_ids.clear()
                     continue
 
-                # Antigravity SYSTEM_MESSAGE
-                if row_type_upper == "SYSTEM_MESSAGE":
-                    txt = _flatten_content_text(obj.get("content"))
+                # Antigravity SYSTEM_MESSAGE / Claude Code system row
+                if row_type_upper in ("SYSTEM_MESSAGE", "SYSTEM") or role == "system":
+                    txt = _flatten_content_text(
+                        msg.get("content") if "content" in msg else obj.get("content")
+                    )
+                    if _has_side_question_tag(txt):
+                        is_side_question_turn = True
+                        pending_system_side_question = True
+                    if row_type_upper != "SYSTEM_MESSAGE":
+                        continue
                     _reset_task_polls()
                     txt_low = txt.lower()
                     is_fork_assignment = (
@@ -1604,6 +1745,7 @@ def _replay_single_file(
                         is_worker = True
                         worker_fork_byte_offset = line_start_bytes
                         worker_turns = 0
+                        worker_turn1_context_tokens = 0
                         worker_latest_context_tokens = 0
                         _set_worker_allow_long(False)
                         consecutive_failures = 0
@@ -1654,10 +1796,13 @@ def _replay_single_file(
                 if row_type_upper in ("PLANNER_RESPONSE", "TOOL_CALL"):
                     if row_type_upper == "PLANNER_RESPONSE":
                         batch_idx += 1
+                        pending_system_side_question = False
                         if is_worker:
                             worker_turns += 1
                             row_ctx = _extract_row_context_tokens(obj, msg)
                             if row_ctx > 0:
+                                if worker_turn1_context_tokens == 0:
+                                    worker_turn1_context_tokens = row_ctx
                                 worker_latest_context_tokens = row_ctx
                         pending_agy_calls.clear()
                         pending_board_calls.clear()
@@ -1803,6 +1948,8 @@ def _replay_single_file(
                                 is_claude_code=False,
                                 is_worker_flag=is_worker,
                             )
+                    if row_type_upper == "PLANNER_RESPONSE":
+                        _observe_assistant_row_for_turn_window(obj, msg)
                     continue
 
                 # Antigravity TOOL_RESULT / GENERIC / output steps

@@ -46,6 +46,7 @@ from .guards import (
     handle_subagent,
     handle_swarm_wait,
     handle_workflow,
+    infer_active_human_turn_input,
     is_post_message_tool,
     is_swarm_wait_tool,
     resolve_transcript_path,
@@ -100,7 +101,12 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
         return ALLOW
 
     model_name = str(payload.get("modelName") or "").strip().lower()
-    last_input = str(payload.get("lastUserInput") or "")
+    raw_last_input = str(payload.get("lastUserInput") or "")
+    last_input = (
+        infer_active_human_turn_input(transcript_path, raw_last_input)
+        if transcript_path
+        else raw_last_input
+    )
     turn_flags = extract_turn_flags(last_input)
     if turn_flags & BYPASS_TURN_FLAGS:
         return ALLOW
@@ -169,6 +175,7 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
             transcript_path,
             conf,
             tool_name=tool_name,
+            cwd=cwd,
         )
         if shell_horizon_deny is not None:
             return _sanitize_antigravity_response(shell_horizon_deny)
@@ -1520,24 +1527,88 @@ def _dispatch_v040_flags(parsed: argparse.Namespace) -> int | None:
         if parsed.resolve_dyad:
             from dataclasses import asdict
 
-            from .dyad import DisagreementResolver, ProbeSpec, seal
+            from .dyad import MAX_PROBE_SECONDS, DisagreementResolver, ProbeSpec, seal
             from .store import CurriculumStore
             if not isinstance(raw := json.loads(Path(parsed.resolve_dyad).expanduser().read_text(encoding="utf-8")), dict):
                 raise ValueError("dyad input must be a JSON object")
             st = CurriculumStore(Path(str(raw.get("workspace") or parsed.cwd or ".")), state_dir=Path(str(raw["store_dir"])) if raw.get("store_dir") else None) if (raw.get("workspace") or raw.get("store_dir")) else None
-            res, cid = DisagreementResolver(store=st, probes=[ProbeSpec(**p) for p in raw.get("probes") or ()]), str(raw.get("case_id") or raw.get("case") or "case-1")
-            raw_nonces = raw.get("nonces")
-            nonces: dict[str, Any] = raw_nonces if isinstance(raw_nonces, dict) else {}
-            commits = raw["commits"] if isinstance(raw.get("commits"), dict) else {f: seal(cid, f, raw["proposals"][f], str(nonces.get(f, f"nonce-{f}"))) for f in ("claude", "gemini")}
-            reveals = raw["reveals"] if isinstance(raw.get("reveals"), dict) else {f: {"proposal": raw["proposals"][f], "nonce": str(nonces.get(f, f"nonce-{f}"))} for f in ("claude", "gemini")}
-            for fam, dig in commits.items():
-                res.commit(cid, str(fam), str(dig))
-            for fam, rev in reveals.items():
-                res.reveal(cid, str(fam), rev["proposal"], str(rev["nonce"]))
-            if "measurements" in raw:
-                rcpt = res.settle(cid, raw["measurements"], probe_id=raw.get("probe_id")).to_dict()
-                return _emit(rcpt, f"Resolved {cid}: winner={rcpt['winning_family']} probe={rcpt['probe_id']} spec={rcpt['spec_sha256'][:12]}")
-            return _emit({"case_id": cid, "selected_probe": (prb := asdict(res.select_probe(cid)))}, f"Selected probe {prb['probe_id']} ({prb['contrast']}, {prb['cost_seconds']}s)")
+            default_probes = raw.get("probes") or ()
+            default_allow_consensus = bool(raw.get("allow_consensus", False))
+            default_null_baseline = raw.get("null_baseline")
+            default_max_probe_s = float(raw.get("max_probe_seconds", MAX_PROBE_SECONDS))
+
+            def _resolve_case(
+                case_raw: dict[str, Any],
+                default_cid: str,
+            ) -> tuple[dict[str, Any], str]:
+                case_store = (
+                    CurriculumStore(
+                        Path(str(case_raw.get("workspace") or raw.get("workspace") or parsed.cwd or ".")),
+                        state_dir=Path(str(case_raw["store_dir"])) if case_raw.get("store_dir") else None,
+                    )
+                    if (case_raw.get("workspace") or case_raw.get("store_dir")) and case_raw is not raw
+                    else st
+                )
+                probes_src = case_raw.get("probes", default_probes)
+                case_nb = case_raw.get("null_baseline", default_null_baseline)
+                case_allow_cons = bool(case_raw.get("allow_consensus", default_allow_consensus))
+                case_max_s = float(case_raw.get("max_probe_seconds", default_max_probe_s))
+                res = DisagreementResolver(
+                    store=case_store,
+                    probes=[ProbeSpec(**p) for p in (probes_src or ())],
+                    max_probe_seconds=case_max_s,
+                    allow_consensus=case_allow_cons,
+                )
+                cid = str(case_raw.get("case_id") or case_raw.get("case") or default_cid)
+                raw_nonces = case_raw.get("nonces")
+                nonces: dict[str, Any] = raw_nonces if isinstance(raw_nonces, dict) else {}
+                commits = (
+                    case_raw["commits"]
+                    if isinstance(case_raw.get("commits"), dict)
+                    else {f: seal(cid, f, case_raw["proposals"][f], str(nonces.get(f, f"nonce-{f}"))) for f in ("claude", "gemini")}
+                )
+                reveals = (
+                    case_raw["reveals"]
+                    if isinstance(case_raw.get("reveals"), dict)
+                    else {f: {"proposal": case_raw["proposals"][f], "nonce": str(nonces.get(f, f"nonce-{f}"))} for f in ("claude", "gemini")}
+                )
+                for fam, dig in commits.items():
+                    res.commit(cid, str(fam), str(dig))
+                for fam, rev in reveals.items():
+                    res.reveal(
+                        cid,
+                        str(fam),
+                        rev["proposal"],
+                        str(rev["nonce"]),
+                        null_baseline=case_nb,
+                        allow_consensus=case_allow_cons,
+                    )
+                if "measurements" in case_raw:
+                    rcpt = res.settle(
+                        cid,
+                        case_raw["measurements"],
+                        probe_id=case_raw.get("probe_id"),
+                        null_baseline=case_nb,
+                        allow_consensus=case_allow_cons,
+                    ).to_dict()
+                    return rcpt, f"Resolved {cid}: winner={rcpt['winning_family']} probe={rcpt['probe_id']} spec={rcpt['spec_sha256'][:12]}"
+                prb = asdict(res.select_probe(cid, null_baseline=case_nb, allow_consensus=case_allow_cons))
+                return {"case_id": cid, "selected_probe": prb}, f"Selected probe {prb['probe_id']} ({prb['contrast']}, {prb['cost_seconds']}s)"
+
+            if "cases" in raw:
+                raw_cases = raw["cases"]
+                if not isinstance(raw_cases, list) or not raw_cases or not all(isinstance(c, dict) for c in raw_cases):
+                    raise ValueError("dyad 'cases' must be a non-empty list of JSON objects")
+                results: list[dict[str, Any]] = []
+                lines: list[str] = []
+                for idx, item in enumerate(raw_cases, start=1):
+                    out_item, line = _resolve_case(item, f"case-{idx}")
+                    results.append(out_item)
+                    lines.append(line)
+                return _emit({"count": len(results), "cases": results}, "\n".join(lines))
+
+            single_out, single_line = _resolve_case(raw, "case-1")
+            return _emit(single_out, single_line)
         if parsed.shutdown_daemon or parsed.ensure_daemon:
             import time
 

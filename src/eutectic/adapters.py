@@ -28,7 +28,7 @@ from .guards import (
     handle_read_or_executor_op,
     handle_schedule,
     handle_swarm_wait,
-    infer_claude_last_user_input,
+    infer_active_human_turn_input,
     is_parent_executor,
     is_post_message_tool,
     is_swarm_or_kernel_transcript,
@@ -291,9 +291,12 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
                 }
         return {}
 
-    last_input = str(payload.get("last_user_input") or "")
-    if not last_input and transcript_path:
-        last_input = infer_claude_last_user_input(transcript_path)
+    raw_last_input = str(payload.get("last_user_input") or "")
+    last_input = (
+        infer_active_human_turn_input(transcript_path, raw_last_input)
+        if transcript_path
+        else raw_last_input
+    )
     turn_flags = extract_turn_flags(last_input)
     if turn_flags & BYPASS_TURN_FLAGS:
         return {}
@@ -403,6 +406,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             last_input,
             transcript_path,
             cfg,
+            cwd=cwd,
         )
         if horizon_deny is not None:
             return _claude_code_deny(str(horizon_deny.get("reason") or "Worker context horizon reached."))
@@ -499,6 +503,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
                 transcript_path,
                 cfg,
                 tool_name=tool_name,
+                cwd=cwd,
             )
             if horizon_deny is not None:
                 return _claude_code_deny(
@@ -536,6 +541,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
                 transcript_path,
                 cfg,
                 tool_name=mapped_tool,
+                cwd=cwd,
             )
             if res.get("decision") == "deny":
                 return _claude_code_deny(str(res.get("reason") or "Heavy parent read budget reached."))
@@ -561,6 +567,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
             transcript_path,
             cfg,
             tool_name=tool_name,
+            cwd=cwd,
         )
         if horizon_deny is not None:
             return _claude_code_deny(str(horizon_deny.get("reason") or "Worker context horizon reached."))
@@ -612,6 +619,7 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
                     transcript_path,
                     cfg,
                     tool_name="Bash",
+                    cwd=cwd,
                 )
                 if sh_res.get("decision") == "deny":
                     return _claude_code_deny(
@@ -686,14 +694,17 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
                 }
         return {}
 
-    last_input = str(
+    raw_last_input = str(
         payload.get("last_user_input")
         or payload.get("lastUserInput")
         or payload.get("prompt")
         or ""
     )
-    if not last_input and transcript_path:
-        last_input = infer_claude_last_user_input(transcript_path)
+    last_input = (
+        infer_active_human_turn_input(transcript_path, raw_last_input)
+        if transcript_path
+        else raw_last_input
+    )
     if extract_turn_flags(last_input) & BYPASS_TURN_FLAGS:
         return {}
 
@@ -774,6 +785,7 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
             transcript_path,
             cfg,
             tool_name=tool_name,
+            cwd=cwd,
         )
         if horizon_deny is not None:
             return _to_gemini_cli_resp(horizon_deny)

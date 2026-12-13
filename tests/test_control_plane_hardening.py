@@ -31,6 +31,7 @@ from eutectic import (
     SHELL_TOOLS,
     UNMENTIONED_POST_OVERRIDE_FLAGS,
     RouterConfig,
+    active_429_pools,
     build_audit_packet,
     check_shell_post_output_advisory,
     check_unchanged_duplicate_shell,
@@ -53,11 +54,13 @@ from eutectic import (
     handle_swarm,
     handle_swarm_wait,
     install_workspace_hooks,
+    is_pool_in_429_cooldown,
     is_post_message_tool,
     is_short_trivial_task,
     load_config,
     main,
     model_family,
+    poll_transcripts_for_quota,
     refresh_quota_snapshot,
     replay_transcripts,
     run_doctor,
@@ -3332,7 +3335,7 @@ class TestControlPlaneHardening(RouterTestBase):
             "<SYSTEM_MESSAGE>\n"
             "[Message] timestamp=2026-12-08T18:00:00Z sender=system priority=MESSAGE_PRIORITY_HIGH "
             'content=The subagent Swarm Worker (builder-sonnet) (worker) with id "abcd-1234" '
-            "encountered an error: RESOURCE_EXHAUSTED (code 429).\n"
+            "encountered an error: Third-party quota reached: RESOURCE_EXHAUSTED (code 429).\n"
             "</SYSTEM_MESSAGE>"
         )
         self.transcript_full_path.write_text(
@@ -3370,7 +3373,7 @@ class TestControlPlaneHardening(RouterTestBase):
                     {
                         "hookEventName": "PostToolUse",
                         "transcriptPath": str(self.transcript_path),
-                        "error": "RESOURCE_EXHAUSTED (code 429)",
+                        "error": "Third-party quota reached: RESOURCE_EXHAUSTED (code 429)",
                         "toolCall": {
                             "name": "swarm",
                             "args": {
@@ -3391,6 +3394,54 @@ class TestControlPlaneHardening(RouterTestBase):
                 )
             self.assertTrue(claude_pool_exhausted(str(self.transcript_path), now=t_check_during))
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_check_after))
+
+        # 1C. Pool-specific transient 429 (without "third-party quota reached" or reset timestamp)
+        #     isolates ONLY claude-sonnet in pool_429_ts for 900s without exhausting claude-opus/gpt.
+        self.cache_path.unlink()
+        pool_crash_429_msg = (
+            "<SYSTEM_MESSAGE>\n"
+            "[Message] timestamp=2026-12-08T18:00:00Z sender=system priority=MESSAGE_PRIORITY_HIGH "
+            'content=The subagent Swarm Worker (builder-sonnet) (worker) with id "abcd-1234" '
+            "encountered an error: RESOURCE_EXHAUSTED (code 429).\n"
+            "</SYSTEM_MESSAGE>"
+        )
+        self.transcript_full_path.write_text(
+            make_system_quota_error_line(t_429, pool_crash_429_msg)
+            + "\n"
+            + make_swarm_models_line(t_models_early, "100%", "95%", gpt_pct="100%")
+            + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"EUTECTIC_CLAUDE_QUOTA": "", "AGY_ROUTER_CLAUDE_QUOTA": ""}):
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_check_during))
+            self.assertTrue(
+                is_pool_in_429_cooldown(
+                    "claude-sonnet-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t_check_during,
+                )
+            )
+            self.assertFalse(
+                is_pool_in_429_cooldown(
+                    "claude-opus-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t_check_during,
+                )
+            )
+            self.assertTrue(
+                is_pool_in_429_cooldown(
+                    "claude-sonnet-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t_429 + 895.0,
+                )
+            )
+            self.assertFalse(
+                is_pool_in_429_cooldown(
+                    "claude-sonnet-5-5-high",
+                    transcript_path=str(self.transcript_path),
+                    now=t_429 + 905.0,
+                )
+            )
 
         # 2A. PostToolUse flush-race after cooldown (cold cache + transcript 429 at t=100):
         #     swarm(models) at t=300 before flush -> ts == 0.0 -> after flush at t=300, exhausted=False at t=305!
@@ -3603,24 +3654,40 @@ class TestControlPlaneHardening(RouterTestBase):
             self.assertEqual(exp_failover.decision, "allow")
             self.assertEqual(exp_failover.effective_model, "gemini-4-hydrogen-low")
             self.assertIsNone(exp_failover.overwrite_model)
-            self.assertTrue(exp_failover.claude_exhausted)
+            self.assertFalse(exp_failover.claude_exhausted)
 
             after_failover = json.loads(self.cache_path.read_text(encoding="utf-8"))
-            self.assertTrue(after_failover["exhausted"])
-            self.assertAlmostEqual(after_failover["error_ts"], t_429, places=2)
+            self.assertFalse(after_failover["exhausted"])
+            self.assertAlmostEqual(after_failover["pool_429_ts"]["claude-sonnet"], t_429, places=2)
             self.assertEqual(after_failover["transcript_size"], post_crash_size)
+            self.assertTrue(is_pool_in_429_cooldown("claude-sonnet-5-5-low", now=t_failover, cfg=cfg_60))
+            self.assertFalse(is_pool_in_429_cooldown("claude-opus-5-5-high", now=t_failover, cfg=cfg_60))
 
-            # Explicit refresh after worker-x switched to Gemini preserves pre-switch attribution.
+            # Explicit refresh and fresh poll after worker-x switched to Gemini preserve pre-switch attribution.
             refreshed = refresh_quota_snapshot(
                 cfg=cfg_60,
                 transcript_path=str(self.transcript_path),
                 now=t_failover + 2.0,
             )
-            self.assertTrue(refreshed["exhausted"])
+            self.assertFalse(refreshed["exhausted"])
+            self.assertIsNotNone(refreshed["snapshot"])
+            self.assertAlmostEqual(
+                refreshed["snapshot"]["pool_429_ts"]["claude-sonnet"],
+                t_429,
+                places=2,
+            )
+            polled_after = poll_transcripts_for_quota(
+                str(self.transcript_path),
+                t_failover + 2.0,
+                cfg_60,
+            )
+            self.assertIsNotNone(polled_after)
+            assert polled_after is not None
+            self.assertAlmostEqual(polled_after["pool_429_ts"]["claude-sonnet"], t_429, places=2)
 
-            # 2. Direct claude_pool_exhausted(now=148) (even without transcript_path) and
-            #    gpt_pool_exhausted(now=148) both invalidate a fresh 60s TTL cache on 429 append,
-            #    and cost-optimal failover switch also preserves gemini-4-hydrogen-low.
+            # 2. Direct active_429_pools / gpt_pool_exhausted / claude_pool_exhausted (without
+            #    transcript_path) all invalidate a fresh 60s TTL cache on 429 append with per-pool
+            #    isolation, and cost-optimal failover switch also preserves gemini-4-hydrogen-low.
             self.roster_state_path.write_text(
                 json.dumps(
                     {
@@ -3628,7 +3695,12 @@ class TestControlPlaneHardening(RouterTestBase):
                             "role_class": "grunt",
                             "effective_model": "claude-sonnet-5-5-low",
                             "ts": t_add,
-                        }
+                        },
+                        "conv1:gpt-worker": {
+                            "role_class": "tier_b",
+                            "effective_model": "gpt-5.4-high",
+                            "ts": t_add,
+                        },
                     }
                 ),
                 encoding="utf-8",
@@ -3641,9 +3713,20 @@ class TestControlPlaneHardening(RouterTestBase):
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_post, cfg=cfg_60))
             with self.transcript_full_path.open("a", encoding="utf-8") as fh:
                 fh.write(make_system_quota_error_line(t_429, worker_x_crash) + "\n")
-            self.assertTrue(claude_pool_exhausted(now=t_failover, cfg=cfg_60))
+            pools_direct = active_429_pools(now=t_failover, cfg=cfg_60)
+            self.assertEqual(set(pools_direct.keys()), {"claude-sonnet"})
+            self.assertAlmostEqual(pools_direct["claude-sonnet"], t_429, places=2)
+            self.assertFalse(claude_pool_exhausted(now=t_failover, cfg=cfg_60))
+            self.assertFalse(gpt_pool_exhausted(now=t_failover, cfg=cfg_60))
 
-            # Repeat for gpt_pool_exhausted(now=148) inside 60s TTL.
+            # Repeat for gpt_pool_exhausted(now=148) on a GPT worker 429 inside 60s TTL.
+            gpt_worker_crash = (
+                "<SYSTEM_MESSAGE>\n"
+                "[Message] timestamp=2026-12-08T21:10:00Z sender=system priority=MESSAGE_PRIORITY_HIGH "
+                'content=The subagent Swarm Worker (gpt-worker) (worker) with id "w-002" '
+                "encountered an error: RESOURCE_EXHAUSTED (code 429).\n"
+                "</SYSTEM_MESSAGE>"
+            )
             self.transcript_full_path.write_text(
                 make_swarm_models_line(t_models, "100%", "95%", gpt_pct="100%") + "\n",
                 encoding="utf-8",
@@ -3651,8 +3734,27 @@ class TestControlPlaneHardening(RouterTestBase):
             self.cache_path.unlink()
             self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_post, cfg=cfg_60))
             with self.transcript_full_path.open("a", encoding="utf-8") as fh:
-                fh.write(make_system_quota_error_line(t_429, worker_x_crash) + "\n")
+                fh.write(make_system_quota_error_line(t_429, gpt_worker_crash) + "\n")
             self.assertTrue(gpt_pool_exhausted(now=t_failover, cfg=cfg_60))
+            self.assertFalse(claude_pool_exhausted(now=t_failover, cfg=cfg_60))
+
+            # Bucket-wide third-party exhaustion invalidates claude_pool_exhausted(now=148) inside 60s TTL.
+            bucket_crash = (
+                "<SYSTEM_MESSAGE>\n"
+                "[Message] timestamp=2026-12-08T21:10:00Z sender=system priority=MESSAGE_PRIORITY_HIGH "
+                'content=The subagent Swarm Worker (worker-x) (worker) with id "w-003" '
+                "encountered an error: Third-party quota reached: RESOURCE_EXHAUSTED (code 429).\n"
+                "</SYSTEM_MESSAGE>"
+            )
+            self.transcript_full_path.write_text(
+                make_swarm_models_line(t_models, "100%", "95%", gpt_pct="100%") + "\n",
+                encoding="utf-8",
+            )
+            self.cache_path.unlink()
+            self.assertFalse(claude_pool_exhausted(str(self.transcript_path), now=t_post, cfg=cfg_60))
+            with self.transcript_full_path.open("a", encoding="utf-8") as fh:
+                fh.write(make_system_quota_error_line(t_429, bucket_crash) + "\n")
+            self.assertTrue(claude_pool_exhausted(now=t_failover, cfg=cfg_60))
 
             # cost-optimal preset switch also preserves gemini-4-hydrogen-low cleanly.
             exp_cost_sw = explain_swarm_route(
@@ -3671,12 +3773,13 @@ class TestControlPlaneHardening(RouterTestBase):
             self.assertIsNone(exp_cost_sw.overwrite_model)
             self.assertTrue(exp_cost_sw.claude_exhausted)
 
-            # 3. Worker-429 attribution covers claude-opus-*, claude-sonnet-*, and quoted gRPC
-            #    error payloads, while non-Claude Gemini worker crashes do NOT blame Claude.
-            for w_name, eff_model, expect_exhausted in (
-                ("opus-auditor", "claude-opus-5-5-high", True),
-                ("sonnet-builder", "claude-sonnet-5-5-high", True),
-                ("gem-worker", "gemini-4-hydrogen-low", False),
+            # 3. Worker-429 attribution covers claude-opus-*, claude-sonnet-*, gpt-*, and gemini-*
+            #    quoted gRPC payloads with strict per-pool isolation (never falsely tripping global exhaustion).
+            for w_name, eff_model, expect_pool in (
+                ("opus-auditor", "claude-opus-5-5-high", "claude-opus"),
+                ("sonnet-builder", "claude-sonnet-5-5-high", "claude-sonnet"),
+                ("gpt-worker", "gpt-5.4-high", "gpt"),
+                ("gem-worker", "gemini-4-hydrogen-low", "gemini"),
             ):
                 with self.subTest(worker=w_name, eff_model=eff_model):
                     self.roster_state_path.write_text(
@@ -3708,15 +3811,19 @@ class TestControlPlaneHardening(RouterTestBase):
                     )
                     with self.transcript_full_path.open("a", encoding="utf-8") as fh:
                         fh.write(make_system_quota_error_line(t_429, quoted_crash) + "\n")
-                    self.assertEqual(
-                        claude_pool_exhausted(str(self.transcript_path), now=t_failover, cfg=cfg_60),
-                        expect_exhausted,
+                    self.assertFalse(
+                        claude_pool_exhausted(str(self.transcript_path), now=t_failover, cfg=cfg_60)
                     )
+                    pools_w = active_429_pools(
+                        transcript_path=str(self.transcript_path),
+                        now=t_failover,
+                        cfg=cfg_60,
+                    )
+                    self.assertEqual(set(pools_w.keys()), {expect_pool})
+                    self.assertAlmostEqual(pools_w[expect_pool], t_429, places=2)
                     snap_w = json.loads(self.cache_path.read_text(encoding="utf-8"))
-                    if expect_exhausted:
-                        self.assertAlmostEqual(snap_w["error_ts"], t_429, places=2)
-                    else:
-                        self.assertNotIn("error_ts", snap_w)
+                    self.assertNotIn("error_ts", snap_w)
+                    self.assertAlmostEqual(snap_w["pool_429_ts"][expect_pool], t_429, places=2)
 
     def test_bounded_allow_long_worker_hard_ceiling_context_tokens_and_replay_parity(self) -> None:
         """[allow-long-worker] grants bounded increments only and never bypasses hard turn/byte/token ceilings."""
@@ -3798,37 +3905,56 @@ class TestControlPlaneHardening(RouterTestBase):
             self.assertGreaterEqual(summary.rule_counts.get("worker.context_horizon_exceeded", 0), 1)
             self.assertGreaterEqual(summary.rule_counts.get("worker.hard_horizon_exceeded", 0), 1)
 
-            # 3. Direct prompt-context token cap (220K soft -> +40K=260K bounded -> 300K hard) fires even
-            #    on tiny JSONL files and resets cleanly on CHECKPOINT compaction.
+            # 3. Turn-1 delta prompt-context token cap (+180K soft -> +40K=+220K bounded -> +300K hard delta / 400K raw)
+            #    does not trigger prematurely on a 70K-90K Turn-1 baseline and resets cleanly on CHECKPOINT compaction.
             ctx_rows = [
                 json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w [builder-xhigh]\nTune."}),
-                _planner_row(1, inp=5000, cache_read=220000),  # 225K >= 220K soft cap at turn 1!
+                _planner_row(1, inp=5000, cache_read=75000),  # 80K Turn-1 baseline (70K-90K band)
+                _planner_row(2, inp=5000, cache_read=235000),  # 240K (+160K delta < +180K soft cap)
             ]
+            full_tr.write_text("\n".join(ctx_rows) + "\n", encoding="utf-8")
+            self.assertIsNone(check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file"))
+
+            ctx_rows.append(_planner_row(3, inp=5000, cache_read=260000))  # 265K (+185K delta >= +180K soft cap)
             full_tr.write_text("\n".join(ctx_rows) + "\n", encoding="utf-8")
             deny_ctx_soft = check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file")
             self.assertIsNotNone(deny_ctx_soft)
             assert deny_ctx_soft is not None
             self.assertIn("[worker.context_horizon_exceeded]", deny_ctx_soft["reason"])
+            self.assertIn("above turn-1 baseline", deny_ctx_soft["reason"])
             self.assertIn("tokens/turn", deny_ctx_soft["reason"])
 
             ctx_rows.append(
-                json.dumps({"step_index": 2, "type": "SYSTEM_MESSAGE", "content": "@w [allow-long-worker] finish"})
+                json.dumps({"step_index": 4, "type": "SYSTEM_MESSAGE", "content": "@w [allow-long-worker] finish"})
             )
-            ctx_rows.append(_planner_row(3, inp=5000, cache_read=250000))  # 255K < 225K + 40K = 265K
+            ctx_rows.append(_planner_row(5, inp=5000, cache_read=295000))  # 300K (+220K < +185K + 40K = +225K)
             full_tr.write_text("\n".join(ctx_rows) + "\n", encoding="utf-8")
             self.assertIsNone(check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file"))
 
-            ctx_rows.append(_planner_row(4, inp=5000, cache_read=296000))  # 301K >= 300K hard cap!
+            ctx_rows.append(_planner_row(6, inp=5000, cache_read=376000))  # 381K (+301K >= +300K hard delta cap!)
             full_tr.write_text("\n".join(ctx_rows) + "\n", encoding="utf-8")
-            deny_ctx_hard = check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file")
-            self.assertIsNotNone(deny_ctx_hard)
-            assert deny_ctx_hard is not None
-            self.assertIn("[worker.hard_horizon_exceeded]", deny_ctx_hard["reason"])
+            deny_ctx_hard_delta = check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file")
+            self.assertIsNotNone(deny_ctx_hard_delta)
+            assert deny_ctx_hard_delta is not None
+            self.assertIn("[worker.hard_horizon_exceeded]", deny_ctx_hard_delta["reason"])
+            self.assertIn("hard delta cap", deny_ctx_hard_delta["reason"])
 
-            ctx_rows.append(json.dumps({"step_index": 5, "type": "CHECKPOINT", "content": "compacted"}))
-            ctx_rows.append(_planner_row(6, inp=2000, cache_read=35000))
+            ctx_rows.append(json.dumps({"step_index": 7, "type": "CHECKPOINT", "content": "compacted"}))
+            ctx_rows.append(_planner_row(8, inp=2000, cache_read=35000))  # 37K fresh Turn-1 baseline after CHECKPOINT
             full_tr.write_text("\n".join(ctx_rows) + "\n", encoding="utf-8")
             self.assertIsNone(check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file"))
+
+            # Raw 400K hard ceiling still triggers even at Turn 1 when delta is 0.
+            raw_cap_rows = [
+                json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w [builder-xhigh] [allow-long-worker]"}),
+                _planner_row(1, inp=5000, cache_read=400000),  # 405K >= 400K raw hard cap
+            ]
+            full_tr.write_text("\n".join(raw_cap_rows) + "\n", encoding="utf-8")
+            deny_ctx_hard_raw = check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file")
+            self.assertIsNotNone(deny_ctx_hard_raw)
+            assert deny_ctx_hard_raw is not None
+            self.assertIn("[worker.hard_horizon_exceeded]", deny_ctx_hard_raw["reason"])
+            self.assertIn("hard raw cap", deny_ctx_hard_raw["reason"])
 
             # 4. Transcript hard byte ceiling cannot be bypassed even with [allow-long-worker].
             tight_cfg = dc_replace(
@@ -6197,6 +6323,387 @@ class TestControlPlaneHardening(RouterTestBase):
 
         hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("post_message", hooks_cfg["eutectic"]["PreToolUse"][0]["matcher"])
+
+    def test_diff_churn_exempts_docs_brain_scratch_and_protects_agents_state(self) -> None:
+        """DOC_EXTENSIONS, /brain/, and scratch/ are exempt from diff/churn caps; .agents/state/ is not."""
+        tight_cfg = dc_replace(
+            RouterConfig.default(),
+            thresholds=dc_replace(
+                RouterConfig.default().thresholds,
+                max_worker_single_file_edits=2,
+                max_worker_single_file_churn=25,
+                max_worker_diff_net_loc=20,
+            ),
+        )
+        repo = self.tmp_dir / "exempt_repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "scratch").mkdir(parents=True)
+        (repo / "docs").mkdir(parents=True)
+        (repo / ".agents" / "state" / "scratch").mkdir(parents=True)
+        (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "scratch" / "probe.py").write_text("p = 1\n", encoding="utf-8")
+        (repo / "docs" / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        (repo / ".agents" / "state" / "notes.md").write_text("# State\n", encoding="utf-8")
+        (repo / ".agents" / "state" / "scratch" / "cache.py").write_text("c = 1\n", encoding="utf-8")
+
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+        subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
+
+        big_block = "\n".join(f"line_{i} = {i}" for i in range(60))
+        tr = self.tmp_dir / "exempt_worker" / "transcript.jsonl"
+        tr.parent.mkdir(parents=True)
+        tr_full = tr.parent / "transcript_full.jsonl"
+
+        brain_scratch = str(self.tmp_dir / "brain" / "conv-exempt" / "scratch" / "helper.py")
+        brain_report = str(self.tmp_dir / "brain" / "conv-exempt" / "report.py")
+        exempt_targets = [
+            str(repo / "docs" / "notes.md"),
+            str(repo / "docs" / "guide.mdx"),
+            str(repo / "docs" / "spec.rst"),
+            str(repo / "docs" / "summary.txt"),
+            str(repo / "scratch" / "probe.py"),
+            brain_scratch,
+            brain_report,
+        ]
+        rows = [
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w [builder-high]\nWrite docs & scratch."}),
+        ]
+        # Prior large edits to scratch/docs/brain must NOT pollute diff/churn totals.
+        for idx, ex_path in enumerate(exempt_targets, start=1):
+            rows.append(
+                json.dumps(
+                    {
+                        "step_index": idx * 2 - 1,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {"name": "write_file", "args": {"Path": ex_path, "Content": big_block}}
+                        ],
+                    }
+                )
+            )
+            rows.append(json.dumps({"step_index": idx * 2, "type": "GENERIC", "status": "DONE", "content": "ok"}))
+        tr_full.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        # Mutate tracked scratch/probe.py and docs/notes.md heavily on disk too.
+        (repo / "scratch" / "probe.py").write_text(big_block + "\n", encoding="utf-8")
+        (repo / "docs" / "notes.md").write_text(big_block + "\n", encoding="utf-8")
+
+        # Direct huge edits to DOC_EXTENSIONS, /brain/, and scratch/ are all exempt.
+        for ex_path in exempt_targets:
+            with self.subTest(exempt_target=ex_path):
+                self.assertIsNone(
+                    check_worker_diff_blast_radius(
+                        {"Path": ex_path, "Content": big_block},
+                        "",
+                        str(tr),
+                        tight_cfg,
+                        conv_id="conv-exempt",
+                        cwd=str(repo),
+                    )
+                )
+
+        # Small edit to real source file src/app.py is STILL allowed because scratch/doc/brain churn was ignored.
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                {"Path": str(repo / "src" / "app.py"), "Target": "x = 1", "Replacement": "x = 2\ny = 3"},
+                "",
+                str(tr),
+                tight_cfg,
+                conv_id="conv-exempt",
+                cwd=str(repo),
+            )
+        )
+
+        # Control-plane paths under .agents/state/ (even with .md suffix or scratch/ subdir) are NOT exempt.
+        for state_path in (
+            str(repo / ".agents" / "state" / "notes.md"),
+            str(repo / ".agents" / "state" / "scratch" / "cache.py"),
+        ):
+            with self.subTest(protected_state=state_path):
+                deny_state = check_worker_diff_blast_radius(
+                    {"Path": state_path, "Content": big_block},
+                    "",
+                    str(tr),
+                    tight_cfg,
+                    conv_id="conv-exempt",
+                    cwd=str(repo),
+                )
+                self.assertIsNotNone(deny_state)
+                assert deny_state is not None
+                self.assertIn("[worker.single_file_churn_exceeded]", deny_state["reason"])
+
+    def test_python_monolith_extraction_credits_shrink_first_and_create_first(self) -> None:
+        """Refactoring >= 100 KB Python monoliths credits shrink-first reduction and create-first verbatim overlap."""
+        cfg = dc_replace(
+            RouterConfig.default(),
+            thresholds=dc_replace(
+                RouterConfig.default().thresholds,
+                max_worker_single_file_edits=12,
+                max_worker_single_file_churn=250,
+                max_worker_diff_net_loc=350,
+            ),
+        )
+        repo = self.tmp_dir / "monolith_repo"
+        (repo / "src" / "pkg").mkdir(parents=True)
+
+        # Build a ~118 KB Python monolith (> 100 KB) of realistic functions and a ~12 KB small Python file.
+        monolith_blocks: list[str] = []
+        for i in range(1_200):
+            monolith_blocks.append(
+                f"def monolith_handler_{i:04d}(payload_value: int, scale_factor: int = {i + 1}) -> int:\n"
+                f"    computed_metric = (payload_value * scale_factor) + {i * 7}\n"
+                f"    return computed_metric\n\n"
+            )
+        monolith_text = "".join(monolith_blocks)
+        self.assertGreater(len(monolith_text.encode("utf-8")), 110_000)
+
+        small_blocks: list[str] = []
+        for i in range(120):
+            small_blocks.append(
+                f"def small_helper_{i:04d}(input_val: int) -> int:\n"
+                f"    return (input_val * 3) + {i}\n\n"
+            )
+        small_text = "".join(small_blocks)
+        self.assertLess(len(small_text.encode("utf-8")), 30_000)
+
+        monolith_path = repo / "src" / "pkg" / "monolith.py"
+        small_path = repo / "src" / "pkg" / "small.py"
+        monolith_path.write_text(monolith_text, encoding="utf-8")
+        small_path.write_text(small_text, encoding="utf-8")
+
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+        subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
+
+        # 1. Create-first: verbatim-overlap extraction of 400 lines from untouched >= 100 KB monolith into new .py submodule.
+        tr_create = self.tmp_dir / "w_create" / "transcript.jsonl"
+        tr_create.parent.mkdir(parents=True)
+        tr_create_full = tr_create.parent / "transcript_full.jsonl"
+        tr_create_full.write_text(
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w-cf [builder-xhigh]\nExtract submodule."})
+            + "\n",
+            encoding="utf-8",
+        )
+        extracted_chunk = "from __future__ import annotations\n\n" + "".join(monolith_blocks[:100])
+        self.assertGreaterEqual(len(extracted_chunk.splitlines()), 380)
+        sub_a_path = repo / "src" / "pkg" / "extracted_a.py"
+
+        # Exceeds both single_file_churn (250) and diff_net_loc (350), yet allowed via verbatim-overlap credit!
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                {"Path": str(sub_a_path), "Content": extracted_chunk},
+                "",
+                str(tr_create),
+                cfg,
+                conv_id="conv-create-first",
+                cwd=str(repo),
+            )
+        )
+
+        # Record Turn 1 write_file to extracted_a.py on disk & in transcript, and even stage it via git add.
+        sub_a_path.write_text(extracted_chunk, encoding="utf-8")
+        subprocess.run(["git", "add", str(sub_a_path)], cwd=str(repo), env=git_env, check=True)
+        create_rows = [
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w-cf [builder-xhigh]\nExtract submodule."}),
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": str(sub_a_path), "Content": extracted_chunk}}
+                    ],
+                }
+            ),
+            json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "ok"}),
+        ]
+        tr_create_full.write_text("\n".join(create_rows) + "\n", encoding="utf-8")
+
+        # Follow-up small edit to extracted_a.py stays allowed.
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                {
+                    "Path": str(sub_a_path),
+                    "Target": "from __future__ import annotations",
+                    "Replacement": '"""Extracted handlers."""\nfrom __future__ import annotations',
+                },
+                "",
+                str(tr_create),
+                cfg,
+                conv_id="conv-create-first",
+                cwd=str(repo),
+            )
+        )
+
+        # Duplicate clone of the SAME 400 lines into a second new submodule is DENIED (no double-spending).
+        deny_dup = check_worker_diff_blast_radius(
+            {"Path": str(repo / "src" / "pkg" / "extracted_dup.py"), "Content": extracted_chunk},
+            "",
+            str(tr_create),
+            cfg,
+            conv_id="conv-create-first",
+            cwd=str(repo),
+        )
+        self.assertIsNotNone(deny_dup)
+        assert deny_dup is not None
+        self.assertIn("[worker.single_file_churn_exceeded]", deny_dup["reason"])
+
+        # Non-verbatim brand-new 400-line file is DENIED even with monolith present.
+        novel_chunk = "\n".join(f"BRAND_NEW_SYMBOL_{i:04d} = {i} * 19 + 3" for i in range(400))
+        deny_novel = check_worker_diff_blast_radius(
+            {"Path": str(repo / "src" / "pkg" / "novel_bloat.py"), "Content": novel_chunk},
+            "",
+            str(tr_create),
+            cfg,
+            conv_id="conv-create-first",
+            cwd=str(repo),
+        )
+        self.assertIsNotNone(deny_novel)
+        assert deny_novel is not None
+        self.assertIn("[worker.single_file_churn_exceeded]", deny_novel["reason"])
+
+        # Copying 360 verbatim lines from the < 100 KB small.py is DENIED (non-monolith).
+        small_copy = "".join(small_blocks[:110])
+        self.assertGreaterEqual(len(small_copy.splitlines()), 300)
+        deny_small_src = check_worker_diff_blast_radius(
+            {"Path": str(repo / "src" / "pkg" / "from_small.py"), "Content": small_copy},
+            "",
+            str(tr_create),
+            cfg,
+            conv_id="conv-create-first",
+            cwd=str(repo),
+        )
+        self.assertIsNotNone(deny_small_src)
+        assert deny_small_src is not None
+        self.assertIn("[worker.single_file_churn_exceeded]", deny_small_src["reason"])
+
+        # Reset working tree cleanly for Shrink-first test.
+        subprocess.run(["git", "reset", "-q", "HEAD", "--", str(sub_a_path)], cwd=str(repo), env=git_env, check=True)
+        sub_a_path.unlink()
+
+        # 2. Shrink-first: delete 400 lines from monolith.py (pushing disk size < 100 KB while HEAD is > 110 KB).
+        tr_shrink = self.tmp_dir / "w_shrink" / "transcript.jsonl"
+        tr_shrink.parent.mkdir(parents=True)
+        tr_shrink_full = tr_shrink.parent / "transcript_full.jsonl"
+        tr_shrink_full.write_text(
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w-sf [builder-xhigh]\nShrink monolith."})
+            + "\n",
+            encoding="utf-8",
+        )
+        shrink_target_block = "".join(monolith_blocks[:650])  # ~108 KB / > 2500 lines -> shrinks disk below 100 KB!
+        shim_replacement = "from .extracted_b import *  # noqa: F403\n"
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                {"Path": str(monolith_path), "Target": shrink_target_block, "Replacement": shim_replacement},
+                "",
+                str(tr_shrink),
+                cfg,
+                conv_id="conv-shrink-first",
+                cwd=str(repo),
+            )
+        )
+
+        # Apply shrinkage on disk so disk size drops < 100 KB while git cat-file -s HEAD:src/pkg/monolith.py > 110 KB.
+        shrunk_text = monolith_text.replace(shrink_target_block, shim_replacement, 1)
+        monolith_path.write_text(shrunk_text, encoding="utf-8")
+        self.assertLess(monolith_path.stat().st_size, 100_000)
+
+        shrink_rows = [
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w-sf [builder-xhigh]\nShrink monolith."}),
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {
+                            "name": "edit_file",
+                            "args": {
+                                "Path": str(monolith_path),
+                                "Target": shrink_target_block,
+                                "Replacement": shim_replacement,
+                            },
+                        }
+                    ],
+                }
+            ),
+            json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "ok"}),
+        ]
+        tr_shrink_full.write_text("\n".join(shrink_rows) + "\n", encoding="utf-8")
+
+        # Second shrinking edit on monolith.py STILL passes via HEAD blob size >= 100 KB!
+        second_shrink_block = "".join(monolith_blocks[650:740])
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                {"Path": str(monolith_path), "Target": second_shrink_block, "Replacement": "# extracted\n"},
+                "",
+                str(tr_shrink),
+                cfg,
+                conv_id="conv-shrink-first",
+                cwd=str(repo),
+            )
+        )
+
+        # Creating newly extracted submodule after shrinking monolith (even refactored, non-verbatim) is ALLOWED!
+        refactored_sub = "\n".join(f"def refactored_handler_{i:04d}(x: int) -> int:\n    return x + {i}" for i in range(180))
+        self.assertGreaterEqual(len(refactored_sub.splitlines()), 350)
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                {"Path": str(repo / "src" / "pkg" / "extracted_b.py"), "Content": refactored_sub},
+                "",
+                str(tr_shrink),
+                cfg,
+                conv_id="conv-shrink-first",
+                cwd=str(repo),
+            )
+        )
+
+        # Bloating monolith.py (adding 280 lines without net reduction) is STILL DENIED.
+        tr_bloat = self.tmp_dir / "w_bloat" / "transcript.jsonl"
+        tr_bloat.parent.mkdir(parents=True)
+        (tr_bloat.parent / "transcript_full.jsonl").write_text(
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w-bl [builder-xhigh]\nExpand."})
+            + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "checkout", "--", str(monolith_path)], cwd=str(repo), env=git_env, check=True)
+        deny_bloat = check_worker_diff_blast_radius(
+            {"Path": str(monolith_path), "Target": "return computed_metric", "Replacement": novel_chunk},
+            "",
+            str(tr_bloat),
+            cfg,
+            conv_id="conv-bloat",
+            cwd=str(repo),
+        )
+        self.assertIsNotNone(deny_bloat)
+        assert deny_bloat is not None
+        self.assertIn("[worker.single_file_churn_exceeded]", deny_bloat["reason"])
+
+        # Shrinking small.py (< 100 KB) by > 250 lines is STILL DENIED.
+        deny_small_shrink = check_worker_diff_blast_radius(
+            {"Path": str(small_path), "Target": small_copy, "Replacement": "# deleted\n"},
+            "",
+            str(tr_bloat),
+            cfg,
+            conv_id="conv-small-shrink",
+            cwd=str(repo),
+        )
+        self.assertIsNotNone(deny_small_shrink)
+        assert deny_small_shrink is not None
+        self.assertIn("[worker.single_file_churn_exceeded]", deny_small_shrink["reason"])
 
 
 if __name__ == "__main__":

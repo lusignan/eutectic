@@ -19,6 +19,8 @@ from eutectic import (
     DOC_EXTENSIONS,
     RouterConfig,
     __version__,
+    check_worker_context_horizon,
+    check_worker_readonly_pola,
     decide,
     load_config,
     main,
@@ -27,6 +29,7 @@ from eutectic import (
     turn_edits_state_path,
     worker_roster_state_path,
 )
+from eutectic.guards import is_swarm_or_kernel_transcript
 
 
 class TestGuardsAndCli(RouterTestBase):
@@ -498,7 +501,7 @@ class TestGuardsAndCli(RouterTestBase):
                     self.assertEqual(res, {"decision": "allow"})
 
     def test_cross_platform_state_paths_respect_plugin_data_and_env_overrides(self) -> None:
-        self.assertEqual(__version__, "0.4.0")
+        self.assertEqual(__version__, "0.4.1")
         plugin_dir = self.tmp_dir / "plugin_data"
         with mock.patch.dict(
             os.environ,
@@ -1223,6 +1226,178 @@ class TestGuardsAndCli(RouterTestBase):
         for svg_path in sorted((REPO_ROOT / "assets").glob("*.svg")):
             svg_txt = svg_path.read_text(encoding="utf-8")
             self.assertNotIn("<text", svg_txt.lower(), f"SVG contains <text> element: {svg_path.name}")
+
+    def test_root_coordinator_protection_and_repo_free_handoff_text(self) -> None:
+        """Root coordinator stays immune across CHECKPOINT/plan/SYSTEM_MESSAGE; forked workers & repo-free handoffs work."""
+        # 1. Root coordinator transcript with CHECKPOINT, enter_plan_mode, and <SYSTEM_MESSAGE> rows.
+        coord_dir = self.tmp_dir / "root_coord"
+        coord_dir.mkdir(parents=True)
+        coord_tr = coord_dir / "transcript.jsonl"
+        coord_full = coord_dir / "transcript_full.jsonl"
+        coord_rows = [
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Coordinate release."}),
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "swarm", "args": {"action": "title", "title": "Release Swarm"}}],
+                }
+            ),
+            json.dumps({"step_index": 2, "type": "CHECKPOINT", "content": "Context compacted"}),
+            json.dumps(
+                {
+                    "step_index": 3,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "<SYSTEM_MESSAGE>\nenter_plan_mode active; [swarm] new board message #12\n</SYSTEM_MESSAGE>",
+                }
+            ),
+            *[
+                json.dumps({"step_index": 4 + i, "type": "PLANNER_RESPONSE", "content": f"coord step {i}"})
+                for i in range(60)
+            ],
+        ]
+        coord_full.write_text("\n".join(coord_rows) + "\n", encoding="utf-8")
+        self.assertFalse(is_swarm_or_kernel_transcript(str(coord_tr)))
+        self.assertIsNone(
+            check_worker_context_horizon(
+                {"Path": "/repo/src/app.py"}, "", str(coord_tr), tool_name="edit_file"
+            )
+        )
+
+        # Compacted root coordinator starting with CHECKPOINT + <SYSTEM_MESSAGE> + swarm(action="title") stays protected.
+        compact_dir = self.tmp_dir / "compact_coord"
+        compact_dir.mkdir(parents=True)
+        compact_tr = compact_dir / "transcript.jsonl"
+        (compact_dir / "transcript_full.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "CHECKPOINT", "content": "compacted"}),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": "<SYSTEM_MESSAGE>\nenter_plan_mode active\n</SYSTEM_MESSAGE>",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [{"name": "swarm", "args": {"action": "title", "title": "Main"}}],
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(is_swarm_or_kernel_transcript(str(compact_tr)))
+
+        # 2. Forked worker branching from coordinator history IS still detected and guarded.
+        fork_dir = self.tmp_dir / "forked_scout"
+        fork_dir.mkdir(parents=True)
+        fork_tr = fork_dir / "transcript.jsonl"
+        fork_full = fork_dir / "transcript_full.jsonl"
+        fork_full.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Audit repo."}),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [{"name": "swarm", "args": {"action": "add", "name": "s1", "brief": "@s1 [scout]"}}],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": "You have just started. Your assignment (recorded on the board as #7 for @s1):\n\n@s1 [scout]\nInspect only.",
+                        }
+                    ),
+                    json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Scanning."}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(is_swarm_or_kernel_transcript(str(fork_tr)))
+        pola_deny = check_worker_readonly_pola(
+            {"Path": "/repo/src/app.py"}, "", str(fork_tr), tool_name="edit_file"
+        )
+        self.assertIsNotNone(pola_deny)
+        assert pola_deny is not None
+        self.assertIn("[worker.readonly_pola_denied]", pola_deny["reason"])
+
+        # 3. Repo-free handoff text omits git add/commit prompts when cwd has no .git directory.
+        non_git_cwd = self.tmp_dir / "workspace_without_git"
+        non_git_cwd.mkdir(parents=True)
+        git_cwd = self.tmp_dir / "workspace_with_git"
+        (git_cwd / ".git").mkdir(parents=True)
+
+        worker_dir = self.tmp_dir / "horizon_worker"
+        worker_dir.mkdir(parents=True)
+        worker_tr = worker_dir / "transcript.jsonl"
+        worker_full = worker_dir / "transcript_full.jsonl"
+        worker_full.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w [builder-xhigh]\nRun task."}),
+                    *[
+                        json.dumps({"step_index": i + 1, "type": "PLANNER_RESPONSE", "content": f"turn {i}"})
+                        for i in range(50)
+                    ],
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Direct guard + end-to-end decide() in non-git cwd: zero git add/commit instructions.
+        deny_no_git_cmd = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": self.models.builder_xhigh,
+                "conversationId": "conv-nogit",
+                "cwd": str(non_git_cwd),
+                "transcriptPath": str(worker_tr),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
+            }
+        )
+        self.assertEqual(deny_no_git_cmd["decision"], "deny")
+        self.assertIn("[worker.context_horizon_exceeded]", deny_no_git_cmd["reason"])
+        self.assertNotIn("git status/diff/log/add/commit", deny_no_git_cmd["reason"])
+        self.assertNotIn("commit any verified branch changes", deny_no_git_cmd["reason"])
+
+        deny_no_git_edit = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": self.models.builder_xhigh,
+                "conversationId": "conv-nogit",
+                "cwd": str(non_git_cwd),
+                "transcriptPath": str(worker_tr),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(non_git_cwd / "notes.py")}},
+            }
+        )
+        self.assertEqual(deny_no_git_edit["decision"], "deny")
+        self.assertIn("[worker.context_horizon_exceeded]", deny_no_git_edit["reason"])
+        self.assertNotIn("commit any verified branch changes", deny_no_git_edit["reason"])
+
+        # Same worker in a git repo cwd keeps the git handoff instructions.
+        deny_git_cmd = decide(
+            {
+                "hookEventName": "PreToolUse",
+                "modelName": self.models.builder_xhigh,
+                "conversationId": "conv-git",
+                "cwd": str(git_cwd),
+                "transcriptPath": str(worker_tr),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}},
+            }
+        )
+        self.assertEqual(deny_git_cmd["decision"], "deny")
+        self.assertIn("git status/diff/log/add/commit", deny_git_cmd["reason"])
+        self.assertIn("commit any verified branch changes", deny_git_cmd["reason"])
 
 
 if __name__ == "__main__":

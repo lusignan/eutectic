@@ -136,9 +136,9 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
             self.assertRaises(DisagreementError, res.settle, "c1", {"treated": [6.0, 8.0], "control": [1.0, 2.0]})
 
     def test_obligations_topology_exports_and_role_outcome(self) -> None:
-        self.assertEqual((eutectic.__version__, model_router.__version__), ("0.4.0", "0.4.0"))
+        self.assertEqual((eutectic.__version__, model_router.__version__), ("0.4.1", "0.4.1"))
         self.assertEqual(model_router.__all__, eutectic.__all__)
-        for sym in ("CurriculumStore", "LifecycleLedger", "ContextCompiler", "StructuralObligationMemory", "DisagreementResolver", "ProcedureLibrary", "detect_structural_obligations", "evaluate_elastic_topology", "record_role_outcome", "FramedSuiteDaemon", "compile_shim", "ensure_daemon"):
+        for sym in ("CurriculumStore", "LifecycleLedger", "ContextCompiler", "StructuralObligationMemory", "DisagreementResolver", "ProcedureLibrary", "detect_structural_obligations", "evaluate_elastic_topology", "record_role_outcome", "FramedSuiteDaemon", "compile_shim", "ensure_daemon", "TRANSIENT_429_POOLS", "active_429_pools", "is_pool_in_429_cooldown", "model_pool_for"):
             self.assertIs(getattr(eutectic, sym), getattr(model_router, sym), msg=sym)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -257,6 +257,262 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
             demoted = lib.try_execute("custom", "bad", {}, store=store, baseline_units=10)
             self.assertTrue(demoted.retired and not demoted.executed and demoted.abstained and demoted.reason == "retired")
             self.assertEqual((causal_audit(True, False)["classification"], causal_audit(True, True)["spurious"], causal_audit(False, True)["classification"], causal_audit(False, False)["classification"], causal_audit(True, False, "timeout")["classification"]), ("causal_dependency", True, "regression", "ineffective", "inconclusive"))
+
+    def test_disagreement_resolver_blinded_consensus_vs_null_baseline(self) -> None:
+        probes = (
+            ProbeSpec("slow", 20.0, "difference", threshold=1.0),
+            ProbeSpec("fast", 2.0, "difference", threshold=1.0),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = eutectic.CurriculumStore(root / "repo", state_dir=root / "state")
+
+            # 1. Default mode (allow_consensus=False, no null_baseline) still rejects same-sign consensus.
+            strict_res = eutectic.DisagreementResolver(store=store, probes=probes)
+            same_c = {"mechanism": "cache_skew", "predictions": {"fast": 1, "slow": 1}}
+            same_g = {"mechanism": "cache_skew", "predictions": {"fast": 1, "slow": 1}}
+            strict_res.commit("strict-1", "claude", seal("strict-1", "claude", same_c, "nc"))
+            strict_res.commit("strict-1", "gemini", seal("strict-1", "gemini", same_g, "ng"))
+            strict_res.reveal("strict-1", "claude", same_c, "nc")
+            self.assertRaises(DisagreementError, strict_res.reveal, "strict-1", "gemini", same_g, "ng")
+
+            # 2. Explicit null_baseline (sign=-1): confirming consensus emits winning_family="consensus".
+            res = eutectic.DisagreementResolver(store=store, probes=probes)
+            res.register_null_baseline("cons-win", {"mechanism": "baseline_decay", "sign": -1})
+            res.commit("cons-win", "claude", seal("cons-win", "claude", same_c, "nc"))
+            res.commit("cons-win", "gemini", seal("cons-win", "gemini", same_g, "ng"))
+            res.reveal("cons-win", "claude", same_c, "nc")
+            rev_g = res.reveal("cons-win", "gemini", same_g, "ng")
+            self.assertTrue(rev_g["both_revealed"])
+            self.assertEqual(rev_g["consensus_probes"], ["fast", "slow"])
+            self.assertEqual(res.select_probe("cons-win").probe_id, "fast")
+            rcpt_win = res.settle("cons-win", {"treated": [8.0, 9.0], "control": [1.0, 2.0]})
+            self.assertEqual(
+                (rcpt_win.winning_family, rcpt_win.winning_mechanism, rcpt_win.observed_sign, rcpt_win.turns),
+                ("consensus", "cache_skew", 1, 1),
+            )
+            self.assertRaises(
+                DisagreementError,
+                res.settle,
+                "cons-win",
+                {"treated": [8.0, 9.0], "control": [1.0, 2.0]},
+            )
+
+            # 3. Explicit null_baseline (sign=-1): falsified consensus emits winning_family="null_baseline".
+            nb_opp = {"mechanism": "baseline_decay", "sign": -1}
+            res.commit("cons-loss", "claude", seal("cons-loss", "claude", same_c, "nc"))
+            res.commit("cons-loss", "gemini", seal("cons-loss", "gemini", same_g, "ng"))
+            res.reveal("cons-loss", "claude", same_c, "nc", null_baseline=nb_opp)
+            res.reveal("cons-loss", "gemini", same_g, "ng", null_baseline=nb_opp)
+            rcpt_loss = res.settle("cons-loss", {"treated": [1.0, 2.0], "control": [7.0, 8.0]})
+            self.assertEqual(
+                (rcpt_loss.winning_family, rcpt_loss.winning_mechanism, rcpt_loss.observed_sign),
+                ("null_baseline", "baseline_decay", -1),
+            )
+
+            # 4. Zero-sign null baseline (sign=0): measurement within threshold confirms null_baseline (obs=0).
+            nb_zero = {"mechanism": "no_effect_null", "predictions": {"fast": "0"}}
+            diff_g = {"mechanism": "queue_backpressure", "predictions": {"fast": 1}}
+            res.commit("zero-null", "claude", seal("zero-null", "claude", same_c, "nc"))
+            res.commit("zero-null", "gemini", seal("zero-null", "gemini", diff_g, "ng"))
+            res.reveal("zero-null", "claude", same_c, "nc", null_baseline=nb_zero)
+            res.reveal("zero-null", "gemini", diff_g, "ng", null_baseline=nb_zero)
+            rcpt_zero = res.settle("zero-null", {"treated": [5.2, 5.0], "control": [5.0, 4.9]})
+            self.assertEqual(
+                (rcpt_zero.winning_family, rcpt_zero.winning_mechanism, rcpt_zero.observed_sign),
+                ("null_baseline", "no_effect_null", 0),
+            )
+
+            # 5. Distinct mechanisms agreeing on sign under allow_consensus=True (implicit opposite null).
+            cons_res = eutectic.DisagreementResolver(store=store, probes=probes, allow_consensus=True)
+            cons_res.commit("implicit-win", "claude", seal("implicit-win", "claude", same_c, "nc"))
+            cons_res.commit("implicit-win", "gemini", seal("implicit-win", "gemini", diff_g, "ng"))
+            cons_res.reveal("implicit-win", "claude", same_c, "nc")
+            cons_res.reveal("implicit-win", "gemini", diff_g, "ng")
+            rcpt_imp_win = cons_res.settle("implicit-win", {"treated": [9.0], "control": [2.0]})
+            self.assertEqual(
+                (rcpt_imp_win.winning_family, rcpt_imp_win.winning_mechanism),
+                ("consensus", "cache_skew / queue_backpressure"),
+            )
+
+            cons_res.commit("implicit-null", "claude", seal("implicit-null", "claude", same_c, "nc"))
+            cons_res.commit("implicit-null", "gemini", seal("implicit-null", "gemini", same_g, "ng"))
+            cons_res.reveal("implicit-null", "claude", same_c, "nc")
+            cons_res.reveal("implicit-null", "gemini", same_g, "ng")
+            rcpt_imp_null = cons_res.settle("implicit-null", {"treated": [1.0], "control": [8.0]})
+            self.assertEqual(
+                (rcpt_imp_null.winning_family, rcpt_imp_null.winning_mechanism),
+                ("null_baseline", "null_baseline"),
+            )
+
+            # 6. Null baseline with the SAME sign as consensus does not oppose it and must be rejected.
+            nb_same = {"mechanism": "non_opposing_null", "sign": 1}
+            res.commit("bad-null", "claude", seal("bad-null", "claude", same_c, "nc"))
+            res.commit("bad-null", "gemini", seal("bad-null", "gemini", same_g, "ng"))
+            res.reveal("bad-null", "claude", same_c, "nc", null_baseline=nb_same)
+            self.assertRaises(
+                DisagreementError,
+                res.reveal,
+                "bad-null",
+                "gemini",
+                same_g,
+                "ng",
+                null_baseline=nb_same,
+            )
+
+            locked = store.read_snapshot()["dyad"]["locked_specs"]
+            self.assertEqual(
+                set(locked.keys()),
+                {"cons-win", "cons-loss", "zero-null", "implicit-win", "implicit-null"},
+            )
+
+    def test_resolve_dyad_cli_single_consensus_and_multi_case_batch_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            state_dir = root / "state"
+
+            # 1. Single-case consensus JSON via --resolve-dyad --json.
+            single_file = root / "single_consensus.json"
+            single_file.write_text(
+                json.dumps(
+                    {
+                        "case_id": "cli-cons-1",
+                        "workspace": str(repo),
+                        "store_dir": str(state_dir),
+                        "probes": [{"probe_id": "p1", "cost_seconds": 1.5, "contrast": "difference", "threshold": 0.5}],
+                        "null_baseline": {"mechanism": "null_flat", "sign": 0},
+                        "proposals": {
+                            "claude": {"mechanism": "shared_mech", "predictions": {"p1": 1}},
+                            "gemini": {"mechanism": "shared_mech", "predictions": {"p1": 1}},
+                        },
+                        "measurements": {"treated": [6.0, 7.0], "control": [1.0, 2.0]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf_single = io.StringIO()
+            with redirect_stdout(buf_single):
+                self.assertEqual(main(["--resolve-dyad", str(single_file), "--json"]), 0)
+            single_out = json.loads(buf_single.getvalue())
+            self.assertEqual(single_out["case_id"], "cli-cons-1")
+            self.assertEqual(single_out["winning_family"], "consensus")
+            self.assertEqual(single_out["winning_mechanism"], "shared_mech")
+
+            # 2. Multi-case {"cases": [...]} batch mode sharing store_dir and default probes.
+            batch_file = root / "batch_dyad.json"
+            batch_file.write_text(
+                json.dumps(
+                    {
+                        "workspace": str(repo),
+                        "store_dir": str(state_dir),
+                        "probes": [
+                            {"probe_id": "fast", "cost_seconds": 2.0, "contrast": "difference", "threshold": 0.5},
+                            {"probe_id": "slow", "cost_seconds": 15.0, "contrast": "difference", "threshold": 0.5},
+                        ],
+                        "cases": [
+                            {
+                                "case_id": "batch-opp",
+                                "proposals": {
+                                    "claude": {"mechanism": "m_claude", "predictions": {"fast": 1}},
+                                    "gemini": {"mechanism": "m_gemini", "predictions": {"fast": -1}},
+                                },
+                                "measurements": {"treated": [8.0], "control": [2.0]},
+                            },
+                            {
+                                "case_id": "batch-cons-win",
+                                "allow_consensus": True,
+                                "proposals": {
+                                    "claude": {"mechanism": "shared_signal", "predictions": {"fast": 1}},
+                                    "gemini": {"mechanism": "shared_signal", "predictions": {"fast": 1}},
+                                },
+                                "measurements": {"treated": [9.0], "control": [1.0]},
+                            },
+                            {
+                                "case_id": "batch-null-win",
+                                "null_baseline": {"mechanism": "zero_effect", "sign": 0},
+                                "proposals": {
+                                    "claude": {"mechanism": "signal_a", "predictions": {"fast": 1}},
+                                    "gemini": {"mechanism": "signal_b", "predictions": {"fast": 1}},
+                                },
+                                "measurements": {"treated": [3.1], "control": [3.0]},
+                            },
+                            {
+                                "case_id": "batch-select-only",
+                                "null_baseline": {"mechanism": "opp_null", "sign": -1},
+                                "proposals": {
+                                    "claude": {"mechanism": "sig", "predictions": {"fast": 1, "slow": 1}},
+                                    "gemini": {"mechanism": "sig", "predictions": {"fast": 1, "slow": 1}},
+                                },
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf_batch = io.StringIO()
+            with redirect_stdout(buf_batch):
+                self.assertEqual(main(["--resolve-dyad", str(batch_file), "--json"]), 0)
+            batch_out = json.loads(buf_batch.getvalue())
+            self.assertEqual(batch_out["count"], 4)
+            self.assertEqual(len(batch_out["cases"]), 4)
+            self.assertEqual(batch_out["cases"][0]["winning_family"], "claude")
+            self.assertEqual(batch_out["cases"][1]["winning_family"], "consensus")
+            self.assertEqual(batch_out["cases"][2]["winning_family"], "null_baseline")
+            self.assertEqual(batch_out["cases"][2]["winning_mechanism"], "zero_effect")
+            self.assertEqual(batch_out["cases"][3]["case_id"], "batch-select-only")
+            self.assertEqual(batch_out["cases"][3]["selected_probe"]["probe_id"], "fast")
+
+            # Verify shared CurriculumStore persisted all settled cases from both single and batch invocations.
+            store = eutectic.CurriculumStore(repo, state_dir=state_dir)
+            locked_specs = store.read_snapshot()["dyad"]["locked_specs"]
+            self.assertEqual(
+                set(locked_specs.keys()),
+                {"cli-cons-1", "batch-opp", "batch-cons-win", "batch-null-win"},
+            )
+
+            # 3. Human-readable (non-JSON) batch output and invalid empty cases guard.
+            batch_text_file = root / "batch_text.json"
+            batch_text_file.write_text(
+                json.dumps(
+                    {
+                        "probes": [{"probe_id": "p1", "cost_seconds": 1.0, "contrast": "difference"}],
+                        "allow_consensus": True,
+                        "cases": [
+                            {
+                                "case_id": "txt-1",
+                                "proposals": {
+                                    "claude": {"mechanism": "m", "predictions": {"p1": 1}},
+                                    "gemini": {"mechanism": "m", "predictions": {"p1": 1}},
+                                },
+                                "measurements": {"treated": [5.0], "control": [1.0]},
+                            },
+                            {
+                                "case_id": "txt-2",
+                                "proposals": {
+                                    "claude": {"mechanism": "m", "predictions": {"p1": 1}},
+                                    "gemini": {"mechanism": "m", "predictions": {"p1": 1}},
+                                },
+                                "measurements": {"treated": [1.0], "control": [5.0]},
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf_text = io.StringIO()
+            with redirect_stdout(buf_text):
+                self.assertEqual(main(["--resolve-dyad", str(batch_text_file)]), 0)
+            lines = [ln for ln in buf_text.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2)
+            self.assertIn("winner=consensus", lines[0])
+            self.assertIn("winner=null_baseline", lines[1])
+
+            empty_cases_file = root / "empty_cases.json"
+            empty_cases_file.write_text(json.dumps({"cases": []}), encoding="utf-8")
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(main(["--resolve-dyad", str(empty_cases_file)]), 2)
 
 
 if __name__ == "__main__":
