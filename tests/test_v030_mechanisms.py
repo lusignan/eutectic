@@ -1548,7 +1548,7 @@ class TestV030Mechanisms(RouterTestBase):
         self.assertNotIn("\u2014", report)
 
     def test_v030_public_exports_hooks_matcher_and_version_parity(self) -> None:
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.4.0")
         hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
         matcher = hooks_cfg["eutectic"]["PreToolUse"][0]["matcher"]
         self.assertIn("manage_task", matcher)

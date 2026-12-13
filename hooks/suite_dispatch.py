@@ -709,6 +709,23 @@ def load_stage_handlers(
     return handlers
 
 
+_GUARDS_MOD: Any = None
+
+
+def build_warm_dispatcher(
+    *,
+    stages: Sequence[StageSpec] = SUITE_STAGES,
+    env_roots: str | None = None,
+) -> StageCallable:
+    """Pre-bind installed suite stage handlers once for warm sub-2ms daemon dispatch."""
+    handlers = load_stage_handlers(stages=stages, env_roots=env_roots)
+
+    def _dispatch(payload: dict[str, Any]) -> dict[str, Any]:
+        return dispatch_payload(payload, stages=stages, stage_callables=handlers)
+
+    return _dispatch
+
+
 def _extract_pretool_deny_reason(resp: Mapping[str, Any]) -> str | None:
     if resp.get("decision") == "deny":
         return str(resp.get("reason") or "Blocked by control-plane guard.")
@@ -848,15 +865,15 @@ def dispatch_payload(
     )
 
     def _enter_dispatch_cache() -> contextlib.AbstractContextManager[Any]:
-        try:
-            guards_mod = importlib.import_module("eutectic.guards")
-            cache_cm = getattr(guards_mod, "dispatch_transcript_cache", None)
+        global _GUARDS_MOD
+        with contextlib.suppress(Exception):
+            if _GUARDS_MOD is None:
+                _GUARDS_MOD = importlib.import_module("eutectic.guards")
+            cache_cm = getattr(_GUARDS_MOD, "dispatch_transcript_cache", None)
             if callable(cache_cm):
                 cm = cache_cm()
                 if isinstance(cm, contextlib.AbstractContextManager):
                     return cm
-        except Exception:
-            pass
         return contextlib.nullcontext()
 
     with _enter_dispatch_cache():
@@ -1193,7 +1210,7 @@ def _suite_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "0.3.0"
+    return "0.4.0"
 
 
 def _run_self_test(env_roots: str | None = None) -> int:

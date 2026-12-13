@@ -1,4 +1,4 @@
-"""Multi-harness wire protocol adapter for Google Antigravity, Claude Code, and Gemini CLI."""
+"""Multi-harness wire protocol adapter for Claude Code, Google Antigravity, and Gemini CLI."""
 from __future__ import annotations
 
 import json
@@ -164,7 +164,7 @@ def infer_transcript_model(transcript_path: str) -> str:
 
 
 def detect_harness(payload: dict[str, Any], harness_override: str = "auto") -> str:
-    """Detect whether a hook JSON payload uses Antigravity, Claude Code, or Gemini CLI wire schema."""
+    """Detect whether a hook JSON payload uses Claude Code, Google Antigravity, or Gemini CLI wire schema."""
     override = (harness_override or "auto").strip().lower()
     if override in ("antigravity", "claude-code", "gemini-cli"):
         return override

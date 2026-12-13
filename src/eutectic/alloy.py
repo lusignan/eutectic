@@ -5,9 +5,13 @@ import json
 import os
 import re
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .store import CurriculumStore
 
 from .config import (
     RouterConfig,
@@ -3586,3 +3590,78 @@ def handle_swarm(
         cfg=cfg,
         conv_id=conv_id,
     ).to_hook_response()
+
+
+_TOPOLOGY_NOISE_CALLS: frozenset[str] = frozenset({"all", "any", "bool", "dict", "enumerate", "float", "getattr", "hasattr", "int", "isinstance", "len", "list", "max", "min", "open", "print", "range", "repr", "set", "setattr", "sorted", "str", "sum", "super", "tuple", "type", "zip"})
+_TOPOLOGY_TRIVIAL_BASES: frozenset[str] = frozenset({"ABC", "BaseException", "Exception", "Protocol", "object"})
+
+
+def evaluate_elastic_topology(files: Mapping[str, str], target_symbols: Sequence[str] = (), recent_failures: int = 0) -> dict[str, Any]:
+    """Score AST structural fan-out and failure dispersion to pick solo_fast_path vs probe_branch."""
+    import ast
+
+    failures = max(0, int(recent_failures))
+    targets = {s.strip() for s in target_symbols if isinstance(s, str) and s.strip()}
+    target_leaves = {t.rsplit(".", 1)[-1] for t in targets}
+    defs: list[tuple[str, str, str, str, int, set[str], set[str]]] = []
+    file_calls: dict[str, set[str]] = {}
+    parsed_files = 0
+    for path, src in files.items():
+        if not isinstance(src, str) or ("." in Path(path).name and not path.endswith((".py", ".pyi"))):
+            continue
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, ValueError, TypeError):
+            continue
+        parsed_files += 1
+        all_calls: set[str] = set()
+        def _scan(node: ast.AST) -> tuple[set[str], set[str]]:
+            calls = {sub.func.id if isinstance(sub.func, ast.Name) else sub.func.attr for sub in ast.walk(node) if isinstance(sub, ast.Call) and isinstance(sub.func, (ast.Name, ast.Attribute))}
+            attrs = {sub.attr for sub in ast.walk(node) if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in ("self", "cls")}
+            return calls, attrs
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                cs, sa = _scan(stmt)
+                all_calls |= cs
+                defs.append((path, stmt.name, stmt.name, "", 0, cs, sa))
+            elif isinstance(stmt, ast.ClassDef):
+                bases = sum(1 for b in stmt.bases if (b.id if isinstance(b, ast.Name) else getattr(b, "attr", "")) not in _TOPOLOGY_TRIVIAL_BASES)
+                for item in stmt.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        cs, sa = _scan(item)
+                        all_calls |= cs
+                        defs.append((path, f"{stmt.name}.{item.name}", item.name, stmt.name, bases, cs, sa))
+        file_calls[path] = all_calls if defs and defs[-1][0] == path else (all_calls | _scan(tree)[0])
+    matched = [d for d in defs if not targets or d[1] in targets or d[2] in target_leaves or d[3] in targets]
+    def_files = {d[0] for d in matched}
+    matched_leaves = {d[2] for d in matched if d[2]} | target_leaves
+    ref_files = {p for p, cs in file_calls.items() if p not in def_files and (cs & matched_leaves)}
+    touched_files = len(def_files | ref_files) if matched else parsed_files
+    cross_file_refs = len(ref_files) if targets else sum(1 for d in defs if any(p != d[0] and d[2] in cs for p, cs in file_calls.items()))
+    matched_quals = {d[1] for d in matched}
+    call_fan_out = len({c for d in matched for c in d[5] if c not in _TOPOLOGY_NOISE_CALLS}) + len({d[1] for d in defs if d[1] not in matched_quals and (d[5] & matched_leaves)})
+    shared_siblings = sum(1 for d in defs if d[1] not in matched_quals and d[3] and any(m[3] == d[3] and (m[6] & d[6]) for m in matched))
+    mro_edges = len({d[3] for d in matched if d[3] and d[4] > 0})
+    fan_out_score = 1.5 * max(0, touched_files - 1) + 1.25 * cross_file_refs + 0.35 * call_fan_out + 1.0 * shared_siblings + 0.75 * mro_edges
+    failure_dispersion = 2.5 * failures
+    use_probe = failures >= 2 or (failures >= 1 and (touched_files >= 2 or fan_out_score >= 3.0)) or touched_files >= 3 or cross_file_refs >= 2 or fan_out_score >= 6.0
+    topology = "probe_branch" if use_probe else "solo_fast_path"
+    return {"topology": topology, "recommendation": topology, "use_disagreement_resolver": use_probe, "fan_out_score": round(fan_out_score, 3), "failure_dispersion": round(failure_dispersion, 3), "risk_score": round(fan_out_score + failure_dispersion, 3), "files_analyzed": parsed_files, "touched_files": touched_files, "cross_file_refs": cross_file_refs, "call_fan_out": call_fan_out, "shared_state_siblings": shared_siblings, "recent_failures": failures}
+
+
+def record_role_outcome(store: CurriculumStore, role_slot: str, model: str, resolved: bool, cost_units: int) -> dict[str, Any]:
+    """Persist cumulative per-role, per-model resolution and cost calibration in CurriculumStore."""
+    slot, mdl = role_slot.strip(), model.strip()
+    if not slot or not mdl or isinstance(cost_units, bool) or cost_units < 0:
+        raise ValueError("role_slot and model must be non-empty strings and cost_units must be non-negative")
+    ok = bool(resolved)
+
+    def _apply(data: dict[str, Any]) -> dict[str, Any]:
+        slot_map = data.setdefault("role_calibration", {}).setdefault(slot, {})
+        cur = slot_map.get(mdl) if isinstance(slot_map.get(mdl), dict) else {}
+        attempts, res_cnt, tot_cost = int(cur.get("attempts", 0)) + 1, int(cur.get("resolved", 0)) + (1 if ok else 0), int(cur.get("total_cost_units", 0)) + int(cost_units)
+        rec: dict[str, Any] = {"attempts": attempts, "resolved": res_cnt, "failed": attempts - res_cnt, "total_cost_units": tot_cost, "resolve_rate": round(res_cnt / attempts, 6), "mean_cost_units": round(tot_cost / attempts, 3), "cost_per_resolved_units": round(tot_cost / res_cnt, 3) if res_cnt > 0 else None}
+        slot_map[mdl] = rec
+        return {"role_slot": slot, "model": mdl, **rec}
+
+    return store.transact(_apply)

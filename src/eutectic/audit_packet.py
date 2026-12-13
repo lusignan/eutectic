@@ -7,9 +7,12 @@ import os
 import re
 import shlex
 import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .compiler import _OBLIGATIONS, StructuralObligationMemory
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _MAX_SPEC_CHARS = 6_000
@@ -794,6 +797,66 @@ def _extract_changed_py_symbols(
     return syms
 
 
+_MAX_STRUCTURAL_OBLIGATIONS = 24
+_STRUCTURAL_OBLIGATION_LABELS: dict[str, str] = {
+    "delegating_wrapper": "delegating wrapper",
+    "conjugate_state_pair": "conjugate sibling / shared state mutation",
+    "multi_edge_relation": "multi-edge relation",
+    "mro_contract_override": "MRO contract override",
+}
+
+
+def detect_structural_obligations(
+    work_dir: Path,
+    changed_files: Sequence[str],
+    changed_symbols: Mapping[str, Sequence[str]],
+) -> tuple[str, ...]:
+    """Detect structural AST obligations by delegating to compiler.StructuralObligationMemory."""
+    root = Path(work_dir)
+    py_files = sorted(
+        {
+            p
+            for p in (*changed_files, *changed_symbols.keys())
+            if isinstance(p, str) and _is_python_path(p)
+        }
+    )
+    target_symbols = tuple(
+        dict.fromkeys(
+            sym
+            for syms in changed_symbols.values()
+            for sym in syms
+            if isinstance(sym, str) and sym
+        )
+    )
+    if not py_files or not target_symbols:
+        return ()
+
+    files: dict[str, str] = {}
+    for rel in py_files:
+        fp = root / rel
+        if not fp.is_file():
+            continue
+        try:
+            files[rel] = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+    if not files:
+        return ()
+
+    signatures = StructuralObligationMemory.detect_ast_signatures(files, target_symbols)
+    scope = ", ".join(f"`{sym}`" for sym in target_symbols[:6])
+    obligations: list[str] = []
+    for sig in signatures:
+        check = _OBLIGATIONS.get(sig)
+        if not check:
+            continue
+        label = _STRUCTURAL_OBLIGATION_LABELS.get(sig, sig.replace("_", " "))
+        obligations.append(f"Structural obligation ({label}) for {scope}: {check}")
+        if len(obligations) >= _MAX_STRUCTURAL_OBLIGATIONS:
+            break
+    return tuple(obligations)
+
+
 def build_audit_packet(
     cwd: Path | str = "",
     *,
@@ -958,6 +1021,7 @@ def build_audit_packet(
         net_source_loc=net_source_loc,
         blast_radius_threshold=blast_radius_loc_threshold,
     )
+    unanchored_checklist = tuple(dict.fromkeys((*unanchored_checklist, *detect_structural_obligations(work_dir, all_files, changed_symbols))))
 
     return AuditPacket(
         base_ref=ref,
@@ -1096,6 +1160,7 @@ __all__ = [
     "AuditPacket",
     "build_audit_packet",
     "detect_repo_python",
+    "detect_structural_obligations",
     "format_audit_packet",
     "resolve_audit_base_ref",
 ]

@@ -407,6 +407,10 @@ def _build_explain_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gemini-quota", type=float, default=None, help="Simulated Gemini quota fraction (0..1).")
     parser.add_argument("--cwd", default="", help="Workspace directory for .agents/eutectic.json discovery.")
     parser.add_argument("--pretty", action="store_true", help="Print a human-readable explanation summary.")
+    for _fl, _hlp, _mv in (("--compile-packet", "Compile AST closure packet for REPO_DIR.", "REPO_DIR"), ("--issue", "Issue text or file path for --compile-packet.", "TEXT"), ("--resolve-dyad", "Run blinded DisagreementResolver from JSON_FILE.", "JSON_FILE"), ("--lifecycle-ledger", "Inspect LifecycleLedger cost totals for DIR.", "DIR")):
+        parser.add_argument(_fl, default="", metavar=_mv, help=_hlp)
+    for _fl, _hlp in (("--ensure-daemon", "Ensure local AF_UNIX FramedSuiteDaemon is running."), ("--shutdown-daemon", "Stop local AF_UNIX FramedSuiteDaemon cleanly."), ("--procedures", "Show ProcedureLibrary solvers and ArtifactStats status.")):
+        parser.add_argument(_fl, action="store_true", help=_hlp)
     return parser
 
 
@@ -1479,6 +1483,101 @@ def _run_self_test(cwd: str = "", preset: str = "") -> int:
     return 0 if ok else 1
 
 
+_V040_FLAGS: frozenset[str] = frozenset({"--compile-packet", "--resolve-dyad", "--ensure-daemon", "--shutdown-daemon", "--lifecycle-ledger", "--procedures"})
+_PACKET_SKIP: frozenset[str] = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache"})
+
+
+def _dispatch_v040_flags(parsed: argparse.Namespace) -> int | None:
+    def _emit(obj: dict[str, Any], text: str, rc: int = 0) -> int:
+        print(json.dumps(obj, indent=2) if parsed.json else text)
+        return rc
+
+    try:
+        if parsed.compile_packet:
+            from dataclasses import asdict
+
+            from .compiler import ContextCompiler
+            if not (repo := Path(parsed.compile_packet).expanduser().resolve()).is_dir():
+                raise ValueError(f"repo directory does not exist: {parsed.compile_packet}")
+            issue_txt = str(parsed.issue or "")
+            if parsed.issue:
+                ip = Path(parsed.issue).expanduser()
+                try:
+                    is_issue_file = ip.is_file()
+                except OSError:
+                    is_issue_file = False
+                if is_issue_file:
+                    issue_txt = ip.read_text(encoding="utf-8", errors="replace")
+            files: dict[str, str] = {}
+            for root, dirs, names in os.walk(repo):
+                dirs[:] = [] if len(files) >= 500 else [d for d in sorted(dirs) if d not in _PACKET_SKIP and not (Path(root) / d).is_symlink()]
+                for nm in sorted(names):
+                    if len(files) < 500 and nm.endswith((".py", ".pyi")) and not (fp := Path(root) / nm).is_symlink():
+                        with contextlib.suppress(OSError):
+                            files[fp.relative_to(repo).as_posix()] = fp.read_text(encoding="utf-8", errors="replace")
+            pkt = ContextCompiler().compile_packet(issue_txt, files)
+            return _emit({**pkt, "blocks": [asdict(b) for b in pkt["blocks"]], "source_blocks": [asdict(b) for b in pkt["source_blocks"]], "test_blocks": [asdict(b) for b in pkt["test_blocks"]]}, str(pkt["packet_text"]) or f"Compiled 0 blocks from {repo}")
+        if parsed.resolve_dyad:
+            from dataclasses import asdict
+
+            from .dyad import DisagreementResolver, ProbeSpec, seal
+            from .store import CurriculumStore
+            if not isinstance(raw := json.loads(Path(parsed.resolve_dyad).expanduser().read_text(encoding="utf-8")), dict):
+                raise ValueError("dyad input must be a JSON object")
+            st = CurriculumStore(Path(str(raw.get("workspace") or parsed.cwd or ".")), state_dir=Path(str(raw["store_dir"])) if raw.get("store_dir") else None) if (raw.get("workspace") or raw.get("store_dir")) else None
+            res, cid = DisagreementResolver(store=st, probes=[ProbeSpec(**p) for p in raw.get("probes") or ()]), str(raw.get("case_id") or raw.get("case") or "case-1")
+            raw_nonces = raw.get("nonces")
+            nonces: dict[str, Any] = raw_nonces if isinstance(raw_nonces, dict) else {}
+            commits = raw["commits"] if isinstance(raw.get("commits"), dict) else {f: seal(cid, f, raw["proposals"][f], str(nonces.get(f, f"nonce-{f}"))) for f in ("claude", "gemini")}
+            reveals = raw["reveals"] if isinstance(raw.get("reveals"), dict) else {f: {"proposal": raw["proposals"][f], "nonce": str(nonces.get(f, f"nonce-{f}"))} for f in ("claude", "gemini")}
+            for fam, dig in commits.items():
+                res.commit(cid, str(fam), str(dig))
+            for fam, rev in reveals.items():
+                res.reveal(cid, str(fam), rev["proposal"], str(rev["nonce"]))
+            if "measurements" in raw:
+                rcpt = res.settle(cid, raw["measurements"], probe_id=raw.get("probe_id")).to_dict()
+                return _emit(rcpt, f"Resolved {cid}: winner={rcpt['winning_family']} probe={rcpt['probe_id']} spec={rcpt['spec_sha256'][:12]}")
+            return _emit({"case_id": cid, "selected_probe": (prb := asdict(res.select_probe(cid)))}, f"Selected probe {prb['probe_id']} ({prb['contrast']}, {prb['cost_seconds']}s)")
+        if parsed.shutdown_daemon or parsed.ensure_daemon:
+            import time
+
+            from .daemon import compile_shim, default_socket_path, is_daemon_running, shutdown_daemon
+            sock = default_socket_path()
+            if parsed.shutdown_daemon:
+                stopped = shutdown_daemon(sock)
+                return _emit({"status": "stopped" if stopped else "not_running", "socket_path": str(sock)}, f"Daemon {'stopped' if stopped else 'not running'}: {sock}")
+            shim, already = compile_shim(), is_daemon_running(sock)
+            if not already:
+                env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")) if p)}
+                subprocess.Popen([sys.executable, "-m", "eutectic.daemon", str(sock)], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                for _ in range(150):
+                    if is_daemon_running(sock):
+                        break
+                    time.sleep(0.02)
+            out_d = {"status": "running" if (running := is_daemon_running(sock)) else "failed", "already_running": already, "socket_path": str(sock), "shim_path": str(shim) if shim else None}
+            return _emit(out_d, f"Daemon {out_d['status']}: {sock} (shim={out_d['shim_path'] or 'unavailable'})", 0 if running else 1)
+        if parsed.lifecycle_ledger:
+            from .economics import LifecycleLedger
+            from .store import CurriculumStore
+            target = Path(parsed.lifecycle_ledger).expanduser().resolve()
+            store = CurriculumStore(target, state_dir=target if ((target / "curriculum_store.json").is_file() or (target / "state_hmac.key").is_file()) else None)
+            out_l = {**LifecycleLedger(store).summary(), "workspace": str(store.workspace), "store_path": str(store.store_path)}
+            return _emit(out_l, f"LifecycleLedger ({out_l['attempts']} attempts): total=${out_l['total_usd']:.6f} (acq=${out_l['acquisition_usd']:.6f}, marginal=${out_l['marginal_usd']:.6f})")
+        if parsed.procedures:
+            import importlib
+
+            from .store import CurriculumStore
+            certs: Any = importlib.import_module("eutectic.certificates")
+            reg = getattr(lib := certs.ProcedureLibrary(), "_procedures", None) or getattr(lib, "procedures", None) or getattr(certs, "BUILTIN_PROCEDURES", {})
+            procs = sorted(f"{k[0]}:{k[1]}" if isinstance(k, tuple) else str(k) for k in (reg if isinstance(reg, dict) else ()))
+            stats = {k: v for k, v in (CurriculumStore(Path(parsed.cwd).expanduser().resolve()).read_snapshot().items() if parsed.cwd else ()) if k in ("procedures", "artifacts", "artifact_stats") and isinstance(v, dict)}
+            return _emit({"count": len(procs), "procedures": procs, "stats": stats}, f"ProcedureLibrary ({len(procs)} registered): {', '.join(procs) or '(none)'}")
+    except (ImportError, KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        print(f"eutectic: {exc}", file=sys.stderr)
+        return 2
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entrypoint for hook execution (stdin JSON), doctor, install-workspace-hooks, --self-test, --version, --refresh-quota, --replay, and --explain."""
     args_list = list(sys.argv[1:] if argv is None else argv)
@@ -1503,11 +1602,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         or "--explain" in args_list
         or "--self-test" in args_list
         or "--version" in args_list
+        or any(a.split("=", 1)[0] in _V040_FLAGS for a in args_list)
         or "-h" in args_list
         or "--help" in args_list
     ):
         parser = _build_explain_parser()
         parsed = parser.parse_args(args_list)
+        if (v040_rc := _dispatch_v040_flags(parsed)) is not None:
+            return v040_rc
         if parsed.install_workspace_hooks:
             target_root = parsed.root or parsed.cwd
             inst_report = install_workspace_hooks(root=target_root, dry_run=parsed.dry_run)

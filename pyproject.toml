@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eutectic"
-version = "0.3.0"
+version = "0.4.0"
 description = "Cut multi-LLM agent spend without breaking prompt caches: configurable routing, sandboxes & separate-model diff review (0.264 ms, 0 LLM)"
 readme = "README.md"
 license = { text = "MIT" }
