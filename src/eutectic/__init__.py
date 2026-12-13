@@ -18,6 +18,7 @@ from .alloy import (
     RouteExplanation,
     apply_route_state_update,
     classify_alloy_worker,
+    evaluate_elastic_topology,
     explain_swarm_route,
     handle_swarm,
     is_carbon_authorized_role,
@@ -32,6 +33,7 @@ from .alloy import (
     is_spec_only_audit_dispatch,
     is_substantive_builder_task,
     opus_authorized,
+    record_role_outcome,
 )
 from .config import (
     MODEL_EFFICIENCY_PROFILES,
@@ -141,6 +143,7 @@ if TYPE_CHECKING:
         AuditPacket,
         build_audit_packet,
         detect_repo_python,
+        detect_structural_obligations,
         format_audit_packet,
         resolve_audit_base_ref,
     )
@@ -152,19 +155,27 @@ if TYPE_CHECKING:
         install_workspace_hooks,
         run_doctor,
     )
+    from .compiler import ContextCompiler, StructuralObligationMemory
+    from .daemon import FramedSuiteDaemon, compile_shim, ensure_daemon
+    from .dyad import DisagreementResolver
+    from .economics import LifecycleLedger
     from .replay import (
         ReplaySummary,
         discover_transcripts,
         format_replay_report,
         replay_transcripts,
     )
+    from .store import CurriculumStore
 
-__version__ = "0.3.0"
+    ProcedureLibrary: Any
+
+__version__ = "0.4.0"
 
 _AUDIT_PACKET_EXPORTS: frozenset[str] = frozenset({
     "AuditPacket",
     "build_audit_packet",
     "detect_repo_python",
+    "detect_structural_obligations",
     "format_audit_packet",
     "resolve_audit_base_ref",
 })
@@ -184,6 +195,18 @@ _REPLAY_EXPORTS: frozenset[str] = frozenset({
     "format_replay_report",
     "replay_transcripts",
 })
+
+_V040_EXPORTS: dict[str, str] = {
+    "ContextCompiler": "compiler",
+    "CurriculumStore": "store",
+    "DisagreementResolver": "dyad",
+    "FramedSuiteDaemon": "daemon",
+    "LifecycleLedger": "economics",
+    "ProcedureLibrary": "certificates",
+    "StructuralObligationMemory": "compiler",
+    "compile_shim": "daemon",
+    "ensure_daemon": "daemon",
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -211,6 +234,14 @@ def __getattr__(name: str) -> Any:
         from . import replay
 
         val = getattr(replay, name)
+        globals()[name] = val
+        return val
+    submod = _V040_EXPORTS.get(name)
+    if submod is not None:
+        from importlib import import_module
+
+        mod = import_module(f".{submod}", __name__)
+        val = getattr(mod, name)
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -254,11 +285,18 @@ __all__ = [
     "WORKER_EDIT_OVERRIDE_FLAGS",
     "AlloyConfig",
     "AuditPacket",
+    "ContextCompiler",
+    "CurriculumStore",
+    "DisagreementResolver",
+    "FramedSuiteDaemon",
+    "LifecycleLedger",
     "ModelEfficiencyProfile",
     "ModelPool",
+    "ProcedureLibrary",
     "ReplaySummary",
     "RouteExplanation",
     "RouterConfig",
+    "StructuralObligationMemory",
     "Thresholds",
     "__version__",
     "apply_route_state_update",
@@ -277,13 +315,17 @@ __all__ = [
     "classify_alloy_worker",
     "claude_pool_exhausted",
     "compare_effective_task_costs",
+    "compile_shim",
     "decide",
     "detect_harness",
     "detect_repo_python",
+    "detect_structural_obligations",
     "discover_transcripts",
     "effective_builder_xhigh_floors",
     "effective_task_cost_usd",
+    "ensure_daemon",
     "ensure_worker_diff_baseline",
+    "evaluate_elastic_topology",
     "explain_swarm_route",
     "extract_turn_flags",
     "extract_worker_tags",
@@ -343,6 +385,7 @@ __all__ = [
     "prose_audit_state_path",
     "quota_cache_path",
     "read_quota_cache",
+    "record_role_outcome",
     "refresh_quota_snapshot",
     "replay_transcripts",
     "resolve_audit_base_ref",
