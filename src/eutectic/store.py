@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import hmac
 import json
@@ -13,11 +12,32 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
 
+fcntl: Any
+try:
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
+except ImportError:
+    fcntl = None
+
 T = TypeVar("T")
 _STORE_VERSION = 1
 _HMAC_KEY_BYTES = 32
 _ENVELOPE_KEYS = frozenset({"version", "data", "hmac"})
 _O_NOFOLLOW = int(getattr(os, "O_NOFOLLOW", 0))
+
+
+def _chmod_path(path: Path, mode: int) -> None:
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            os.chmod(path, mode)
+
+
+def _chmod_fd(fd: int, mode: int) -> None:
+    fchmod = getattr(os, "fchmod", None)
+    if os.name == "posix" and callable(fchmod):
+        with contextlib.suppress(OSError):
+            fchmod(fd, mode)
 
 
 class StoreIntegrityError(RuntimeError):
@@ -87,7 +107,7 @@ class CurriculumStore:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if self.state_dir.is_symlink() or not self.state_dir.is_dir():
             raise StoreIntegrityError("State directory must be a regular directory")
-        os.chmod(self.state_dir, 0o700)
+        _chmod_path(self.state_dir, 0o700)
         if self.lock_path.is_symlink():
             raise StoreIntegrityError("Lock path must not be a symlink")
         try:
@@ -95,12 +115,14 @@ class CurriculumStore:
         except OSError as exc:
             raise StoreIntegrityError(f"Unable to open store lock: {exc}") from exc
         try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            _chmod_fd(fd, 0o600)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
     def _atomic_write_bytes(self, target: Path, payload: bytes, prefix: str) -> None:
@@ -110,7 +132,7 @@ class CurriculumStore:
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "wb") as handle:
-                os.fchmod(handle.fileno(), 0o600)
+                _chmod_fd(handle.fileno(), 0o600)
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -124,7 +146,7 @@ class CurriculumStore:
         if self.key_path.is_symlink() or (self.key_path.exists() and not self.key_path.is_file()):
             raise StoreIntegrityError("HMAC key path must be a regular file")
         if self.key_path.exists():
-            os.chmod(self.key_path, 0o600)
+            _chmod_path(self.key_path, 0o600)
             key = self.key_path.read_bytes()
             if len(key) < _HMAC_KEY_BYTES:
                 raise StoreIntegrityError("HMAC key is shorter than 32 bytes")

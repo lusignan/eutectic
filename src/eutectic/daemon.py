@@ -15,26 +15,70 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from importlib import import_module, util
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 MAX_FRAME_BYTES: int = 65536
 HandlerFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 _FAIL_CLOSED: dict[str, Any] = {"decision": "deny", "continue": False, "reason": "eutectic transport fail-closed"}
 _DAEMONS: dict[Path, FramedSuiteDaemon] = {}
+
+
+def _unix_address_family() -> int | None:
+    if os.name != "posix" or not hasattr(socketserver, "UnixStreamServer"):
+        return None
+    af_unix = getattr(socket, "AF_UNIX", None)
+    return af_unix if isinstance(af_unix, int) else None
+
+
+def _supports_unix_daemon() -> bool:
+    return _unix_address_family() is not None
+
+
+class _UnavailableUnixStreamServer(socketserver.TCPServer):
+    """Import-time placeholder when socketserver.UnixStreamServer is unavailable."""
+
+    def __init__(
+        self,
+        server_address: Any,
+        RequestHandlerClass: Any,
+        bind_and_activate: bool = True,
+    ) -> None:
+        raise OSError("AF_UNIX daemon sockets are unavailable on this platform")
+
+
+if TYPE_CHECKING:
+    if sys.platform != "win32":
+        from socketserver import UnixStreamServer as _UnixStreamServerBase
+    else:
+        _UnixStreamServerBase = _UnavailableUnixStreamServer
+else:
+    _UnixStreamServerBase = getattr(socketserver, "UnixStreamServer", _UnavailableUnixStreamServer)
+
+
 def _validate_socket_paths(socket_path: Path, *, require_socket: bool, ensure_dir: bool = False, unlink_if_exists: bool = False) -> None:
-    parent, uid = socket_path.parent, os.getuid()
+    getuid = getattr(os, "getuid", None)
+    if os.name != "posix" or not callable(getuid):
+        raise OSError("AF_UNIX socket paths require POSIX ownership semantics")
+    parent, uid = socket_path.parent, int(getuid())
     if ensure_dir and not os.path.lexists(parent):
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not stat.S_ISDIR((dst := os.lstat(parent)).st_mode) or dst.st_uid != uid or (not ensure_dir and stat.S_IMODE(dst.st_mode) != 0o700):
+    dst = os.lstat(parent)
+    if not stat.S_ISDIR(dst.st_mode) or getattr(dst, "st_uid", None) != uid or (not ensure_dir and stat.S_IMODE(dst.st_mode) != 0o700):
         raise PermissionError(f"insecure socket directory: {parent}")
     if ensure_dir:
         os.chmod(parent, 0o700)
     if require_socket or (unlink_if_exists and os.path.lexists(socket_path)):
-        if not stat.S_ISSOCK((sst := os.lstat(socket_path)).st_mode) or sst.st_uid != uid:
+        sst = os.lstat(socket_path)
+        s_issock = getattr(stat, "S_ISSOCK", None)
+        if not callable(s_issock) or not s_issock(sst.st_mode) or getattr(sst, "st_uid", None) != uid:
             raise PermissionError(f"insecure socket path: {socket_path}")
         if unlink_if_exists:
             socket_path.unlink(missing_ok=True)
+
+
 def compile_shim(dest: Path | None = None) -> Path | None:
+    if not _supports_unix_daemon():
+        return None
     if not (src := Path(__file__).resolve().with_name("eutectic_shim.c")).is_file() or (cc := shutil.which("cc")) is None:
         return None
     out = (dest or (Path.home() / ".local/share/eutectic/bin/eutectic-shim")).expanduser()
@@ -89,16 +133,19 @@ class _FramedHandler(socketserver.BaseRequestHandler):
             self.request.sendall(frame)
         if stop:
             threading.Thread(target=self.server.shutdown, daemon=True).start()
-class FramedSuiteDaemon(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+class FramedSuiteDaemon(socketserver.ThreadingMixIn, _UnixStreamServerBase):
     daemon_threads, allow_reuse_address, request_queue_size = True, True, 128
     _thread: threading.Thread | None = None
     def __init__(self, socket_path: Path, handler: HandlerFn | None = None, *, idle_timeout_s: float = 300.0, request_timeout_s: float = 2.0) -> None:
+        if not _supports_unix_daemon():
+            raise OSError("AF_UNIX daemon sockets are unavailable on this platform")
         self.socket_path, self.handler, self.idle_timeout_s, self.request_timeout_s, self._last_activity, self._lock, self._serving, self._closed = Path(socket_path).expanduser(), handler or _load_default_handler(), max(0.0, float(idle_timeout_s)), max(0.1, float(request_timeout_s)), time.monotonic(), threading.Lock(), False, False
         _validate_socket_paths(self.socket_path, require_socket=False, ensure_dir=True, unlink_if_exists=True)
         super().__init__(str(self.socket_path), _FramedHandler)
     def server_bind(self) -> None:
         super().server_bind()
-        os.chmod(self.socket_path, 0o600)
+        if os.name == "posix":
+            os.chmod(self.socket_path, 0o600)
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         step = min(poll_interval, max(0.02, self.idle_timeout_s / 4.0)) if self.idle_timeout_s > 0 else poll_interval
         self._serving, self._last_activity = True, time.monotonic()
@@ -128,9 +175,12 @@ class FramedSuiteDaemon(socketserver.ThreadingMixIn, socketserver.UnixStreamServ
         with suppress(OSError):
             _validate_socket_paths(self.socket_path, require_socket=True, unlink_if_exists=True)
 def send_framed_request(socket_path: Path, payload: Mapping[str, Any], timeout_s: float = 2.0) -> dict[str, Any]:
+    af_unix = _unix_address_family()
+    if af_unix is None:
+        return dict(_FAIL_CLOSED)
     with suppress(OSError, ValueError, EOFError):
         _validate_socket_paths(path := Path(socket_path).expanduser(), require_socket=True)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        with socket.socket(af_unix, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout_s)
             sock.connect(str(path))
             sock.sendall(encode_frame(json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")))
@@ -140,17 +190,22 @@ def send_framed_request(socket_path: Path, payload: Mapping[str, Any], timeout_s
 def default_socket_path(socket_path: Path | None = None) -> Path:
     return (socket_path or Path(os.environ.get("EUTECTIC_SOCKET_PATH") or (Path.home() / ".local/share/eutectic/run/suite.sock"))).expanduser()
 def is_daemon_running(socket_path: Path | None = None) -> bool:
+    af_unix = _unix_address_family()
+    if af_unix is None:
+        return False
     path = default_socket_path(socket_path)
     if (cur := _DAEMONS.get(path)) is not None and not cur._closed:
         return True
     with suppress(OSError):
         _validate_socket_paths(path, require_socket=True)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        with socket.socket(af_unix, socket.SOCK_STREAM) as probe:
             probe.settimeout(0.5)
             probe.connect(str(path))
         return True
     return False
 def shutdown_daemon(socket_path: Path | None = None) -> bool:
+    if not _supports_unix_daemon():
+        return False
     path = default_socket_path(socket_path)
     if (cur := _DAEMONS.get(path)) is not None and not cur._closed:
         cur.shutdown()
@@ -164,6 +219,8 @@ def shutdown_daemon(socket_path: Path | None = None) -> bool:
         time.sleep(0.02)
     return res.get("status") == "shutting_down" or not is_daemon_running(path)
 def ensure_daemon(socket_path: Path | None = None, handler: HandlerFn | None = None, *, idle_timeout_s: float = 300.0, request_timeout_s: float = 2.0) -> FramedSuiteDaemon | None:
+    if not _supports_unix_daemon():
+        return None
     path = default_socket_path(socket_path)
     if (cur := _DAEMONS.get(path)) is not None and not cur._closed:
         return cur
@@ -174,4 +231,7 @@ def ensure_daemon(socket_path: Path | None = None, handler: HandlerFn | None = N
     daemon._thread.start()
     return daemon
 if __name__ == "__main__":
+    if not _supports_unix_daemon():
+        sys.stderr.write("eutectic.daemon: AF_UNIX sockets are unavailable on this platform\n")
+        sys.exit(1)
     FramedSuiteDaemon(default_socket_path(Path(sys.argv[1]) if len(sys.argv) > 1 else None)).serve_forever()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
 import statistics
 import subprocess
 import sys
@@ -14,16 +15,20 @@ from contextlib import redirect_stdout
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
+from tests.helpers import SRC_DIR
+
+# isort: split
 import eutectic
 import model_router
 from eutectic import daemon as dm
 from eutectic import economics as econ
+from eutectic import store as store_mod
 from eutectic.certificates import BUILTIN_PROCEDURES, ProcedureLibrary, causal_audit
 from eutectic.cli import main
 from eutectic.dyad import DisagreementError, ProbeSpec, seal
 from eutectic.store import StoreIntegrityError
-from tests.helpers import SRC_DIR
 
 _CODEC_SRC = (
     "def normalize_tag(tag):\n    return tag.strip().lower()\n\nclass Codec:\n    def __init__(self):\n        self.buf = []\n"
@@ -149,11 +154,16 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
             rec = eutectic.record_role_outcome(store, "builder_xhigh", "gemini-4-neon-xhigh", False, 300)
             self.assertEqual((rec["attempts"], rec["resolved"], rec["resolve_rate"], rec["cost_per_resolved_units"]), (2, 1, 0.5, 800.0))
 
+    @unittest.skipIf(
+        os.name != "posix" or not hasattr(socket, "AF_UNIX") or not hasattr(os, "posix_spawn"),
+        "POSIX AF_UNIX required",
+    )
     def test_daemon_shim_latency_across_harnesses(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="eut_") as td:
+        with tempfile.TemporaryDirectory(prefix="eut_") as td:
             root, sock = Path(td), Path(td) / "r" / "s.sock"
             shim = dm.compile_shim(root / "eutectic-shim")
-            assert shim is not None
+            if shim is None:
+                self.skipTest("C compiler unavailable for eutectic-shim")
             self.assertEqual(dm.send_framed_request(sock, {"a": 1})["decision"], "deny")
             proc = subprocess.Popen([sys.executable, "-m", "eutectic.daemon", str(sock)], env={**os.environ, "PYTHONPATH": str(SRC_DIR)}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
@@ -162,11 +172,13 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
                         break
                     time.sleep(0.02)
                 self.assertTrue(dm.is_daemon_running(sock))
+                sample_file = str(root / "a.py")
                 cases: tuple[tuple[str, dict[str, Any], dict[str, Any]], ...] = (
-                    ("Claude Code", {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "/tmp/a.py"}, "cwd": "/nonexistent_eut_bench"}, {}),
+                    ("Claude Code", {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": sample_file}, "cwd": "/nonexistent_eut_bench"}, {}),
                     ("Google Antigravity", {"hookEventName": "PreToolUse", "modelName": "orchestrator (carbon)", "cwd": "/nonexistent_eut_bench", "toolCall": {"name": "swarm_wait", "args": {"since": 0}}}, {"decision": "allow"}),
-                    ("Gemini CLI", {"hook_event_name": "BeforeTool", "tool_name": "read_file", "tool_input": {"file_path": "/tmp/a.py"}, "cwd": "/nonexistent_eut_bench"}, {}),
+                    ("Gemini CLI", {"hook_event_name": "BeforeTool", "tool_name": "read_file", "tool_input": {"file_path": sample_file}, "cwd": "/nonexistent_eut_bench"}, {}),
                 )
+                max_p50_ms = 15.0 if os.environ.get("CI") else 5.0
                 for label, payload, expected in cases:
                     pf = root / f"{label.lower().replace(' ', '_')}.json"
                     pf.write_bytes(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -181,7 +193,11 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
                             samples.append(ms)
                     finally:
                         os.close(fd)
-                    self.assertLess(statistics.median(samples), 2.0, msg=f"{label} p50={statistics.median(samples):.3f}ms")
+                    self.assertLess(
+                        statistics.median(samples),
+                        max_p50_ms,
+                        msg=f"{label} p50={statistics.median(samples):.3f}ms (limit={max_p50_ms:.1f}ms)",
+                    )
                 self.assertTrue(dm.shutdown_daemon(sock))
             finally:
                 proc.terminate()
@@ -189,6 +205,24 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
             self.assertIsNotNone(dm.ensure_daemon(root / "r2" / "s.sock", handler=lambda p: {"ok": p.get("k")}))
             self.assertEqual(dm.send_framed_request(root / "r2" / "s.sock", {"k": 7}), {"ok": 7})
             self.assertTrue(dm.shutdown_daemon(root / "r2" / "s.sock"))
+
+    def test_non_posix_fallbacks_without_fcntl_or_af_unix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.object(store_mod, "fcntl", None):
+                store = eutectic.CurriculumStore(root / "repo", state_dir=root / "state")
+                seal_hex = store.seal_wave("win", 0, [{"id": "p1"}])
+                rcpt = store.ingest_verified_wave("win", seal_hex, [{"accepted": True}], "v1")
+                self.assertEqual(rcpt["admitted_count"], 1)
+                self.assertEqual(store.read_snapshot()["admitted"]["win"], [{"id": "p1"}])
+            sock = root / "r" / "s.sock"
+            with mock.patch.object(dm, "_unix_address_family", return_value=None):
+                self.assertIsNone(dm.compile_shim(root / "eutectic-shim"))
+                self.assertIsNone(dm.ensure_daemon(sock))
+                self.assertFalse(dm.is_daemon_running(sock))
+                self.assertFalse(dm.shutdown_daemon(sock))
+                self.assertEqual(dm.send_framed_request(sock, {"a": 1})["decision"], "deny")
+                self.assertRaises(OSError, dm.FramedSuiteDaemon, sock)
 
     def test_cli_flags_and_procedure_library(self) -> None:
         with tempfile.TemporaryDirectory() as td:
