@@ -776,7 +776,8 @@ class TestParetoEfficiencyGuards(RouterTestBase):
         self.assertIn("[worker.context_horizon_exceeded]", res_50["reason"])
         self.assertIn("50 turns", res_50["reason"])
 
-        # [allow-long-worker] in latest @mention prompt overrides; subsequent @mention without it re-arms.
+        # [allow-long-worker] grants a monotonic +25 turn extension that survives follow-up @mentions
+        # omitting the tag, and still denies once the bounded 75-turn extension is exhausted.
         rows_override = [
             *rows_50,
             json.dumps(
@@ -801,12 +802,33 @@ class TestParetoEfficiencyGuards(RouterTestBase):
             {"decision": "allow"},
         )
 
-        rows_rearm = [
+        rows_followup = [
             *rows_override,
             json.dumps({"step_index": 52, "type": "SYSTEM_MESSAGE", "content": "@w-xhigh next task"}),
         ]
-        self.transcript_full_path.write_text("\n".join(rows_rearm) + "\n", encoding="utf-8")
-        res_rearm = decide(
+        self.transcript_full_path.write_text("\n".join(rows_followup) + "\n", encoding="utf-8")
+        self.assertEqual(
+            decide(
+                {
+                    "hookEventName": "PreToolUse",
+                    "modelName": self.models.builder_xhigh,
+                    "conversationId": "w-horizon",
+                    "transcriptPath": str(self.transcript_path),
+                    "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/core.py"}},
+                }
+            ),
+            {"decision": "allow"},
+        )
+
+        rows_exhausted = [
+            *rows_followup,
+            *[
+                json.dumps({"step_index": 53 + i, "type": "PLANNER_RESPONSE", "content": f"step {50 + i}"})
+                for i in range(25)
+            ],
+        ]
+        self.transcript_full_path.write_text("\n".join(rows_exhausted) + "\n", encoding="utf-8")
+        res_exhausted = decide(
             {
                 "hookEventName": "PreToolUse",
                 "modelName": self.models.builder_xhigh,
@@ -815,9 +837,10 @@ class TestParetoEfficiencyGuards(RouterTestBase):
                 "toolCall": {"name": "edit_file", "args": {"Path": "/repo/src/core.py"}},
             }
         )
-        self.assertEqual(res_rearm["decision"], "deny")
-        self.assertTrue(set(res_rearm.keys()).issubset({"decision", "reason", "overwrite"}))
-        self.assertIn("[worker.context_horizon_exceeded]", res_rearm["reason"])
+        self.assertEqual(res_exhausted["decision"], "deny")
+        self.assertTrue(set(res_exhausted.keys()).issubset({"decision", "reason", "overwrite"}))
+        self.assertIn("[worker.context_horizon_exceeded]", res_exhausted["reason"])
+        self.assertIn("75", res_exhausted["reason"])
 
         # 2. Claude Code sidechain worker (sonnet / builder_xhigh) also capped at 50 turns!
         sub_dir = self.tmp_dir / "proj" / "subagents"

@@ -1548,7 +1548,7 @@ class TestV030Mechanisms(RouterTestBase):
         self.assertNotIn("\u2014", report)
 
     def test_v030_public_exports_hooks_matcher_and_version_parity(self) -> None:
-        self.assertEqual(__version__, "0.4.1")
+        self.assertEqual(__version__, "0.4.2")
         hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
         matcher = hooks_cfg["eutectic"]["PreToolUse"][0]["matcher"]
         self.assertIn("manage_task", matcher)
@@ -2571,7 +2571,8 @@ class TestV030Mechanisms(RouterTestBase):
                     )
                 )
 
-                # Subsequent wrapped wakeup mentioning [allow-long-worker] ONLY in body prose re-locks horizon
+                # Subsequent wrapped wakeup mentioning [allow-long-worker] ONLY in body prose
+                # preserves the prior header grant monotonically without stacking, and cannot unlock on its own.
                 wakeup_prose_only = json.dumps(
                     {
                         "step_index": cap + 3,
@@ -2585,6 +2586,13 @@ class TestV030Mechanisms(RouterTestBase):
                 tr.write_text(
                     "\n".join([*rows_at, wakeup_allow, wakeup_prose_only]) + "\n", encoding="utf-8"
                 )
+                self.assertIsNone(
+                    check_worker_context_horizon(
+                        {"Path": "/repo/src/core.py"}, "", str(tr), tool_name="read_file"
+                    )
+                )
+                # Body-prose mention alone (without wakeup_allow) MUST NOT unlock the horizon.
+                tr.write_text("\n".join([*rows_at, wakeup_prose_only]) + "\n", encoding="utf-8")
                 horiz_relock = check_worker_context_horizon(
                     {"Path": "/repo/src/core.py"}, "", str(tr), tool_name="read_file"
                 )

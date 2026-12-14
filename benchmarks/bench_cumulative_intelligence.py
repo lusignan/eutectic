@@ -385,9 +385,16 @@ def _prepare_suite_workspace(
     return ws, tr_path, clean_env
 
 
-def _spawn_c_shim(shim: Path, sock: Path, payload_fd: int) -> tuple[float, dict[str, Any]]:
+def _spawn_c_shim(
+    shim: Path,
+    sock: Path,
+    payload_fd: int,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[float, dict[str, Any]]:
     """Spawn compiled C-shim via posix_spawn (or subprocess fallback) and return (ms, json)."""
     os.lseek(payload_fd, 0, os.SEEK_SET)
+    eff_env = dict(os.environ if env is None else env)
     posix_spawn_fn = getattr(os, "posix_spawn", None)
     if callable(posix_spawn_fn) and hasattr(os, "POSIX_SPAWN_DUP2"):
         r_fd, w_fd = os.pipe()
@@ -398,7 +405,7 @@ def _spawn_c_shim(shim: Path, sock: Path, payload_fd: int) -> tuple[float, dict[
             (os.POSIX_SPAWN_CLOSE, r_fd),
             (os.POSIX_SPAWN_CLOSE, w_fd),
         ]
-        pid = int(posix_spawn_fn(str(shim), [str(shim), str(sock)], os.environ, file_actions=file_actions))
+        pid = int(posix_spawn_fn(str(shim), [str(shim), str(sock)], eff_env, file_actions=file_actions))
         os.close(w_fd)
         chunks: list[bytes] = []
         try:
@@ -417,6 +424,7 @@ def _spawn_c_shim(shim: Path, sock: Path, payload_fd: int) -> tuple[float, dict[
     proc = subprocess.run(
         [str(shim), str(sock)],
         input=raw_bytes,
+        env=eff_env,
         capture_output=True,
         check=True,
     )
@@ -628,7 +636,12 @@ def benchmark_daemon_transport(
                 pf_closed.write_bytes(cold_payload_json.encode("utf-8"))
                 fd_closed = os.open(pf_closed, os.O_RDONLY)
                 try:
-                    _, fc_shim_resp = _spawn_c_shim(shim_path, sock_path, fd_closed)
+                    _, fc_shim_resp = _spawn_c_shim(
+                        shim_path,
+                        sock_path,
+                        fd_closed,
+                        env={**os.environ, "EUTECTIC_TRANSPORT_FAIL_CLOSED": "1"},
+                    )
                 finally:
                     os.close(fd_closed)
                 fc_py_resp = send_framed_request(sock_path, harness_cases[0][2], timeout_s=0.5)

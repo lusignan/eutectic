@@ -22,6 +22,7 @@ from .alloy import (
 )
 from .config import RouterConfig, load_config
 from .guards import (
+    _SWARM_ASSIGNMENT_SEQ_RE,
     _VERIFY_CMD_RE,
     _VERIFY_FAIL_RE,
     _WORKER_HEADER_SCAN_BYTES,
@@ -36,6 +37,7 @@ from .guards import (
     _evaluate_worker_horizon_limits,
     _expand_truncated_tool_output,
     _extract_cmd_from_args,
+    _extract_coordinator_board_grant_sources,
     _extract_genuine_human_message_text,
     _extract_header_role_tags,
     _extract_message_header_tags,
@@ -94,6 +96,7 @@ from .text import (
     TEST_LOCK_TAGS,
     WORKER_EDIT_OVERRIDE_FLAGS,
     extract_turn_flags,
+    strip_code_spans,
 )
 
 _SKIP_DIRS: frozenset[str] = frozenset({".git", "__pycache__", "node_modules"})
@@ -808,6 +811,9 @@ def _replay_single_file(
     worker_allow_long_grant_turns = 0
     worker_allow_long_grant_bytes = 0
     worker_allow_long_grant_ctx_delta = 0
+    worker_allow_long_grants: list[tuple[int, int, int]] = []
+    worker_grant_sources: set[str] = set()
+    worker_seen_coord_seqs: set[int] = set()
     is_side_question_turn = False
     pending_system_side_question = False
 
@@ -840,18 +846,101 @@ def _replay_single_file(
             saw_turn_stop_since_human = True
             last_stop_msg_id = row_mid
 
-    def _set_worker_allow_long(granted: bool) -> None:
+    def _reset_worker_allow_long() -> None:
         nonlocal worker_allow_long, worker_allow_long_grant_turns
         nonlocal worker_allow_long_grant_bytes, worker_allow_long_grant_ctx_delta
-        worker_allow_long = granted
-        if granted:
-            worker_allow_long_grant_turns = worker_turns
-            worker_allow_long_grant_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
-            worker_allow_long_grant_ctx_delta = (
-                max(0, worker_latest_context_tokens - worker_turn1_context_tokens)
-                if (worker_latest_context_tokens > 0 and worker_turn1_context_tokens > 0)
-                else 0
-            )
+        worker_allow_long = False
+        worker_allow_long_grant_turns = 0
+        worker_allow_long_grant_bytes = 0
+        worker_allow_long_grant_ctx_delta = 0
+        worker_allow_long_grants.clear()
+        worker_grant_sources.clear()
+        worker_seen_coord_seqs.clear()
+
+    def _record_replay_assignment_seqs(raw_txt: str) -> None:
+        if not raw_txt:
+            return
+        for m_asg in _SWARM_ASSIGNMENT_SEQ_RE.finditer(strip_code_spans(raw_txt)):
+            aseq = _parse_positive_seq(m_asg.group(1))
+            if aseq is not None:
+                worker_seen_coord_seqs.add(aseq)
+                worker_grant_sources.add(f"board_seq:{aseq}")
+
+    def _grant_worker_allow_long(source_key: str) -> None:
+        nonlocal worker_allow_long, worker_allow_long_grant_turns
+        nonlocal worker_allow_long_grant_bytes, worker_allow_long_grant_ctx_delta
+        if source_key in worker_grant_sources:
+            return
+        worker_grant_sources.add(source_key)
+        worker_allow_long = True
+        cur_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
+        cur_delta = (
+            max(0, worker_latest_context_tokens - worker_turn1_context_tokens)
+            if (worker_latest_context_tokens > 0 and worker_turn1_context_tokens > 0)
+            else 0
+        )
+        worker_allow_long_grant_turns = worker_turns
+        worker_allow_long_grant_bytes = cur_bytes
+        worker_allow_long_grant_ctx_delta = cur_delta
+        worker_allow_long_grants.append((worker_turns, cur_bytes, cur_delta))
+
+    def _seed_worker_allow_long_from_header() -> None:
+        if header_flags & LONG_WORKER_OVERRIDE_FLAGS:
+            _grant_worker_allow_long("initial_header")
+            _record_replay_assignment_seqs(head_text)
+
+    def _replay_msg_grant_source(
+        row_obj: dict[str, Any], row_num: int, raw_txt: str, *, is_initial: bool
+    ) -> str:
+        if is_initial:
+            _record_replay_assignment_seqs(raw_txt)
+            return "initial_header"
+        m_asg = _SWARM_ASSIGNMENT_SEQ_RE.search(strip_code_spans(raw_txt))
+        if m_asg is not None:
+            aseq = _parse_positive_seq(m_asg.group(1))
+            if aseq is not None:
+                worker_seen_coord_seqs.add(aseq)
+                return f"board_seq:{aseq}"
+        step_val = row_obj.get("step_index")
+        if isinstance(step_val, int) and not isinstance(step_val, bool):
+            return f"step:{step_val}"
+        return f"row:{row_num}"
+
+    def _effective_replay_allow_long(
+        role_max_turns: int, conf: RouterConfig
+    ) -> tuple[int | None, int | None, int | None]:
+        if not worker_allow_long or not worker_allow_long_grants:
+            return None, None, None
+        th = conf.thresholds
+        inc_turns = max(0, th.allow_long_worker_turn_increment)
+        inc_bytes = max(0, th.allow_long_worker_byte_increment)
+        inc_ctx = max(0, th.allow_long_worker_context_token_increment)
+        soft_ctx_delta = int(getattr(th, "max_worker_context_delta_tokens", 180_000))
+        raw_hard_ctx_delta = int(getattr(th, "hard_max_worker_context_delta_tokens", 300_000))
+        hard_turns = max(role_max_turns, th.hard_max_worker_turns) if th.hard_max_worker_turns > 0 else 0
+        hard_bytes = (
+            max(th.max_worker_transcript_bytes, th.hard_max_worker_transcript_bytes)
+            if th.hard_max_worker_transcript_bytes > 0
+            else 0
+        )
+        hard_ctx_delta = max(soft_ctx_delta, raw_hard_ctx_delta) if raw_hard_ctx_delta > 0 else 0
+        eff_t = role_max_turns
+        eff_b = th.max_worker_transcript_bytes
+        eff_d = soft_ctx_delta
+        for gt, gb, gd in worker_allow_long_grants:
+            if role_max_turns > 0 and inc_turns > 0:
+                eff_t = max(eff_t, gt) + inc_turns
+                if hard_turns > 0:
+                    eff_t = min(hard_turns, eff_t)
+            if th.max_worker_transcript_bytes > 0 and inc_bytes > 0:
+                eff_b = max(eff_b, gb) + inc_bytes
+                if hard_bytes > 0:
+                    eff_b = min(hard_bytes, eff_b)
+            if soft_ctx_delta > 0 and inc_ctx > 0:
+                eff_d = max(eff_d, gd) + inc_ctx
+                if hard_ctx_delta > 0:
+                    eff_d = min(hard_ctx_delta, eff_d)
+        return eff_t, eff_b, eff_d
     consecutive_failures = 0
     pending_claude_verify_ids: set[str] = set()
     pending_agy_calls: deque[tuple[str, bool]] = deque()
@@ -870,6 +959,15 @@ def _replay_single_file(
             return
         if _is_read_board_tool(tname):
             board_cursor.apply_read_board_result(call_args, res_text)
+            if is_worker:
+                for src_key in _extract_coordinator_board_grant_sources(
+                    res_text,
+                    LONG_WORKER_OVERRIDE_FLAGS,
+                    worker_seen_coord_seqs,
+                    worker_name=_extract_worker_name_from_header(head_text),
+                    fallback_prefix=f"replay_board:{acc.total_steps}",
+                ):
+                    _grant_worker_allow_long(src_key)
         elif _is_post_message_tool(tname):
             board_cursor.apply_own_post_seq(
                 _extract_own_board_seq(tname, res_text),
@@ -963,6 +1061,7 @@ def _replay_single_file(
         cmd = _extract_cmd_from_args(op_args)
         role_max_turns = _infer_worker_role_max_turns(head_text, conf)
         worker_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
+        eff_t, eff_b, eff_d = _effective_replay_allow_long(role_max_turns, conf)
         horizon_hit = (
             _evaluate_worker_horizon_limits(
                 turn_count=worker_turns,
@@ -974,6 +1073,9 @@ def _replay_single_file(
                 allow_long_grant_turns=worker_allow_long_grant_turns,
                 allow_long_grant_bytes=worker_allow_long_grant_bytes,
                 allow_long_grant_context_delta_tokens=worker_allow_long_grant_ctx_delta,
+                allow_long_effective_turns=eff_t,
+                allow_long_effective_bytes=eff_b,
+                allow_long_effective_context_delta_tokens=eff_d,
                 cfg=conf,
             )
             if (not is_handoff_git_command(cmd) and role_max_turns > 0)
@@ -1039,6 +1141,7 @@ def _replay_single_file(
                     return
                 role_max_turns = _infer_worker_role_max_turns(head_text, conf)
                 worker_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
+                eff_t, eff_b, eff_d = _effective_replay_allow_long(role_max_turns, conf)
                 horizon_hit = (
                     _evaluate_worker_horizon_limits(
                         turn_count=worker_turns,
@@ -1050,6 +1153,9 @@ def _replay_single_file(
                         allow_long_grant_turns=worker_allow_long_grant_turns,
                         allow_long_grant_bytes=worker_allow_long_grant_bytes,
                         allow_long_grant_context_delta_tokens=worker_allow_long_grant_ctx_delta,
+                        allow_long_effective_turns=eff_t,
+                        allow_long_effective_bytes=eff_b,
+                        allow_long_effective_context_delta_tokens=eff_d,
                         cfg=conf,
                     )
                     if role_max_turns > 0
@@ -1165,6 +1271,7 @@ def _replay_single_file(
         if is_worker_flag:
             role_max_turns = _infer_worker_role_max_turns(head_text, conf)
             worker_bytes = max(0, transcript_bytes_so_far - worker_fork_byte_offset)
+            eff_t, eff_b, eff_d = _effective_replay_allow_long(role_max_turns, conf)
             horizon_hit = (
                 _evaluate_worker_horizon_limits(
                     turn_count=worker_turns,
@@ -1176,6 +1283,9 @@ def _replay_single_file(
                     allow_long_grant_turns=worker_allow_long_grant_turns,
                     allow_long_grant_bytes=worker_allow_long_grant_bytes,
                     allow_long_grant_context_delta_tokens=worker_allow_long_grant_ctx_delta,
+                    allow_long_effective_turns=eff_t,
+                    allow_long_effective_bytes=eff_b,
+                    allow_long_effective_context_delta_tokens=eff_d,
                     cfg=conf,
                 )
                 if role_max_turns > 0
@@ -1335,6 +1445,8 @@ def _replay_single_file(
             is_worker = _detect_head_is_worker(head_bytes, path)
             header_flags, _ = _extract_header_role_tags(head_text)
             readonly_worker_role = _is_readonly_worker_header(head_text)
+            if is_worker:
+                _seed_worker_allow_long_from_header()
             fh.seek(0)
             acc.files_scanned += 1
 
@@ -1358,13 +1470,14 @@ def _replay_single_file(
                     worker_turns = 0
                     worker_turn1_context_tokens = 0
                     worker_latest_context_tokens = 0
-                    _set_worker_allow_long(False)
+                    _reset_worker_allow_long()
                     board_cursor = _BoardCursorState()
                     pending_board_calls.clear()
                     cc_board_tool_calls.clear()
                     head_text = line[:_WORKER_HEADER_SCAN_BYTES]
                     header_flags, _ = _extract_header_role_tags(head_text)
                     readonly_worker_role = _is_readonly_worker_header(head_text)
+                    _seed_worker_allow_long_from_header()
 
                 raw_ts = obj.get("created_at") or obj.get("timestamp")
                 if isinstance(raw_ts, str) and raw_ts.strip():
@@ -1391,13 +1504,14 @@ def _replay_single_file(
                         worker_turns = 0
                         worker_turn1_context_tokens = 0
                         worker_latest_context_tokens = 0
-                        _set_worker_allow_long(False)
+                        _reset_worker_allow_long()
                         board_cursor = _BoardCursorState()
                         pending_board_calls.clear()
                         cc_board_tool_calls.clear()
                         head_text = line[:_WORKER_HEADER_SCAN_BYTES]
                         header_flags, _ = _extract_header_role_tags(head_text)
                         readonly_worker_role = _is_readonly_worker_header(head_text)
+                        _seed_worker_allow_long_from_header()
                     if isinstance(content, str):
                         _record_human_turn_message(
                             content,
@@ -1410,9 +1524,13 @@ def _replay_single_file(
                         _reset_turn_edits()
                         _reset_task_polls()
                         board_cursor.ingest_notice_text(content, is_worker_assignment=is_worker)
-                        if "@" in content or worker_turns == 0:
-                            _set_worker_allow_long(
-                                bool(_extract_message_header_tags(content) & LONG_WORKER_OVERRIDE_FLAGS)
+                        if is_worker and (
+                            _extract_message_header_tags(content) & LONG_WORKER_OVERRIDE_FLAGS
+                        ):
+                            _grant_worker_allow_long(
+                                _replay_msg_grant_source(
+                                    obj, acc.total_steps, content, is_initial=(worker_turns == 0)
+                                )
                             )
                         if "@" in content:
                             consecutive_failures = 0
@@ -1483,11 +1601,12 @@ def _replay_single_file(
                             board_cursor.ingest_notice_text(
                                 joined_prompt, is_worker_assignment=is_worker
                             )
-                            if "@" in joined_prompt or worker_turns == 0:
-                                _set_worker_allow_long(
-                                    bool(
-                                        _extract_message_header_tags(joined_prompt)
-                                        & LONG_WORKER_OVERRIDE_FLAGS
+                            if is_worker and (
+                                _extract_message_header_tags(joined_prompt) & LONG_WORKER_OVERRIDE_FLAGS
+                            ):
+                                _grant_worker_allow_long(
+                                    _replay_msg_grant_source(
+                                        obj, acc.total_steps, joined_prompt, is_initial=(worker_turns == 0)
                                     )
                                 )
                     else:
@@ -1682,11 +1801,10 @@ def _replay_single_file(
                     _observe_assistant_row_for_turn_window(obj, msg)
                     continue
 
-                # Antigravity CHECKPOINT clears sticky [allow-long-worker]
+                # Antigravity CHECKPOINT resets prompt-context baseline while preserving monotonic grants.
                 if row_type_upper == "CHECKPOINT":
                     worker_turn1_context_tokens = 0
                     worker_latest_context_tokens = 0
-                    _set_worker_allow_long(False)
                     continue
 
                 # Antigravity USER_INPUT
@@ -1709,8 +1827,12 @@ def _replay_single_file(
                         worker_name=_extract_worker_name_from_header(head_text),
                         worker_conv_id=worker_conv_id,
                     )
-                    if sys_override is not None:
-                        _set_worker_allow_long(sys_override)
+                    if is_worker and sys_override is True:
+                        _grant_worker_allow_long(
+                            _replay_msg_grant_source(
+                                obj, acc.total_steps, txt, is_initial=(worker_turns == 0)
+                            )
+                        )
                     if "@" in txt:
                         consecutive_failures = 0
                         pending_agy_calls.clear()
@@ -1747,7 +1869,7 @@ def _replay_single_file(
                         worker_turns = 0
                         worker_turn1_context_tokens = 0
                         worker_latest_context_tokens = 0
-                        _set_worker_allow_long(False)
+                        _reset_worker_allow_long()
                         consecutive_failures = 0
                         pending_agy_calls.clear()
                         pending_claude_verify_ids.clear()
@@ -1757,6 +1879,7 @@ def _replay_single_file(
                         head_text = line[:_WORKER_HEADER_SCAN_BYTES]
                         header_flags, _ = _extract_header_role_tags(head_text)
                         readonly_worker_role = _is_readonly_worker_header(head_text)
+                        _seed_worker_allow_long_from_header()
                     board_cursor.ingest_notice_text(txt, is_worker_assignment=is_worker)
                     qstate.ingest_system_quota_error(
                         obj,
@@ -1773,8 +1896,12 @@ def _replay_single_file(
                         worker_name=_extract_worker_name_from_header(head_text),
                         worker_conv_id=worker_conv_id,
                     )
-                    if sys_override is not None:
-                        _set_worker_allow_long(sys_override)
+                    if is_worker and sys_override is True:
+                        _grant_worker_allow_long(
+                            _replay_msg_grant_source(
+                                obj, acc.total_steps, txt, is_initial=(worker_turns == 0)
+                            )
+                        )
                     if "@" in txt:
                         consecutive_failures = 0
                         pending_agy_calls.clear()

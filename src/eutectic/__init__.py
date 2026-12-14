@@ -175,7 +175,7 @@ if TYPE_CHECKING:
 
     ProcedureLibrary: Any
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 _AUDIT_PACKET_EXPORTS: frozenset[str] = frozenset({
     "AuditPacket",

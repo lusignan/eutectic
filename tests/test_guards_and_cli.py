@@ -1,12 +1,17 @@
 """Tests for PreToolUse guards, CLI (--explain / --refresh-quota), hook subprocess, schemas, and hygiene."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -17,10 +22,12 @@ from tests.helpers import HOOK_PATH, REPO_ROOT, RouterTestBase, iso_utc, swarm_p
 # isort: split
 from eutectic import (
     DOC_EXTENSIONS,
+    FramedSuiteDaemon,
     RouterConfig,
     __version__,
     check_worker_context_horizon,
     check_worker_readonly_pola,
+    compile_shim,
     decide,
     load_config,
     main,
@@ -29,6 +36,7 @@ from eutectic import (
     turn_edits_state_path,
     worker_roster_state_path,
 )
+from eutectic import daemon as daemon_mod
 from eutectic.guards import is_swarm_or_kernel_transcript
 
 
@@ -501,7 +509,7 @@ class TestGuardsAndCli(RouterTestBase):
                     self.assertEqual(res, {"decision": "allow"})
 
     def test_cross_platform_state_paths_respect_plugin_data_and_env_overrides(self) -> None:
-        self.assertEqual(__version__, "0.4.1")
+        self.assertEqual(__version__, "0.4.2")
         plugin_dir = self.tmp_dir / "plugin_data"
         with mock.patch.dict(
             os.environ,
@@ -1398,6 +1406,249 @@ class TestGuardsAndCli(RouterTestBase):
         self.assertEqual(deny_git_cmd["decision"], "deny")
         self.assertIn("git status/diff/log/add/commit", deny_git_cmd["reason"])
         self.assertIn("commit any verified branch changes", deny_git_cmd["reason"])
+
+    @unittest.skipIf(os.name != "posix" or not hasattr(socket, "AF_UNIX"), "POSIX AF_UNIX required")
+    def test_v042_compiled_shim_large_frames_fallback_failopen_security_sidecar_and_sigterm(self) -> None:
+        """Real compiled eutectic-shim verifies >100KiB..16MiB frames, fallback spill, fail-open/closed, security & SIGTERM."""
+        with tempfile.TemporaryDirectory(prefix="eut42_") as td:
+            root = Path(td)
+            shim_dest = root / "bin" / "eutectic-shim"
+            shim = compile_shim(shim_dest)
+            if shim is None:
+                self.skipTest("C compiler unavailable for eutectic-shim")
+
+            # 1. .sha256 sidecar cache hit and automatic recompile on hash mismatch.
+            sidecar = shim.with_name(f"{shim.name}.sha256")
+            self.assertTrue(sidecar.is_file())
+            src_hash = hashlib.sha256(
+                (REPO_ROOT / "src" / "eutectic" / "eutectic_shim.c").read_bytes()
+            ).hexdigest()
+            self.assertEqual(sidecar.read_text(encoding="utf-8").strip(), src_hash)
+            real_bytes = shim.read_bytes()
+            shim.write_bytes(b"#!/bin/sh\necho stub\n")
+            os.chmod(shim, 0o700)
+            self.assertEqual(compile_shim(shim_dest), shim)
+            self.assertEqual(shim.read_bytes(), b"#!/bin/sh\necho stub\n")  # sidecar matched -> skipped
+            sidecar.write_text("0" * 64 + "\n", encoding="utf-8")
+            self.assertEqual(compile_shim(shim_dest), shim)
+            self.assertEqual(sidecar.read_text(encoding="utf-8").strip(), src_hash)
+            self.assertNotEqual(shim.read_bytes(), b"#!/bin/sh\necho stub\n")
+            self.assertGreater(len(real_bytes), 1000)
+
+            # 2. Large frame round-trips (> 100 KiB and 2 MiB) + 16 MiB MAX_FRAME_BYTES boundary.
+            self.assertEqual(daemon_mod.MAX_FRAME_BYTES, 16 * 1024 * 1024)
+            self.assertEqual(len(daemon_mod.encode_frame(b"x" * daemon_mod.MAX_FRAME_BYTES)), 4 + daemon_mod.MAX_FRAME_BYTES)
+            with self.assertRaises(ValueError):
+                daemon_mod.encode_frame(b"x" * (daemon_mod.MAX_FRAME_BYTES + 1))
+
+            sock_dir = root / "r"
+            sock_path = sock_dir / "s.sock"
+            daemon = daemon_mod.ensure_daemon(
+                sock_path,
+                handler=lambda p: {
+                    "decision": "allow",
+                    "echo_len": len(str(p.get("blob") or "")),
+                    "sha256": hashlib.sha256(str(p.get("blob") or "").encode("utf-8")).hexdigest(),
+                },
+                idle_timeout_s=30.0,
+            )
+            self.assertIsNotNone(daemon)
+            try:
+                for blob_len in (160_000, 2_200_000):
+                    blob = ("A" * 997 + "\n") * (blob_len // 998) + "Z" * (blob_len % 998)
+                    payload = json.dumps({"blob": blob}, separators=(",", ":")).encode("utf-8")
+                    self.assertGreater(len(payload), 100_000)
+                    proc = subprocess.run(
+                        [str(shim), str(sock_path)],
+                        input=payload,
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", errors="ignore"))
+                    resp = json.loads(proc.stdout.decode("utf-8"))
+                    self.assertEqual(resp["decision"], "allow")
+                    self.assertEqual(resp["echo_len"], len(blob))
+                    self.assertEqual(resp["sha256"], hashlib.sha256(blob.encode("utf-8")).hexdigest())
+            finally:
+                daemon_mod.shutdown_daemon(sock_path)
+
+            # 3. Prepare ENOENT missing socket & ECONNREFUSED stale socket for fallback / fail-open / fail-closed tests.
+            missing_sock = root / "missing" / "s.sock"
+            stale_dir = root / "stale"
+            stale_dir.mkdir(mode=0o700)
+            os.chmod(stale_dir, 0o700)
+            stale_sock = stale_dir / "s.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(stale_sock))
+            listener.listen(1)
+            listener.close()  # Leaves stale socket file -> connect() returns ECONNREFUSED.
+
+            fb_script = root / "fb.py"
+            fb_script.write_text(
+                "import hashlib, json, sys\n"
+                "data = sys.stdin.buffer.read()\n"
+                "obj = json.loads(data.decode('utf-8'))\n"
+                "print(json.dumps({'via': 'fallback', 'bytes': len(data), "
+                "'blob_len': len(obj.get('blob', '')), "
+                "'sha256': hashlib.sha256(data).hexdigest()}))\n",
+                encoding="utf-8",
+            )
+            big_payload = json.dumps({"blob": "B" * 140_000}, separators=(",", ":")).encode("utf-8")
+            big_sha = hashlib.sha256(big_payload).hexdigest()
+
+            # 3a. `-- <fallback>` mkstemp stdin spill & execvp on ENOENT and ECONNREFUSED.
+            for label, target_sock in (("ENOENT", missing_sock), ("ECONNREFUSED", stale_sock)):
+                proc = subprocess.run(
+                    [str(shim), str(target_sock), "--", sys.executable, str(fb_script)],
+                    input=big_payload,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"{label}: {proc.stderr!r}")
+                fb_out = json.loads(proc.stdout.decode("utf-8"))
+                self.assertEqual(fb_out["via"], "fallback", msg=label)
+                self.assertEqual(fb_out["bytes"], len(big_payload), msg=label)
+                self.assertEqual(fb_out["blob_len"], 140_000, msg=label)
+                self.assertEqual(fb_out["sha256"], big_sha, msg=label)
+
+            # 3b. EUTECTIC_FALLBACK_CMD env fallback on ECONNREFUSED.
+            env_fb = {
+                **os.environ,
+                "EUTECTIC_FALLBACK_CMD": f'"{sys.executable}" "{fb_script}"',
+            }
+            proc_env_fb = subprocess.run(
+                [str(shim), str(stale_sock)],
+                input=big_payload,
+                env=env_fb,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc_env_fb.returncode, 0)
+            self.assertEqual(json.loads(proc_env_fb.stdout.decode("utf-8"))["sha256"], big_sha)
+
+            # 3c. Default fail-open ({} + stderr warning) without fallback on ENOENT & ECONNREFUSED.
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("EUTECTIC_FALLBACK_CMD", "EUTECTIC_TRANSPORT_FAIL_CLOSED")
+            }
+            for label, target_sock in (("ENOENT", missing_sock), ("ECONNREFUSED", stale_sock)):
+                proc_open = subprocess.run(
+                    [str(shim), str(target_sock)],
+                    input=b'{"ping":1}',
+                    env=clean_env,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc_open.returncode, 0, msg=label)
+                self.assertEqual(json.loads(proc_open.stdout.decode("utf-8")), {}, msg=label)
+                self.assertIn(
+                    "eutectic-shim: transport fallback open",
+                    proc_open.stderr.decode("utf-8", errors="ignore"),
+                    msg=label,
+                )
+
+            # 3d. EUTECTIC_TRANSPORT_FAIL_CLOSED=1 returns tagged deny on ENOENT & ECONNREFUSED.
+            fc_env = {**clean_env, "EUTECTIC_TRANSPORT_FAIL_CLOSED": "1"}
+            for label, target_sock in (("ENOENT", missing_sock), ("ECONNREFUSED", stale_sock)):
+                proc_fc = subprocess.run(
+                    [str(shim), str(target_sock)],
+                    input=b'{"ping":1}',
+                    env=fc_env,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc_fc.returncode, 0, msg=label)
+                fc_json = json.loads(proc_fc.stdout.decode("utf-8"))
+                self.assertEqual(fc_json["decision"], "deny", msg=label)
+                self.assertIs(fc_json["continue"], False, msg=label)
+                self.assertEqual(fc_json["reason"], "eutectic transport fail-closed", msg=label)
+
+            # 4. Security validation fail-closed (!S_ISSOCK & insecure dir mode 0o755) EVEN WITH -- <fallback>!
+            sec_dir = root / "sec"
+            sec_dir.mkdir(mode=0o700)
+            os.chmod(sec_dir, 0o700)
+            reg_file = sec_dir / "not_a_sock.sock"
+            reg_file.write_text("regular file", encoding="utf-8")
+
+            bad_perm_dir = root / "badperm"
+            bad_perm_dir.mkdir(mode=0o755)
+            os.chmod(bad_perm_dir, 0o755)
+            bad_perm_sock = bad_perm_dir / "s.sock"
+
+            for label, bad_target in (("non_socket", reg_file), ("insecure_dir", bad_perm_sock)):
+                proc_sec = subprocess.run(
+                    [str(shim), str(bad_target), "--", sys.executable, str(fb_script)],
+                    input=b'{"ping":1}',
+                    env=clean_env,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc_sec.returncode, 0, msg=label)
+                sec_json = json.loads(proc_sec.stdout.decode("utf-8"))
+                self.assertEqual(sec_json["decision"], "deny", msg=label)
+                self.assertIs(sec_json["continue"], False, msg=label)
+                self.assertIn("socket_security_validation_failed", sec_json["reason"], msg=label)
+
+            # 5. Daemon st_ino unlink on idle timeout, replacement-inode preservation, and SIGTERM subprocess.
+            idle_sock = root / "idle" / "s.sock"
+            idle_daemon = daemon_mod.ensure_daemon(
+                idle_sock, handler=lambda _: {"ok": True}, idle_timeout_s=0.15
+            )
+            self.assertIsNotNone(idle_daemon)
+            assert idle_daemon is not None
+            self.assertTrue(idle_sock.exists())
+            for _ in range(100):
+                if not idle_sock.exists() and idle_daemon._closed:
+                    break
+                time.sleep(0.03)
+            self.assertTrue(idle_daemon._closed)
+            self.assertFalse(idle_sock.exists())
+
+            # st_ino preservation: replacing socket path with a newer socket prevents old daemon from unlinking it.
+            ino_sock = root / "ino" / "s.sock"
+            d1 = FramedSuiteDaemon(ino_sock, handler=lambda _: {"d": 1}, idle_timeout_s=30.0)
+            old_ino = os.lstat(ino_sock).st_ino
+            ino_sock.unlink()
+            d2 = FramedSuiteDaemon(ino_sock, handler=lambda _: {"d": 2}, idle_timeout_s=30.0)
+            try:
+                self.assertNotEqual(os.lstat(ino_sock).st_ino, old_ino)
+                d1.server_close()
+                self.assertTrue(ino_sock.exists())
+            finally:
+                d2.server_close()
+            self.assertFalse(ino_sock.exists())
+
+            # SIGTERM on real `python -m eutectic.daemon` subprocess unlinks socket cleanly.
+            sig_sock = root / "sig" / "s.sock"
+            sub_env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+            proc_d = subprocess.Popen(
+                [sys.executable, "-m", "eutectic.daemon", str(sig_sock)],
+                env=sub_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                for _ in range(150):
+                    if daemon_mod.is_daemon_running(sig_sock):
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(daemon_mod.is_daemon_running(sig_sock))
+                proc_d.send_signal(signal.SIGTERM)
+                rc = proc_d.wait(timeout=10)
+                self.assertEqual(rc, 0)
+                self.assertFalse(sig_sock.exists())
+            finally:
+                if proc_d.poll() is None:
+                    proc_d.kill()
+                    proc_d.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -136,7 +136,7 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
             self.assertRaises(DisagreementError, res.settle, "c1", {"treated": [6.0, 8.0], "control": [1.0, 2.0]})
 
     def test_obligations_topology_exports_and_role_outcome(self) -> None:
-        self.assertEqual((eutectic.__version__, model_router.__version__), ("0.4.1", "0.4.1"))
+        self.assertEqual((eutectic.__version__, model_router.__version__), ("0.4.2", "0.4.2"))
         self.assertEqual(model_router.__all__, eutectic.__all__)
         for sym in ("CurriculumStore", "LifecycleLedger", "ContextCompiler", "StructuralObligationMemory", "DisagreementResolver", "ProcedureLibrary", "detect_structural_obligations", "evaluate_elastic_topology", "record_role_outcome", "FramedSuiteDaemon", "compile_shim", "ensure_daemon", "TRANSIENT_429_POOLS", "active_429_pools", "is_pool_in_429_cooldown", "model_pool_for"):
             self.assertIs(getattr(eutectic, sym), getattr(model_router, sym), msg=sym)
@@ -178,7 +178,8 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
                     ("Google Antigravity", {"hookEventName": "PreToolUse", "modelName": "orchestrator (carbon)", "cwd": "/nonexistent_eut_bench", "toolCall": {"name": "swarm_wait", "args": {"since": 0}}}, {"decision": "allow"}),
                     ("Gemini CLI", {"hook_event_name": "BeforeTool", "tool_name": "read_file", "tool_input": {"file_path": sample_file}, "cwd": "/nonexistent_eut_bench"}, {}),
                 )
-                max_p50_ms = 15.0 if os.environ.get("CI") else 5.0
+                load_1m = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
+                max_p50_ms = 15.0 if (os.environ.get("CI") or load_1m >= 4.0) else 5.0
                 for label, payload, expected in cases:
                     pf = root / f"{label.lower().replace(' ', '_')}.json"
                     pf.write_bytes(json.dumps(payload, separators=(",", ":")).encode("utf-8"))

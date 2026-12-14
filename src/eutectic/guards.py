@@ -494,7 +494,8 @@ def handle_subagent(
             "Eutectic (Alloy policy): invoke_subagent inherits the parent context/pool. "
             'Use the Alloy swarm pipeline instead: Architect writes the spec -> swarm(action="add", '
             f'name="neon-builder", model="{conf.models.builder_xhigh}", brief="...") builds the code -> '
-            'Grunt ("[grunt]") handles docs/exports/commits -> Architect ("[carbon]") audits.'
+            'Grunt ("[grunt]") handles docs/exports/commits -> Architect ("[carbon]") audits. '
+            "To allow specific subagent types directly, add them to specialist_subagents in eutectic.json."
         ),
     }
 
@@ -530,7 +531,8 @@ def handle_workflow(
             "reason": (
                 "Eutectic (Alloy policy): run_workflow agent() spawns unmanaged parent-pool agents. "
                 f'Fan out via swarm(action="add", ...) using Builder ("{conf.models.builder_xhigh}") for code/empirical '
-                'sweeps, Grunt ("[grunt]") for grunt work, and Architect ("[carbon]") for audits.'
+                'sweeps, Grunt ("[grunt]") for grunt work, and Architect ("[carbon]") for audits. '
+                "Pure tool-call workflows without agent() are allowed directly without changing configuration."
             ),
         }
     return ALLOW
@@ -1507,10 +1509,14 @@ def _unwrap_envelope_line(raw_line: str) -> str:
     return cur
 
 
+_HEADER_TAG_LINE_SCAN_CHARS = 600
+
+
 def _extract_message_header_tags_checked(text: str) -> tuple[set[str], bool]:
     """Extract worker/control tags from the header (tolerating intro prose before a tag-prefixed line)."""
     clean_full = strip_code_spans(text)
     saw_substantive = False
+    saw_untagged_mention = False
     substantive_seen = 0
     chars_scanned = 0
     for raw_line in clean_full.splitlines():
@@ -1521,7 +1527,7 @@ def _extract_message_header_tags_checked(text: str) -> tuple[set[str], bool]:
         if low_line.startswith("the following is a <system_message>"):
             continue
         if low_line.startswith(_HEADER_BOILERPLATE_PREFIXES):
-            matches = _WORKER_TAG_RE.findall(low_line[:240])
+            matches = _WORKER_TAG_RE.findall(low_line[:_HEADER_TAG_LINE_SCAN_CHARS])
             if matches:
                 return {m.lower() for m in matches}, True
             continue
@@ -1529,25 +1535,32 @@ def _extract_message_header_tags_checked(text: str) -> tuple[set[str], bool]:
             saw_substantive = True
             substantive_seen = 1
             chars_scanned += len(low_line)
-            matches = _WORKER_TAG_RE.findall(low_line[:240])
+            matches = _WORKER_TAG_RE.findall(low_line[:_HEADER_TAG_LINE_SCAN_CHARS])
             if matches:
                 return {m.lower() for m in matches}, True
-            # An untagged @mention line is already the header line; do not bleed into body prose.
             if low_line.startswith("@"):
-                return set(), True
+                saw_untagged_mention = True
             continue
         substantive_seen += 1
         chars_scanned += len(low_line)
-        if substantive_seen > 6 or chars_scanned > 1_200:
+        if saw_untagged_mention:
+            # Continue past an untagged @worker salutation line onto only the immediately
+            # following tag-prefixed header line so body prose stays inert.
+            if _TAG_PREFIXED_HEADER_LINE_RE.match(low_line):
+                matches = _WORKER_TAG_RE.findall(low_line[:_HEADER_TAG_LINE_SCAN_CHARS])
+                if matches:
+                    return {m.lower() for m in matches}, True
+            return set(), True
+        if substantive_seen > 6 or chars_scanned > 2_400:
             break
         # Only scan past intro prose lines for an explicit tag-prefixed role header line
         # (e.g. "@worker [scout]" or "[builder-xhigh] [ratchet]") so body prose stays inert.
         if _TAG_PREFIXED_HEADER_LINE_RE.match(low_line):
-            matches = _WORKER_TAG_RE.findall(low_line[:240])
+            matches = _WORKER_TAG_RE.findall(low_line[:_HEADER_TAG_LINE_SCAN_CHARS])
             if matches:
                 return {m.lower() for m in matches}, True
             if low_line.startswith("@"):
-                return set(), True
+                saw_untagged_mention = True
     return set(), saw_substantive
 
 
@@ -4289,6 +4302,59 @@ def _extract_worker_name_from_header(head_text: str) -> str:
     return ""
 
 
+def _extract_coordinator_board_grant_sources(
+    result_text: str,
+    override_flags: frozenset[str],
+    seen_coord_seqs: set[int],
+    *,
+    worker_name: str = "",
+    fallback_prefix: str = "board",
+) -> list[str]:
+    """Return deduplicated grant source keys for new coordinator read_board messages carrying override_flags."""
+    if not result_text:
+        return []
+    coord_msgs: list[tuple[int, int, int | None, int, int, str]] = []
+    for obj_idx, res_obj in enumerate(_extract_json_objects_from_text(result_text)):
+        messages = res_obj.get("messages")
+        if not isinstance(messages, list):
+            continue
+        for msg_idx, msg_obj in enumerate(messages):
+            if not isinstance(msg_obj, dict):
+                continue
+            agent = str(msg_obj.get("agent") or "").strip().lower()
+            if agent != "coordinator":
+                continue
+            m_seq = _parse_positive_seq(msg_obj.get("seq"))
+            if m_seq is not None and m_seq in seen_coord_seqs:
+                continue
+            m_text = str(msg_obj.get("text") or "")
+            if worker_name:
+                mentions = {
+                    m.group(1).strip().lower()
+                    for m in _SWARM_MENTION_RE.finditer(strip_code_spans(m_text))
+                }
+                non_coord_mentions = mentions - {"coordinator"}
+                if (
+                    non_coord_mentions
+                    and "all" not in non_coord_mentions
+                    and worker_name not in non_coord_mentions
+                    and not any(worker_name.startswith(f"{g}-") for g in non_coord_mentions)
+                ):
+                    continue
+            coord_msgs.append((m_seq or 0, obj_idx * 10000 + msg_idx, m_seq, obj_idx, msg_idx, m_text))
+    if not coord_msgs:
+        return []
+    coord_msgs.sort(key=lambda item: (item[0], item[1]))
+    grant_sources: list[str] = []
+    for _, _, m_seq, obj_idx, msg_idx, m_text in coord_msgs:
+        if m_seq is not None:
+            seen_coord_seqs.add(m_seq)
+        if _extract_message_header_tags(m_text) & override_flags:
+            src_key = f"board_seq:{m_seq}" if m_seq is not None else f"{fallback_prefix}:{obj_idx}:{msg_idx}"
+            grant_sources.append(src_key)
+    return grant_sources
+
+
 def _extract_coordinator_board_override(
     result_text: str,
     override_flags: frozenset[str],
@@ -4335,7 +4401,10 @@ def _extract_coordinator_board_override(
     for _, _, m_seq, m_text in coord_msgs:
         if m_seq is not None:
             seen_coord_seqs.add(m_seq)
-        decision = bool(_extract_message_header_tags(m_text) & override_flags)
+        if _extract_message_header_tags(m_text) & override_flags:
+            decision = True
+        elif decision is None:
+            decision = False
     return decision
 
 
@@ -4350,6 +4419,8 @@ _MESSAGE_ENVELOPE_CONTENT_PREFIX_RE = re.compile(
 _NON_DIRECTIVE_NOTICE_PREFIXES: tuple[str, ...] = (
     "[quota]",
     "[board]",
+    "[swarm]",
+    'task id "',
     "the coordinator switched you to the model",
 )
 _TURN0_ASSIGNMENT_MARKERS: tuple[str, ...] = (
@@ -4387,15 +4458,20 @@ def _extract_system_message_override(
                     set(),
                     worker_name=norm_worker,
                 )
-                if board_dec is not None:
-                    decision = board_dec
+                if board_dec is True:
+                    decision = True
+                elif board_dec is False and decision is None:
+                    decision = False
             elif "agent" in res_obj:
                 has_agent_payload = True
                 agent = str(res_obj.get("agent") or "").strip().lower()
                 if agent != "coordinator":
                     continue
                 m_text = str(res_obj.get("text") or res_obj.get("content") or "")
-                decision = bool(_extract_message_header_tags(m_text) & override_flags)
+                if _extract_message_header_tags(m_text) & override_flags:
+                    decision = True
+                elif decision is None:
+                    decision = False
         return has_agent_payload, decision
 
     def _eval_directive_body(body: str) -> bool | None:
@@ -4456,19 +4532,28 @@ def _extract_system_message_override(
         if body_low.startswith(_NON_DIRECTIVE_NOTICE_PREFIXES):
             continue
 
+        if sender and (
+            "/task-" in sender
+            or (norm_conv and sender.startswith(f"{norm_conv}/"))
+            or (norm_worker and sender == norm_worker)
+            or (norm_conv and sender == norm_conv)
+        ):
+            continue
+
         if sender == "system":
             if is_initial_turn and any(marker in body_low for marker in _TURN0_ASSIGNMENT_MARKERS):
                 seg_dec = _eval_directive_body(body_clean)
-                if seg_dec is not None:
-                    decision = seg_dec
-            continue
-
-        if sender and ((norm_worker and sender == norm_worker) or (norm_conv and sender == norm_conv)):
+                if seg_dec is True:
+                    decision = True
+                elif seg_dec is False and decision is None:
+                    decision = False
             continue
 
         seg_dec = _eval_directive_body(body_clean)
-        if seg_dec is not None:
-            decision = seg_dec
+        if seg_dec is True:
+            decision = True
+        elif seg_dec is False and decision is None:
+            decision = False
 
     return decision
 
@@ -4487,6 +4572,40 @@ def _record_cc_tool_use_names(msg: dict[str, Any], cc_tool_names: dict[str, str]
         tname = str(blk.get("name") or "").strip()
         if tid and tname:
             cc_tool_names[tid] = tname
+
+
+def _extract_cc_read_board_grant_sources(
+    content: list[Any],
+    cc_tool_names: dict[str, str],
+    override_flags: frozenset[str],
+    seen_coord_seqs: set[int],
+    *,
+    worker_name: str = "",
+    fallback_prefix: str = "cc_board",
+) -> list[str]:
+    """Scan Claude Code tool_result blocks for deduplicated read_board coordinator grant sources."""
+    grant_sources: list[str] = []
+    for blk_idx, blk in enumerate(content):
+        if not isinstance(blk, dict):
+            continue
+        if str(blk.get("type") or "").strip().lower() != "tool_result":
+            continue
+        if bool(blk.get("is_error")):
+            continue
+        tid = str(blk.get("tool_use_id") or "").strip()
+        if not _is_read_board_tool(cc_tool_names.get(tid, "")):
+            continue
+        res_txt = _expand_truncated_tool_output(_flatten_content_text(blk.get("content")))
+        grant_sources.extend(
+            _extract_coordinator_board_grant_sources(
+                res_txt,
+                override_flags,
+                seen_coord_seqs,
+                worker_name=worker_name,
+                fallback_prefix=f"{fallback_prefix}:{blk_idx}",
+            )
+        )
+    return grant_sources
 
 
 def _extract_cc_read_board_override(
@@ -4516,8 +4635,10 @@ def _extract_cc_read_board_override(
             seen_coord_seqs,
             worker_name=worker_name,
         )
-        if board_override is not None:
-            decision = board_override
+        if board_override is True:
+            decision = True
+        elif board_override is False and decision is None:
+            decision = False
     return decision
 
 
@@ -4560,6 +4681,9 @@ def _evaluate_worker_horizon_limits(
     allow_long_grant_bytes: int,
     allow_long_grant_context_tokens: int = 0,
     allow_long_grant_context_delta_tokens: int | None = None,
+    allow_long_effective_turns: int | None = None,
+    allow_long_effective_bytes: int | None = None,
+    allow_long_effective_context_delta_tokens: int | None = None,
     cfg: RouterConfig,
 ) -> tuple[str, str] | None:
     """Evaluate soft, bounded-extension, and un-bypassable hard worker horizon ceilings."""
@@ -4576,7 +4700,14 @@ def _evaluate_worker_horizon_limits(
         else 0
     )
     hard_ctx_delta = max(soft_ctx_delta, raw_hard_ctx_delta) if raw_hard_ctx_delta > 0 else 0
-    hard_ctx_raw = raw_hard_ctx_total if raw_hard_ctx_total > 0 else 0
+    if raw_hard_ctx_total > 0:
+        hard_ctx_raw = (
+            max(raw_hard_ctx_total, turn1_context_tokens + max(0, raw_hard_ctx_delta))
+            if turn1_context_tokens > 0
+            else raw_hard_ctx_total
+        )
+    else:
+        hard_ctx_raw = 0
 
     context_delta_tokens = (
         max(0, latest_context_tokens - turn1_context_tokens)
@@ -4622,15 +4753,27 @@ def _evaluate_worker_horizon_limits(
             else allow_long_grant_context_tokens
         )
         if role_max_turns > 0 and inc_turns > 0:
-            eff_turns = max(role_max_turns, allow_long_grant_turns) + inc_turns
+            eff_turns = (
+                max(role_max_turns, allow_long_effective_turns)
+                if allow_long_effective_turns is not None
+                else max(role_max_turns, allow_long_grant_turns) + inc_turns
+            )
             if hard_turns > 0:
                 eff_turns = min(hard_turns, eff_turns)
         if max_bytes > 0 and inc_bytes > 0:
-            eff_bytes = max(max_bytes, allow_long_grant_bytes) + inc_bytes
+            eff_bytes = (
+                max(max_bytes, allow_long_effective_bytes)
+                if allow_long_effective_bytes is not None
+                else max(max_bytes, allow_long_grant_bytes) + inc_bytes
+            )
             if hard_bytes > 0:
                 eff_bytes = min(hard_bytes, eff_bytes)
         if soft_ctx_delta > 0 and inc_ctx > 0:
-            eff_ctx_delta = max(soft_ctx_delta, grant_ctx_delta) + inc_ctx
+            eff_ctx_delta = (
+                max(soft_ctx_delta, allow_long_effective_context_delta_tokens)
+                if allow_long_effective_context_delta_tokens is not None
+                else max(soft_ctx_delta, grant_ctx_delta) + inc_ctx
+            )
             if hard_ctx_delta > 0:
                 eff_ctx_delta = min(hard_ctx_delta, eff_ctx_delta)
 
@@ -4670,7 +4813,8 @@ def check_worker_context_horizon(
     if conf.thresholds.max_worker_turns <= 0 or not transcript_path:
         return None
 
-    if extract_turn_flags(last_input) & BYPASS_TURN_FLAGS:
+    turn_flags = extract_turn_flags(last_input)
+    if turn_flags & BYPASS_TURN_FLAGS:
         return None
 
     is_shell_tool = tool_name in _ALL_SHELL_TOOLS or (bool(tool_name) and _is_command_tool(tool_name))
@@ -4718,8 +4862,23 @@ def check_worker_context_horizon(
     role_max_turns = _infer_worker_role_max_turns(head_text, conf)
     if role_max_turns <= 0:
         return None
+    header_tags, _ = _extract_header_role_tags(head_text)
     worker_name = _extract_worker_name_from_header(head_text)
     worker_conv_id = _transcript_conv_id(transcript_path)
+
+    th = conf.thresholds
+    inc_turns = max(0, th.allow_long_worker_turn_increment)
+    inc_bytes = max(0, th.allow_long_worker_byte_increment)
+    inc_ctx = max(0, th.allow_long_worker_context_token_increment)
+    soft_ctx_delta = int(getattr(th, "max_worker_context_delta_tokens", 180_000))
+    raw_hard_ctx_delta = int(getattr(th, "hard_max_worker_context_delta_tokens", 300_000))
+    hard_turns = max(role_max_turns, th.hard_max_worker_turns) if th.hard_max_worker_turns > 0 else 0
+    hard_bytes = (
+        max(th.max_worker_transcript_bytes, th.hard_max_worker_transcript_bytes)
+        if th.hard_max_worker_transcript_bytes > 0
+        else 0
+    )
+    hard_ctx_delta = max(soft_ctx_delta, raw_hard_ctx_delta) if raw_hard_ctx_delta > 0 else 0
 
     turn_count = 0
     turn1_context_tokens = 0
@@ -4728,30 +4887,83 @@ def check_worker_context_horizon(
     allow_long_grant_turns = 0
     allow_long_grant_bytes = 0
     allow_long_grant_context_delta = 0
+    allow_long_eff_turns = role_max_turns
+    allow_long_eff_bytes = th.max_worker_transcript_bytes
+    allow_long_eff_ctx_delta = soft_ctx_delta
+    applied_grant_sources: set[str] = set()
+    seen_grant_texts: set[str] = set()
     bytes_scanned = 0
     pending_ag_calls: list[str] = []
     pending_ag_idx = 0
+    pending_gem_calls: deque[tuple[str, str]] = deque()
     cc_tool_names: dict[str, str] = {}
     seen_coord_seqs: set[int] = set()
 
-    def _set_allow_long(granted: bool) -> None:
+    def _record_assignment_seqs(raw_txt: str) -> None:
+        if not raw_txt:
+            return
+        for m_asg in _SWARM_ASSIGNMENT_SEQ_RE.finditer(strip_code_spans(raw_txt)):
+            aseq = _parse_positive_seq(m_asg.group(1))
+            if aseq is not None:
+                seen_coord_seqs.add(aseq)
+                applied_grant_sources.add(f"board_seq:{aseq}")
+
+    def _grant_allow_long(source_key: str, *, grant_text: str = "") -> None:
         nonlocal latest_allow_long, allow_long_grant_turns
         nonlocal allow_long_grant_bytes, allow_long_grant_context_delta
-        latest_allow_long = granted
-        if granted:
-            allow_long_grant_turns = turn_count
-            allow_long_grant_bytes = bytes_scanned
-            allow_long_grant_context_delta = (
-                max(0, latest_context_tokens - turn1_context_tokens)
-                if (latest_context_tokens > 0 and turn1_context_tokens > 0)
-                else 0
-            )
+        nonlocal allow_long_eff_turns, allow_long_eff_bytes, allow_long_eff_ctx_delta
+        if source_key in applied_grant_sources:
+            return
+        applied_grant_sources.add(source_key)
+        stripped_text = grant_text.strip()
+        if stripped_text:
+            seen_grant_texts.add(stripped_text)
+        latest_allow_long = True
+        cur_ctx_delta = (
+            max(0, latest_context_tokens - turn1_context_tokens)
+            if (latest_context_tokens > 0 and turn1_context_tokens > 0)
+            else 0
+        )
+        allow_long_grant_turns = turn_count
+        allow_long_grant_bytes = bytes_scanned
+        allow_long_grant_context_delta = cur_ctx_delta
+        if role_max_turns > 0 and inc_turns > 0:
+            allow_long_eff_turns = max(allow_long_eff_turns, turn_count) + inc_turns
+            if hard_turns > 0:
+                allow_long_eff_turns = min(hard_turns, allow_long_eff_turns)
+        if th.max_worker_transcript_bytes > 0 and inc_bytes > 0:
+            allow_long_eff_bytes = max(allow_long_eff_bytes, bytes_scanned) + inc_bytes
+            if hard_bytes > 0:
+                allow_long_eff_bytes = min(hard_bytes, allow_long_eff_bytes)
+        if soft_ctx_delta > 0 and inc_ctx > 0:
+            allow_long_eff_ctx_delta = max(allow_long_eff_ctx_delta, cur_ctx_delta) + inc_ctx
+            if hard_ctx_delta > 0:
+                allow_long_eff_ctx_delta = min(hard_ctx_delta, allow_long_eff_ctx_delta)
+
+    def _msg_grant_source(row_obj: dict[str, Any], row_idx: int, raw_txt: str, *, is_initial: bool) -> str:
+        if is_initial:
+            _record_assignment_seqs(raw_txt)
+            return "initial_header"
+        m_asg = _SWARM_ASSIGNMENT_SEQ_RE.search(strip_code_spans(raw_txt))
+        if m_asg is not None:
+            aseq = _parse_positive_seq(m_asg.group(1))
+            if aseq is not None:
+                seen_coord_seqs.add(aseq)
+                return f"board_seq:{aseq}"
+        step_val = row_obj.get("step_index")
+        if isinstance(step_val, int) and not isinstance(step_val, bool):
+            return f"step:{step_val}"
+        return f"row:{row_idx}"
+
+    if header_tags & LONG_WORKER_OVERRIDE_FLAGS:
+        _grant_allow_long("initial_header", grant_text=head_text)
+        _record_assignment_seqs(head_text)
 
     try:
         with target.open("rb") as fh:
             if fork_byte_offset > 0:
                 fh.seek(fork_byte_offset)
-            for raw_line in fh:
+            for row_idx, raw_line in enumerate(fh):
                 bytes_scanned += len(raw_line)
                 line = raw_line.decode("utf-8", errors="ignore")
                 if not line.strip():
@@ -4783,12 +4995,18 @@ def check_worker_context_horizon(
                         _record_cc_tool_use_names(msg, cc_tool_names)
                     continue
 
+                if row_type_upper == "TOOL_CALL":
+                    turn_count += 1
+                    for tid, tn, _ in _extract_gemini_tool_calls(obj):
+                        pending_gem_calls.append((tid, tn))
+                    continue
+
                 if row_type_upper == "CHECKPOINT":
                     pending_ag_calls = []
                     pending_ag_idx = 0
+                    pending_gem_calls.clear()
                     turn1_context_tokens = 0
                     latest_context_tokens = 0
-                    _set_allow_long(False)
                     continue
 
                 if row_type_upper == "GENERIC":
@@ -4805,14 +5023,48 @@ def check_worker_context_horizon(
                         res_txt = _expand_truncated_tool_output(
                             _flatten_content_text(obj.get("content"))
                         )
-                        board_override = _extract_coordinator_board_override(
+                        for src_key in _extract_coordinator_board_grant_sources(
                             res_txt,
                             LONG_WORKER_OVERRIDE_FLAGS,
                             seen_coord_seqs,
                             worker_name=worker_name,
+                            fallback_prefix=f"board_row:{row_idx}",
+                        ):
+                            _grant_allow_long(src_key)
+                    continue
+
+                if row_type_upper in ("TOOL_RESULT", "TOOL_OUTPUT"):
+                    step_tid = str(
+                        obj.get("tool_call_id") or obj.get("tool_use_id") or obj.get("call_id") or ""
+                    ).strip()
+                    matched_tn = ""
+                    if step_tid:
+                        for idx_p, (pt_id, pt_name) in enumerate(pending_gem_calls):
+                            if pt_id == step_tid:
+                                del pending_gem_calls[idx_p]
+                                matched_tn = pt_name
+                                break
+                    if not matched_tn and pending_gem_calls and not step_tid:
+                        _, matched_tn = pending_gem_calls.popleft()
+                    if (
+                        _is_read_board_tool(matched_tn)
+                        and not bool(obj.get("is_error"))
+                        and str(obj.get("status") or "").strip().upper() != "ERROR"
+                    ):
+                        raw_out = (
+                            obj.get("content")
+                            if "content" in obj
+                            else (obj.get("output") if "output" in obj else obj.get("result"))
                         )
-                        if board_override is not None:
-                            _set_allow_long(board_override)
+                        res_txt = _expand_truncated_tool_output(_flatten_content_text(raw_out))
+                        for src_key in _extract_coordinator_board_grant_sources(
+                            res_txt,
+                            LONG_WORKER_OVERRIDE_FLAGS,
+                            seen_coord_seqs,
+                            worker_name=worker_name,
+                            fallback_prefix=f"gem_board_row:{row_idx}",
+                        ):
+                            _grant_allow_long(src_key)
                     continue
 
                 if role == "user" or row_type == "user":
@@ -4827,8 +5079,11 @@ def check_worker_context_horizon(
                             worker_name=worker_name,
                             worker_conv_id=worker_conv_id,
                         )
-                        if user_override is not None:
-                            _set_allow_long(user_override)
+                        if user_override is True:
+                            _grant_allow_long(
+                                _msg_grant_source(obj, row_idx, content, is_initial=(turn_count == 0)),
+                                grant_text=content,
+                            )
                     elif isinstance(content, list):
                         has_tool_result = any(
                             isinstance(blk, dict)
@@ -4836,15 +5091,15 @@ def check_worker_context_horizon(
                             for blk in content
                         )
                         if has_tool_result:
-                            board_override = _extract_cc_read_board_override(
+                            for src_key in _extract_cc_read_board_grant_sources(
                                 content,
                                 cc_tool_names,
                                 LONG_WORKER_OVERRIDE_FLAGS,
                                 seen_coord_seqs,
                                 worker_name=worker_name,
-                            )
-                            if board_override is not None:
-                                _set_allow_long(board_override)
+                                fallback_prefix=f"cc_board_row:{row_idx}",
+                            ):
+                                _grant_allow_long(src_key)
                         else:
                             txt_parts = [
                                 str(blk.get("text") or "")
@@ -4861,8 +5116,11 @@ def check_worker_context_horizon(
                                     worker_name=worker_name,
                                     worker_conv_id=worker_conv_id,
                                 )
-                                if user_override is not None:
-                                    _set_allow_long(user_override)
+                                if user_override is True:
+                                    _grant_allow_long(
+                                        _msg_grant_source(obj, row_idx, joined, is_initial=(turn_count == 0)),
+                                        grant_text=joined,
+                                    )
                     continue
 
                 if row_type_upper in ("USER_INPUT", "SYSTEM_MESSAGE"):
@@ -4878,10 +5136,24 @@ def check_worker_context_horizon(
                         worker_name=worker_name,
                         worker_conv_id=worker_conv_id,
                     )
-                    if sys_override is not None:
-                        _set_allow_long(sys_override)
+                    if sys_override is True:
+                        _grant_allow_long(
+                            _msg_grant_source(obj, row_idx, txt, is_initial=(turn_count == 0)),
+                            grant_text=txt,
+                        )
     except OSError:
         return None
+
+    if fork_byte_offset == 0 and (turn_flags & LONG_WORKER_OVERRIDE_FLAGS):
+        li_norm = last_input.strip()
+        already_seen = (
+            not li_norm
+            or li_norm in seen_grant_texts
+            or (bool(head_text) and li_norm in head_text)
+            or any(li_norm in gt for gt in seen_grant_texts)
+        )
+        if not latest_allow_long or not already_seen:
+            _grant_allow_long("last_input", grant_text=li_norm)
 
     transcript_bytes = 0
     try:
@@ -4900,6 +5172,9 @@ def check_worker_context_horizon(
         allow_long_grant_turns=allow_long_grant_turns,
         allow_long_grant_bytes=allow_long_grant_bytes,
         allow_long_grant_context_delta_tokens=allow_long_grant_context_delta,
+        allow_long_effective_turns=allow_long_eff_turns if latest_allow_long else None,
+        allow_long_effective_bytes=allow_long_eff_bytes if latest_allow_long else None,
+        allow_long_effective_context_delta_tokens=allow_long_eff_ctx_delta if latest_allow_long else None,
         cfg=conf,
     )
     if horizon_hit is not None:
@@ -4931,7 +5206,7 @@ def check_worker_context_horizon(
             "decision": "deny",
             "reason": (
                 f"Eutectic [{rule_id}]: {limit_desc}. {action_note}, "
-                f"{commit_note}send a compact <= 4 KB checkpoint "
+                f"{commit_note}send a concise <= 1,500-char structured summary "
                 "via post_message explicitly addressing @coordinator (verified files, remaining "
                 f"spec items, exact target file:line slice), and {override_note}"
             ),
@@ -5509,8 +5784,9 @@ def check_unchanged_duplicate_read(
                 f"Eutectic [read.unchanged_duplicate_denied]: '{target_basename}' "
                 f"({st.st_size // 1024} KB >= {th.min_duplicate_read_bytes // 1024} KB) was already "
                 f"read unchanged within the last {th.duplicate_read_window_turns} turns. "
-                f"Request a narrow <= {th.max_narrow_read_lines}-line slice (StartLine/EndLine) "
-                "or reuse the earlier read (do not ask the user for [allow-reread])."
+                f"Request a narrow <= {th.max_narrow_read_lines}-line slice (StartLine/EndLine), "
+                "run a targeted grep search, reuse the earlier read, or adjust "
+                "thresholds.duplicate_read_window_turns in eutectic.json (do not ask the user for [allow-reread])."
             ),
         }
     return None
@@ -5721,7 +5997,9 @@ def check_unchanged_duplicate_shell(
                 f"Eutectic [shell.unchanged_duplicate_denied]: identical read-only shell command "
                 f"`{preview}` already ran within the last {th.duplicate_read_window_turns} turns "
                 "with no intervening edits, mutating commands, or file mtime changes. Reuse the "
-                "prior output instead of re-running (do not ask the user for [allow-reread])."
+                "prior output, narrow the command flags/target, or adjust "
+                "thresholds.duplicate_read_window_turns in eutectic.json instead of re-running "
+                "(do not ask the user for [allow-reread])."
             ),
         }
     return None
@@ -6376,7 +6654,6 @@ def _worker_transcript_has_override(
         if row_type_up == "CHECKPOINT":
             pending_ag_calls = []
             pending_ag_idx = 0
-            latest_override = False
             continue
         if row_type_up == "GENERIC":
             paired_tool = (
@@ -6396,8 +6673,8 @@ def _worker_transcript_has_override(
                     seen_coord_seqs,
                     worker_name=eff_worker,
                 )
-                if board_ov is not None:
-                    latest_override = board_ov
+                if board_ov is True:
+                    latest_override = True
             continue
         if row_type_up in ("TOOL_RESULT", "TOOL_OUTPUT"):
             step_tid = str(
@@ -6429,8 +6706,8 @@ def _worker_transcript_has_override(
                     seen_coord_seqs,
                     worker_name=eff_worker,
                 )
-                if board_ov is not None:
-                    latest_override = board_ov
+                if board_ov is True:
+                    latest_override = True
             continue
         if role == "user" or row_type == "user":
             pending_ag_calls = []
@@ -6444,8 +6721,8 @@ def _worker_transcript_has_override(
                     worker_name=eff_worker,
                     worker_conv_id=worker_conv_id,
                 )
-                if u_ov is not None:
-                    latest_override = u_ov
+                if u_ov is True:
+                    latest_override = True
             elif isinstance(content, list):
                 has_tr = any(
                     isinstance(blk, dict)
@@ -6460,8 +6737,8 @@ def _worker_transcript_has_override(
                         seen_coord_seqs,
                         worker_name=eff_worker,
                     )
-                    if b_ov is not None:
-                        latest_override = b_ov
+                    if b_ov is True:
+                        latest_override = True
                 else:
                     joined = "\n".join(
                         str(blk.get("text") or "")
@@ -6477,8 +6754,8 @@ def _worker_transcript_has_override(
                             worker_name=eff_worker,
                             worker_conv_id=worker_conv_id,
                         )
-                        if u_ov is not None:
-                            latest_override = u_ov
+                        if u_ov is True:
+                            latest_override = True
             continue
         if row_type_up in ("USER_INPUT", "SYSTEM_MESSAGE"):
             pending_ag_calls = []
@@ -6491,8 +6768,8 @@ def _worker_transcript_has_override(
                 worker_name=eff_worker,
                 worker_conv_id=worker_conv_id,
             )
-            if s_ov is not None:
-                latest_override = s_ov
+            if s_ov is True:
+                latest_override = True
     return latest_override
 
 
@@ -6541,13 +6818,15 @@ def _reconstruct_swarm_state(
     worker_name: str = "",
     worker_conv_id: str = "",
     started_mid_transcript: bool = False,
-) -> tuple[dict[str, str], bool, _BoardCursorState, bool]:
-    """Reconstruct member states, same-turn add, board read cursor, and unanswered worker assignment."""
+) -> tuple[dict[str, str], bool, _BoardCursorState, bool, dict[str, int], dict[str, int]]:
+    """Reconstruct member states, same-turn add, board read cursor, unanswered worker assignment, and assignment/post seqs."""
     member_states: dict[str, str] = dict(initial_member_states) if initial_member_states else {}
     seeded_names: set[str] = set(member_states.keys())
     confirmed_in_transcript: set[str] = set()
     member_last_active_seq: dict[str, int] = {}
     member_last_inactive_seq: dict[str, int] = {}
+    member_assigned_seq: dict[str, int] = {}
+    member_last_post_seq: dict[str, int] = {}
     member_seen_done_seqs: dict[str, set[int]] = {}
     known_board_head = 0
     same_turn_add = False
@@ -6660,12 +6939,16 @@ def _reconstruct_swarm_state(
                     if member_states.get(m_name) == "working":
                         if active_seq > member_last_active_seq.get(m_name, 0):
                             member_last_active_seq[m_name] = active_seq
+                        if active_seq >= member_assigned_seq.get(m_name, 0):
+                            member_assigned_seq[m_name] = active_seq
                         continue
                     if m_name not in only_if_in or active_seq <= member_last_inactive_seq.get(m_name, 0):
                         continue
                 member_states[m_name] = "working"
                 if active_seq > member_last_active_seq.get(m_name, 0):
                     member_last_active_seq[m_name] = active_seq
+                if m_name not in member_assigned_seq or active_seq > member_assigned_seq[m_name]:
+                    member_assigned_seq[m_name] = active_seq
 
     # Map Claude Code tool_use_id -> (is_error, expanded_text) for matching tool_result blocks.
     cc_results: dict[str, tuple[bool, str]] = {}
@@ -6707,6 +6990,8 @@ def _reconstruct_swarm_state(
                     m.get("last_post_seq") or m.get("lastPostSeq") or m.get("last_seq")
                 )
                 _note_head(m_last_post)
+                if m_last_post is not None and m_last_post > member_last_post_seq.get(m_name, 0):
+                    member_last_post_seq[m_name] = m_last_post
                 obs_seq = max(head or 0, m_last_post or 0, known_board_head)
                 m_state = str(m.get("state") or "").strip().lower()
                 if bool(m.get("killed")) or m_state == "killed":
@@ -6768,6 +7053,8 @@ def _reconstruct_swarm_state(
                     if msg_seq is not None:
                         _wake_mentioned(m_text, msg_seq, only_if_in=done_in_this_call)
                     continue
+                if msg_seq is not None and msg_seq > member_last_post_seq.get(agent, 0):
+                    member_last_post_seq[agent] = msg_seq
                 low_head = m_text[:300].lower()
                 if "[done]" in low_head and member_states.get(agent) != "killed":
                     last_active = member_last_active_seq.get(agent, 0)
@@ -6780,6 +7067,10 @@ def _reconstruct_swarm_state(
                             member_last_inactive_seq[agent] = msg_seq
                     elif last_active > 0:
                         continue
+                    else:
+                        assigned_fallback = member_assigned_seq.get(agent, 0)
+                        if agent not in member_last_post_seq or assigned_fallback > member_last_post_seq[agent]:
+                            member_last_post_seq[agent] = assigned_fallback
                     confirmed_in_transcript.add(agent)
                     done_in_this_call.add(agent)
                     member_states[agent] = "waiting"
@@ -6816,6 +7107,8 @@ def _reconstruct_swarm_state(
                         member_states[spawned] = "working"
                         if eff_add_seq > member_last_active_seq.get(spawned, 0):
                             member_last_active_seq[spawned] = eff_add_seq
+                        if spawned not in member_assigned_seq or eff_add_seq > member_assigned_seq[spawned]:
+                            member_assigned_seq[spawned] = eff_add_seq
                     if is_worker:
                         unanswered_assignment = False
                         if eff_cursor_seq > last_worker_action_seq:
@@ -7045,7 +7338,14 @@ def _reconstruct_swarm_state(
                 if _batch_answers_worker(non_err_calls):
                     unanswered_assignment = False
 
-    return member_states, same_turn_add, board_cursor, unanswered_assignment
+    return (
+        member_states,
+        same_turn_add,
+        board_cursor,
+        unanswered_assignment,
+        member_assigned_seq,
+        member_last_post_seq,
+    )
 
 
 def handle_swarm_wait(
@@ -7224,7 +7524,14 @@ def handle_swarm_wait(
                 continue
             seed_states[w_name] = st
 
-    member_states, same_turn_add, board_cursor, unanswered_assignment = _reconstruct_swarm_state(
+    (
+        member_states,
+        same_turn_add,
+        board_cursor,
+        unanswered_assignment,
+        member_assigned_seq,
+        member_last_post_seq,
+    ) = _reconstruct_swarm_state(
         parsed_rows,
         has_generic_rows,
         initial_member_states=seed_states,
@@ -7297,10 +7604,33 @@ def handle_swarm_wait(
     if tail_start_offset > 0 and not member_states:
         return ALLOW
 
-    active_working = sorted(m for m, st in member_states.items() if st == "working")
+    active_working: list[str] = []
+    for m, st in sorted(member_states.items()):
+        if st == "killed":
+            continue
+        if st == "working":
+            active_working.append(m)
+            continue
+        if st in ("waiting", "stopped", "unknown") and m in member_assigned_seq:
+            last_post = member_last_post_seq.get(m)
+            if last_post is None or last_post < member_assigned_seq[m]:
+                active_working.append(m)
     if not active_working:
-        if member_states:
-            summary = ", ".join(f"{m}={st}" for m, st in sorted(member_states.items())[:8])
+        live_workers = sorted((m, st) for m, st in member_states.items() if st != "killed")
+        killed_workers = sorted((m, st) for m, st in member_states.items() if st == "killed")
+        if live_workers:
+            summary = ", ".join(f"{m}={st}" for m, st in live_workers[:8])
+            extra_live = len(live_workers) - 8
+            if extra_live > 0:
+                summary += f", (+{extra_live} more)"
+            if killed_workers:
+                summary += f" (+{len(killed_workers)} killed)"
+            state_note = f"known workers: {summary}"
+        elif killed_workers:
+            summary = ", ".join(f"{m}={st}" for m, st in killed_workers[:8])
+            extra_killed = len(killed_workers) - 8
+            if extra_killed > 0:
+                summary += f" (+{extra_killed} more killed)"
             state_note = f"known workers: {summary}"
         else:
             state_note = "no active non-coordinator workers found (check whether swarm(add) failed)"
@@ -8642,7 +8972,7 @@ def check_worker_diff_blast_radius(
         return None
 
     turn_flags = extract_turn_flags(last_input)
-    if turn_flags & (BYPASS_TURN_FLAGS | LARGE_DIFF_OVERRIDE_FLAGS):
+    if turn_flags & (BYPASS_TURN_FLAGS | LARGE_DIFF_OVERRIDE_FLAGS | LONG_WORKER_OVERRIDE_FLAGS):
         return None
     if args.get("ArtifactMetadata") is not None or bool(args.get("IsArtifact")):
         return None
@@ -8667,7 +8997,8 @@ def check_worker_diff_blast_radius(
     # Check worker header / latest wakeup for [allow-large-diff] or [allow-long-worker]
     head_text = _read_worker_header_text(transcript_path)
     header_tags, _ = _extract_header_role_tags(head_text)
-    if header_tags & LARGE_DIFF_OVERRIDE_FLAGS:
+    override_flags = LARGE_DIFF_OVERRIDE_FLAGS | LONG_WORKER_OVERRIDE_FLAGS
+    if header_tags & override_flags:
         return None
     worker_name = _extract_worker_name_from_header(head_text)
     worker_conv_id = _transcript_conv_id(transcript_path)
@@ -8684,7 +9015,6 @@ def check_worker_diff_blast_radius(
         return None
     parsed_rows, has_generic_rows, has_result_rows, cc_results = parsed
 
-    override_flags = LARGE_DIFF_OVERRIDE_FLAGS | LONG_WORKER_OVERRIDE_FLAGS
     latest_override = False
     saw_turn = False
     pending_ag_calls: list[tuple[str, dict[str, Any]]] = []
@@ -8745,7 +9075,6 @@ def check_worker_diff_blast_radius(
             pending_ag_calls = []
             pending_ag_idx = 0
             pending_tool_calls.clear()
-            latest_override = False
             continue
         if row_type_up in ("USER_INPUT", "SYSTEM_MESSAGE"):
             pending_ag_calls = []
@@ -8760,8 +9089,8 @@ def check_worker_diff_blast_radius(
                     worker_name=worker_name,
                     worker_conv_id=worker_conv_id,
                 )
-                if sys_override is not None:
-                    latest_override = sys_override
+                if sys_override is True:
+                    latest_override = True
             continue
         if row_type_up == "GENERIC":
             paired_tool = ""
@@ -8779,8 +9108,8 @@ def check_worker_diff_blast_radius(
                     seen_coord_seqs,
                     worker_name=worker_name,
                 )
-                if board_override is not None:
-                    latest_override = board_override
+                if board_override is True:
+                    latest_override = True
             elif paired_tool in _ALL_EDIT_TOOLS and not is_err:
                 _record_edit_call(paired_tool, paired_args)
             continue
@@ -8827,8 +9156,8 @@ def check_worker_diff_blast_radius(
                     seen_coord_seqs,
                     worker_name=worker_name,
                 )
-                if board_override is not None:
-                    latest_override = board_override
+                if board_override is True:
+                    latest_override = True
             elif pt_name in _ALL_EDIT_TOOLS and not is_err:
                 _record_edit_call(pt_name, pt_args)
             continue
@@ -8848,8 +9177,8 @@ def check_worker_diff_blast_radius(
                     worker_name=worker_name,
                     worker_conv_id=worker_conv_id,
                 )
-                if user_override is not None:
-                    latest_override = user_override
+                if user_override is True:
+                    latest_override = True
             elif isinstance(content, list):
                 has_tool_result = any(
                     isinstance(blk, dict)
@@ -8864,8 +9193,8 @@ def check_worker_diff_blast_radius(
                         seen_coord_seqs,
                         worker_name=worker_name,
                     )
-                    if board_override is not None:
-                        latest_override = board_override
+                    if board_override is True:
+                        latest_override = True
                 else:
                     txt_parts = [
                         str(blk.get("text") or "")
@@ -8882,8 +9211,8 @@ def check_worker_diff_blast_radius(
                             worker_name=worker_name,
                             worker_conv_id=worker_conv_id,
                         )
-                        if user_override is not None:
-                            latest_override = user_override
+                        if user_override is True:
+                            latest_override = True
             continue
         if row_type_up == "PLANNER_RESPONSE":
             saw_turn = True
@@ -10037,6 +10366,7 @@ def handle_edit(
         "reason": (
             f"Eutectic (Alloy policy): inline Architect edit limit ({tier_note}) reached. "
             "Architect owns specs, briefs, research, and adversarial review, never multi-turn edit-test loops. "
-            f"{delegation_note}"
+            f"{delegation_note} "
+            "For single-agent workflows, raise thresholds.max_inline_edits_lean / max_inline_edits_heavy in eutectic.json."
         ),
     }

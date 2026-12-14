@@ -683,7 +683,8 @@ class TestControlPlaneHardening(RouterTestBase):
             assert sh_deny is not None
             self.assertIn("[worker.context_horizon_exceeded]", sh_deny["reason"])
 
-        # 2. Sticky [allow-long-worker] is cleared on subsequent board SYSTEM_MESSAGE (without @) and CHECKPOINT!
+        # 2. Monotonic [allow-long-worker] persists across board notifications and CHECKPOINT,
+        #    while remaining bounded by the +25 turn increment (allowed at 50, denied at 75).
         sticky_tr = self.tmp_dir / "sticky_long.jsonl"
         base_rows = [
             json.dumps(
@@ -698,13 +699,13 @@ class TestControlPlaneHardening(RouterTestBase):
                 for i in range(50)
             ],
         ]
-        # Before any subsequent system/checkpoint message, turn-0 [allow-long-worker] is still active.
+        # Before any subsequent system/checkpoint message, turn-0 [allow-long-worker] is active.
         sticky_tr.write_text("\n".join(base_rows) + "\n", encoding="utf-8")
         self.assertIsNone(
             check_worker_context_horizon({"Path": "/repo/src/a.py"}, "", str(sticky_tr), tool_name="edit_file")
         )
 
-        # Subsequent board notification SYSTEM_MESSAGE (without @) clears sticky [allow-long-worker].
+        # Subsequent board notification SYSTEM_MESSAGE (without @) preserves monotonic [allow-long-worker].
         board_nudge_rows = [
             *base_rows,
             json.dumps(
@@ -716,25 +717,35 @@ class TestControlPlaneHardening(RouterTestBase):
             ),
         ]
         sticky_tr.write_text("\n".join(board_nudge_rows) + "\n", encoding="utf-8")
-        deny_after_nudge = check_worker_context_horizon(
-            {"Path": "/repo/src/a.py"}, "", str(sticky_tr), tool_name="edit_file"
+        self.assertIsNone(
+            check_worker_context_horizon({"Path": "/repo/src/a.py"}, "", str(sticky_tr), tool_name="edit_file")
         )
-        self.assertIsNotNone(deny_after_nudge)
-        assert deny_after_nudge is not None
-        self.assertIn("[worker.context_horizon_exceeded]", deny_after_nudge["reason"])
 
-        # CHECKPOINT row also clears sticky [allow-long-worker].
+        # CHECKPOINT row resets token baseline while preserving the bounded [allow-long-worker] grant,
+        # and still enforces the bounded +25 ceiling at 75 turns.
         ckpt_rows = [
             *base_rows,
             json.dumps({"step_index": 51, "type": "CHECKPOINT", "content": "compacted"}),
         ]
         sticky_tr.write_text("\n".join(ckpt_rows) + "\n", encoding="utf-8")
-        deny_after_ckpt = check_worker_context_horizon(
+        self.assertIsNone(
+            check_worker_context_horizon({"Path": "/repo/src/a.py"}, "", str(sticky_tr), tool_name="edit_file")
+        )
+        ckpt_exhausted_rows = [
+            *ckpt_rows,
+            *[
+                json.dumps({"step_index": 52 + i, "type": "PLANNER_RESPONSE", "content": f"t{50 + i}"})
+                for i in range(25)
+            ],
+        ]
+        sticky_tr.write_text("\n".join(ckpt_exhausted_rows) + "\n", encoding="utf-8")
+        deny_after_ckpt_cap = check_worker_context_horizon(
             {"Path": "/repo/src/a.py"}, "", str(sticky_tr), tool_name="edit_file"
         )
-        self.assertIsNotNone(deny_after_ckpt)
-        assert deny_after_ckpt is not None
-        self.assertIn("[worker.context_horizon_exceeded]", deny_after_ckpt["reason"])
+        self.assertIsNotNone(deny_after_ckpt_cap)
+        assert deny_after_ckpt_cap is not None
+        self.assertIn("[worker.context_horizon_exceeded]", deny_after_ckpt_cap["reason"])
+        self.assertIn("(cap: 75)", deny_after_ckpt_cap["reason"])
 
         # 3. Replay mirrors max_worker_transcript_bytes even when turn count < 50!
         replay_dir = self.tmp_dir / "replay_bytes"
@@ -1583,9 +1594,9 @@ class TestControlPlaneHardening(RouterTestBase):
         replay_summary = replay_transcripts(replay_dir)
         self.assertEqual(replay_summary.prevented_hazards.get("worker_horizon_cap_blocks", 0), 0)
 
-        # Coordinator directive without override tag clears it, and self-spoofs cannot re-grant it.
-        relocked_rows = [
-            *preserve_rows,
+        # Coordinator follow-up without override tag preserves monotonic turn-0 grant, while
+        # self-spoofs and peer-spoofs neither stack extensions nor grant overrides to ungranted workers.
+        spoof_rows = [
             json.dumps(
                 {
                     "step_index": 54,
@@ -1634,7 +1645,57 @@ class TestControlPlaneHardening(RouterTestBase):
                 }
             ),
         ]
-        preserve_tr.write_text("\n".join(relocked_rows) + "\n", encoding="utf-8")
+        preserve_tr.write_text("\n".join([*preserve_rows, *spoof_rows]) + "\n", encoding="utf-8")
+        # Turn-0 grant persists monotonically at turn 50.
+        self.assertIsNone(
+            check_worker_context_horizon(
+                {"Path": str(repo / "src" / "mod.py")}, "", str(preserve_tr), tool_name="edit_file"
+            )
+        )
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                {"Path": str(repo / "src" / "mod.py")}, "", str(preserve_tr), cfg=tight_br_cfg
+            )
+        )
+        # Spoofs cannot stack beyond the single bounded +25 extension (denied at 75 turns).
+        preserve_tr.write_text(
+            "\n".join(
+                [
+                    *preserve_rows,
+                    *spoof_rows,
+                    *[
+                        json.dumps({"step_index": 59 + i, "type": "PLANNER_RESPONSE", "content": f"t{50 + i}"})
+                        for i in range(25)
+                    ],
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        deny_spoof_cap = check_worker_context_horizon(
+            {"Path": str(repo / "src" / "mod.py")}, "", str(preserve_tr), tool_name="edit_file"
+        )
+        self.assertIsNotNone(deny_spoof_cap)
+        assert deny_spoof_cap is not None
+        self.assertIn("[worker.context_horizon_exceeded]", deny_spoof_cap["reason"])
+        self.assertIn("(cap: 75)", deny_spoof_cap["reason"])
+
+        # Ungranted worker still rejects all self-spoofs and peer-spoofs across both horizon & diff guards.
+        ungranted_rows = [
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": _wrap_msg(
+                        "You have just started. Your assignment (recorded on the board as #1 for @b):\n\n"
+                        "[builder-xhigh] Edit mod.py."
+                    ),
+                }
+            ),
+            *preserve_rows[1:],
+            *spoof_rows,
+        ]
+        preserve_tr.write_text("\n".join(ungranted_rows) + "\n", encoding="utf-8")
         deny_relocked_h = check_worker_context_horizon(
             {"Path": str(repo / "src" / "mod.py")}, "", str(preserve_tr), tool_name="edit_file"
         )
@@ -3944,17 +4005,37 @@ class TestControlPlaneHardening(RouterTestBase):
             full_tr.write_text("\n".join(ctx_rows) + "\n", encoding="utf-8")
             self.assertIsNone(check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file"))
 
-            # Raw 400K hard ceiling still triggers even at Turn 1 when delta is 0.
+            # Delta-aware hard ceiling: a large 405K Turn-1 baseline (0 delta) is NOT killed on Turn 1,
+            # still trips the un-bypassable +300K hard delta cap at 705K, and raw hard cap still fires
+            # when delta cap is disabled.
             raw_cap_rows = [
                 json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "@w [builder-xhigh] [allow-long-worker]"}),
-                _planner_row(1, inp=5000, cache_read=400000),  # 405K >= 400K raw hard cap
+                _planner_row(1, inp=5000, cache_read=400000),  # 405K Turn-1 baseline (delta=0 -> allowed)
             ]
             full_tr.write_text("\n".join(raw_cap_rows) + "\n", encoding="utf-8")
-            deny_ctx_hard_raw = check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file")
+            self.assertIsNone(check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file"))
+
+            raw_only_cfg = dc_replace(
+                cfg,
+                thresholds=dc_replace(cfg.thresholds, hard_max_worker_context_delta_tokens=0),
+            )
+            deny_ctx_hard_raw = check_worker_context_horizon(
+                edit_args, "", str(tr), raw_only_cfg, tool_name="edit_file"
+            )
             self.assertIsNotNone(deny_ctx_hard_raw)
             assert deny_ctx_hard_raw is not None
             self.assertIn("[worker.hard_horizon_exceeded]", deny_ctx_hard_raw["reason"])
             self.assertIn("hard raw cap", deny_ctx_hard_raw["reason"])
+
+            raw_cap_rows.append(_planner_row(2, inp=5000, cache_read=700000))  # 705K (+300K >= hard delta cap)
+            full_tr.write_text("\n".join(raw_cap_rows) + "\n", encoding="utf-8")
+            deny_large_base_delta = check_worker_context_horizon(
+                edit_args, "", str(tr), cfg, tool_name="edit_file"
+            )
+            self.assertIsNotNone(deny_large_base_delta)
+            assert deny_large_base_delta is not None
+            self.assertIn("[worker.hard_horizon_exceeded]", deny_large_base_delta["reason"])
+            self.assertIn("hard delta cap", deny_large_base_delta["reason"])
 
             # 4. Transcript hard byte ceiling cannot be bypassed even with [allow-long-worker].
             tight_cfg = dc_replace(
@@ -6704,6 +6785,446 @@ class TestControlPlaneHardening(RouterTestBase):
         self.assertIsNotNone(deny_small_shrink)
         assert deny_small_shrink is not None
         self.assertIn("[worker.single_file_churn_exceeded]", deny_small_shrink["reason"])
+
+    def test_v042_monotonic_worker_grants_dedup_header_scan_and_delta_hard_cap(self) -> None:
+        """[allow-long-worker] and [allow-large-diff] persist monotonically with source dedup & delta-aware cap."""
+
+        def _wrap_env(content: str, *, sender: str = "coord-1") -> str:
+            return (
+                "<SYSTEM_MESSAGE>\n"
+                f"[Message] timestamp=2026-04-12T10:00:00Z sender={sender} "
+                f"priority=MESSAGE_PRIORITY_HIGH content={content}\n"
+                "</SYSTEM_MESSAGE>"
+            )
+
+        def _planner_usage(step: int, *, inp: int, cache_read: int, tool_calls: list[dict[str, object]] | None = None) -> str:
+            row: dict[str, object] = {
+                "step_index": step,
+                "type": "PLANNER_RESPONSE",
+                "usage": {
+                    "input_tokens": inp,
+                    "cache_read_input_tokens": cache_read,
+                    "output_tokens": 500,
+                },
+            }
+            if tool_calls is not None:
+                row["tool_calls"] = tool_calls
+            return json.dumps(row)
+
+        repo = self.tmp_dir / "repo_v042_mono"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+        subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
+        (repo / "src" / "mod.py").write_text("\n".join(f"v_{i} = {i}" for i in range(60)) + "\n", encoding="utf-8")
+
+        cfg = RouterConfig.default()
+        tight_diff_cfg = dc_replace(cfg, thresholds=dc_replace(cfg.thresholds, max_worker_diff_net_loc=10))
+        edit_args = {"Path": str(repo / "src" / "mod.py")}
+
+        # 1. Header scan > 240 chars after untagged @worker salutation line + Turn-0 assignment seq #10.
+        #    Grant persists across background task wakeup, read_board GENERIC outputs (including re-reading
+        #    seq #10 without double-stacking), envelope-less SYSTEM_MESSAGE, untagged follow-up, and CHECKPOINT.
+        w_dir = self.tmp_dir / "conv-mono-1"
+        w_dir.mkdir(parents=True)
+        tr = w_dir / "transcript.jsonl"
+        full_tr = w_dir / "transcript_full.jsonl"
+        long_pad = "scope-detail-" * 26  # > 320 chars so [allow-long-worker] sits past char 240 (< 600)
+        turn0_content = _wrap_env(
+            "You have just started. Your assignment (recorded on the board as #10 for @mono-w):\n\n"
+            "@mono-w\n"
+            f"[builder-xhigh] {long_pad} [allow-long-worker] [allow-large-diff]\n"
+            "Implement module updates.",
+            sender="system",
+        )
+        rows = [
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": turn0_content}),
+            # Turn 1: 420K baseline (tests delta-aware hard ceiling: NOT killed on Turn 1!).
+            _planner_usage(1, inp=5_000, cache_read=415_000),
+            # Background task wakeup with sender=<conv-id>/<task-id> and Task id prefix.
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": _wrap_env(
+                        'Task id "conv-mono-1/task-42" finished with result: ok',
+                        sender="conv-mono-1/task-42",
+                    ),
+                }
+            ),
+            # read_board GENERIC output re-reading seq #10 AND an untagged coordinator follow-up seq #11.
+            _planner_usage(
+                3,
+                inp=5_000,
+                cache_read=500_000,
+                tool_calls=[{"name": "read_board", "args": {"since": 0}}],
+            ),
+            json.dumps(
+                {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": json.dumps(
+                        {
+                            "messages": [
+                                {
+                                    "seq": 10,
+                                    "agent": "coordinator",
+                                    "text": "@mono-w [builder-xhigh] [allow-long-worker] [allow-large-diff] Start.",
+                                },
+                                {
+                                    "seq": 11,
+                                    "agent": "coordinator",
+                                    "text": "@mono-w Keep going without repeating tags.",
+                                },
+                            ]
+                        }
+                    ),
+                }
+            ),
+            # Envelope-less SYSTEM_MESSAGE + untagged coordinator follow-up.
+            json.dumps(
+                {
+                    "step_index": 5,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "[swarm] new board message #12",
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 6,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": _wrap_env("@mono-w Check edge cases and continue.", sender="coord-uuid"),
+                }
+            ),
+            # Turn 3: 630K (+210K delta above 420K Turn-1 baseline; allowed only because +40K grant is active!).
+            _planner_usage(7, inp=5_000, cache_read=625_000),
+        ]
+        full_tr.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        # Both horizon (+210K < +220K) and diff blast radius remain allowed.
+        self.assertIsNone(
+            check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file", cwd=str(repo))
+        )
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                edit_args, "", str(tr), tight_diff_cfg, conv_id="conv-mono-1", cwd=str(repo)
+            )
+        )
+
+        # Source deduplication check: seq #10 in read_board MUST NOT stack a second +40K grant!
+        # At +225K delta (645K total), bounded +40K extension (+220K cap) MUST be exhausted with <= 1,500-char msg.
+        rows_225k = [*rows, _planner_usage(8, inp=5_000, cache_read=640_000)]
+        full_tr.write_text("\n".join(rows_225k) + "\n", encoding="utf-8")
+        deny_225k = check_worker_context_horizon(
+            edit_args, "", str(tr), cfg, tool_name="edit_file", cwd=str(repo)
+        )
+        self.assertIsNotNone(deny_225k)
+        assert deny_225k is not None
+        self.assertIn("[worker.context_horizon_exceeded]", deny_225k["reason"])
+        self.assertIn("cap: +220K", deny_225k["reason"])
+        self.assertLessEqual(len(deny_225k["reason"]), 1_500)
+
+        # Hard delta ceiling (+300K above 420K baseline -> 720K) triggers [worker.hard_horizon_exceeded].
+        rows_300k = [*rows, _planner_usage(8, inp=5_000, cache_read=715_000)]
+        full_tr.write_text("\n".join(rows_300k) + "\n", encoding="utf-8")
+        deny_300k = check_worker_context_horizon(
+            edit_args, "", str(tr), cfg, tool_name="edit_file", cwd=str(repo)
+        )
+        self.assertIsNotNone(deny_300k)
+        assert deny_300k is not None
+        self.assertIn("[worker.hard_horizon_exceeded]", deny_300k["reason"])
+        self.assertIn("hard delta cap", deny_300k["reason"])
+        self.assertLessEqual(len(deny_300k["reason"]), 1_500)
+
+        # CHECKPOINT compaction resets Turn-1 baseline while keeping monotonic [allow-long-worker] active
+        # (so +210K growth after compaction is still allowed under the +220K cap).
+        rows_after_ckpt = [
+            *rows,
+            json.dumps({"step_index": 8, "type": "CHECKPOINT", "content": "compacted"}),
+            _planner_usage(9, inp=5_000, cache_read=55_000),  # 60K new Turn-1 baseline
+            _planner_usage(10, inp=5_000, cache_read=265_000),  # 270K (+210K delta < +220K)
+        ]
+        full_tr.write_text("\n".join(rows_after_ckpt) + "\n", encoding="utf-8")
+        self.assertIsNone(
+            check_worker_context_horizon(edit_args, "", str(tr), cfg, tool_name="edit_file", cwd=str(repo))
+        )
+
+        # Replay parity: replay preserves monotonic grant across wakeups & CHECKPOINT and enforces +220K cap.
+        replay_dir = self.tmp_dir / "replay_v042_mono"
+        replay_dir.mkdir()
+        replay_tr = replay_dir / "worker_mono.jsonl"
+        replay_rows = [
+            *rows_after_ckpt,
+            _planner_usage(
+                11,
+                inp=5_000,
+                cache_read=265_000,
+                tool_calls=[{"name": "edit_file", "args": edit_args}],
+            ),
+            _planner_usage(
+                12,
+                inp=5_000,
+                cache_read=285_000,  # 290K (+230K >= +220K cap -> blocked in replay)
+                tool_calls=[{"name": "edit_file", "args": edit_args}],
+            ),
+        ]
+        replay_tr.write_text("\n".join(replay_rows) + "\n", encoding="utf-8")
+        summary = replay_transcripts(replay_dir, cfg=cfg)
+        self.assertEqual(summary.rule_counts.get("worker.context_horizon_exceeded", 0), 1)
+
+        # Mid-flight [allow-large-diff] wakeup also persists monotonically across untagged follow-up & CHECKPOINT.
+        mid_dir = self.tmp_dir / "conv-mid-diff"
+        mid_dir.mkdir(parents=True)
+        mid_tr = mid_dir / "transcript.jsonl"
+        mid_full = mid_dir / "transcript_full.jsonl"
+        mid_full.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": _wrap_env(
+                                "You have just started. Your assignment (recorded on the board as #30 for @md):\n\n"
+                                "@md [builder-xhigh] Refactor mod.py.",
+                                sender="system",
+                            ),
+                        }
+                    ),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "turn 1"}),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": _wrap_env("@md [allow-large-diff] Approved refactor.", sender="coord-1"),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 3,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": _wrap_env(
+                                'Task id "conv-mid-diff/task-9" finished', sender="conv-mid-diff/task-9"
+                            ),
+                        }
+                    ),
+                    json.dumps({"step_index": 4, "type": "CHECKPOINT", "content": "compacted"}),
+                    json.dumps(
+                        {
+                            "step_index": 5,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": _wrap_env("@md Continue cleanup.", sender="coord-1"),
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(
+            check_worker_diff_blast_radius(
+                edit_args, "", str(mid_tr), tight_diff_cfg, conv_id="conv-mid-diff", cwd=str(repo)
+            )
+        )
+
+    def test_v042_swarm_wait_inflight_waiting_worker_and_live_first_summary(self) -> None:
+        """swarm_wait allows waiting on pending waiting workers, denies replied/killed, and sorts live first."""
+        tr_dir = self.tmp_dir / "coord_swarm_wait_v042"
+        tr_dir.mkdir(parents=True)
+        tr = tr_dir / "transcript.jsonl"
+        full_tr = tr_dir / "transcript_full.jsonl"
+
+        def _write_rows(rows: list[dict[str, object]]) -> None:
+            full_tr.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        # 1. Worker assigned via swarm(add) at seq 10, then swarm(status) reports waiting with last_post_seq=0
+        #    (has not replied yet) -> swarm_wait MUST ALLOW.
+        base_add_rows: list[dict[str, object]] = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Coordinate build."},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "swarm", "args": {"action": "add", "name": "worker-a", "brief": "[builder] Build."}}
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": json.dumps({"seq": 10, "name": "worker-a", "state": "working"}),
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "swarm", "args": {"action": "status"}}],
+            },
+            {
+                "step_index": 4,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": json.dumps(
+                    {
+                        "head": 10,
+                        "members": [{"name": "worker-a", "state": "waiting", "last_post_seq": 0}],
+                    }
+                ),
+            },
+        ]
+        _write_rows(base_add_rows)
+        self.assertEqual(
+            handle_swarm_wait({"since": 10}, "", str(tr), conv_id="coord-v42"),
+            {"decision": "allow"},
+        )
+
+        # 2. Coordinator posts follow-up @worker-a at seq 20; swarm(status) shows waiting with last_post_seq=12 (< 20)
+        #    -> still in-flight, so swarm_wait MUST ALLOW.
+        followup_rows = [
+            *base_add_rows,
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "post_message", "args": {"text": "@worker-a Run step 2."}}],
+            },
+            {"step_index": 6, "type": "GENERIC", "status": "DONE", "content": json.dumps({"seq": 20})},
+            {
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "swarm", "args": {"action": "status"}}],
+            },
+            {
+                "step_index": 8,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": json.dumps(
+                    {
+                        "head": 20,
+                        "members": [{"name": "worker-a", "state": "waiting", "last_post_seq": 12}],
+                    }
+                ),
+            },
+        ]
+        _write_rows(followup_rows)
+        self.assertEqual(
+            handle_swarm_wait({"since": 20}, "", str(tr), conv_id="coord-v42"),
+            {"decision": "allow"},
+        )
+
+        # 3. Once worker-a replies (read_board sees seq 21 >= assigned seq 20), swarm_wait MUST DENY.
+        replied_rows = [
+            *followup_rows,
+            {
+                "step_index": 9,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "read_board", "args": {"since": 20}}],
+            },
+            {
+                "step_index": 10,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": json.dumps(
+                    {
+                        "head": 21,
+                        "messages": [
+                            {"seq": 21, "agent": "worker-a", "text": "@coordinator [done] Step 2 complete."}
+                        ],
+                    }
+                ),
+            },
+            {
+                "step_index": 11,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "swarm", "args": {"action": "status"}}],
+            },
+            {
+                "step_index": 12,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": json.dumps(
+                    {
+                        "head": 21,
+                        "members": [{"name": "worker-a", "state": "waiting", "last_post_seq": 21}],
+                    }
+                ),
+            },
+        ]
+        _write_rows(replied_rows)
+        deny_replied = handle_swarm_wait({"since": 21}, "", str(tr), conv_id="coord-v42")
+        self.assertEqual(deny_replied["decision"], "deny")
+        self.assertIn("[swarm.wait_without_active_worker_denied]", deny_replied["reason"])
+
+        # 4. Killed worker with last_post_seq < assigned seq MUST STILL DENY (zero live workers).
+        killed_only_rows = [
+            *followup_rows,
+            {
+                "step_index": 9,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "swarm", "args": {"action": "status"}}],
+            },
+            {
+                "step_index": 10,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": json.dumps(
+                    {
+                        "head": 20,
+                        "members": [
+                            {"name": f"a-killed-{i}", "state": "killed", "last_post_seq": 5}
+                            for i in range(10)
+                        ]
+                        + [{"name": "worker-a", "state": "killed", "last_post_seq": 12}],
+                    }
+                ),
+            },
+        ]
+        _write_rows(killed_only_rows)
+        deny_killed = handle_swarm_wait({"since": 20}, "", str(tr), conv_id="coord-v42")
+        self.assertEqual(deny_killed["decision"], "deny")
+        self.assertIn("[swarm.wait_without_active_worker_denied]", deny_killed["reason"])
+        self.assertIn("(+3 more killed)", deny_killed["reason"])
+
+        # 5. Live workers sorted ahead of (+N killed) even when 10 killed workers sort earlier alphabetically.
+        mixed_rows = [
+            *replied_rows[:11],
+            {
+                "step_index": 11,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "swarm", "args": {"action": "status"}}],
+            },
+            {
+                "step_index": 12,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": json.dumps(
+                    {
+                        "head": 21,
+                        "members": [
+                            {"name": f"a-dead-{i}", "state": "killed", "last_post_seq": 2}
+                            for i in range(10)
+                        ]
+                        + [
+                            {"name": "worker-a", "state": "killed", "last_post_seq": 21},
+                            {"name": "z-live-1", "state": "waiting", "last_post_seq": 21},
+                            {"name": "z-live-2", "state": "waiting", "last_post_seq": 21},
+                        ],
+                    }
+                ),
+            },
+        ]
+        _write_rows(mixed_rows)
+        deny_mixed = handle_swarm_wait({"since": 21}, "", str(tr), conv_id="coord-v42")
+        self.assertEqual(deny_mixed["decision"], "deny")
+        self.assertIn("[swarm.wait_without_active_worker_denied]", deny_mixed["reason"])
+        self.assertIn("z-live-1=waiting, z-live-2=waiting (+11 killed)", deny_mixed["reason"])
+        self.assertNotIn("a-dead-0", deny_mixed["reason"])
 
 
 if __name__ == "__main__":

@@ -707,7 +707,7 @@ def _command_runs_suite_dispatch(cmd: str) -> bool:
 def _command_wires_child_worker_hooks(cmd: str) -> bool:
     if "--skip-stage" in cmd and "eutectic" in cmd:
         return False
-    return "suite_dispatch.py" in cmd or "eutectic_hook.py" in cmd
+    return "suite_dispatch.py" in cmd or "eutectic_hook.py" in cmd or "eutectic-shim" in cmd
 
 
 def install_workspace_hooks(
