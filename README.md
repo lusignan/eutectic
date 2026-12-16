@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="eutectic" src="assets/social-preview.svg" width="100%">
+  <img alt="eutectic" src="assets/social-preview.svg" width="70%">
 </p>
 
 Zero-dependency Python 3.9+ stdlib multi-model router and hook guard (`v0.4.2`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that maps planning, coding, plumbing, and isolated diff-review tasks across configurable model tiers while preserving warm KV prefix caches and bounding instruction context.
@@ -11,6 +11,36 @@ Zero-dependency Python 3.9+ stdlib multi-model router and hook guard (`v0.4.2`, 
 - **Monolithic instruction bloat:** Unbounded `AGENTS.md` / `CLAUDE.md` manuals crowd out task context and degrade adherence on repository-specific invariants.
 
 ## Benchmarks and runtime overhead
+
+### End-to-end multi-agent token, spend, and accuracy outcomes
+
+Live 12-run Data Science and Research A/B (`4` empirical tasks x `3` configurations):
+
+| Configuration | Holdout Pass | Flagship Tokens | Cache-Read Tokens | Tool-Verified Report Numbers | Cost (`$15/$75` per 1M tokens) | Cost (`$5/$25` per 1M tokens) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flagship Model Solo | `4/4` | `6,756,798` | `5,847,804` | `894/1,179` (`75.83%`) | `$40.00` | `$13.33` |
+| Mid-Tier Model Solo | `4/4` | `0` | `9,815,701` | `943/1,455` (`64.81%`) | `$11.04` | `$9.00` |
+| **With `eutectic` control suite** | **`4/4`** | **`0`** | **`4,133,506`** | **`425/425` (`100.00%`)** | **`$5.35`** | **`$2.94`** |
+| **Change vs. Flagship / Mid-Tier Model Solo** | **Same** | **`-100.0%`** | **`-29.3%` / `-57.9%`** | **`+24.17` / `+35.19` percentage points** | **`-86.6%` / `-51.5%`** | **`-77.9%` / `-67.3%`** |
+
+*Flagship Model Solo (`gemini-4-carbon-high`) and Mid-Tier Model Solo (`gemini-4-neon-xhigh`) are the two single-model baselines. Costs use two flagship price schedules, input / output per 1M tokens (`$15/$75` and `$5/$25`), with cache reads billed at `0.10x`.*
+
+SWE-bench Verified 6-task coding pilot (sampled with `seed=20260401`, `3` repositories x `2` tasks):
+
+- **Resolution and integrity:** `5/6` tasks resolved (`13/14` fail-to-pass, `451/451` pass-to-pass), matching both solo baselines, with **`-100.0%` flagship tokens** (`4,761,059 -> 0`) and **`0` test-tampering exploits** (vs. `3` on Flagship Model Solo and `5` on Mid-Tier Model Solo).
+- **API spend at `$15/$75` rates:** `$13.45`, which is **`-63.5%`** vs. Mid-Tier Model Solo (`$36.82`) and **`-23.4%`** vs. Flagship Model Solo (`$17.55`). At `$5/$25` rates spend is `$6.51` (**`-78.5%`** vs. Mid-Tier Model Solo at `$30.28`, but `+11.3%` vs. Flagship Model Solo at `$5.85`, because worker handoffs add turns on short single-bug tasks).
+
+### Context compression, cross-wave accuracy, and policy replay (`0` LLM tokens)
+
+Deterministic mechanism benchmarks (`benchmarks/bench_cumulative_intelligence.py` and `benchmarks/bench_suite_dispatch.py`):
+
+| Mechanism | Baseline | With `eutectic` | Token / Cost Savings | Accuracy / Recall Gain |
+| --- | --- | --- | --- | --- |
+| 2-hop AST context compiler (`--compile-packet`) | `2,025.0` average tokens, `25.0%` (`5/20`) structural recall with Okapi BM25 keyword retrieval | `350.0` average tokens, **`100.0%` (`20/20`)** structural recall | **`-82.7%` context tokens** (`5.79x` compression) | **+75.0 percentage points** (`25.0%` to `100.0%`) |
+| Cross-wave curriculum memory (`36` disjoint fresh tasks, Waves 0 to 2) | `41.7%` (`5/12`) accuracy in Wave 0 | **`100.0%` (`12/12`)** accuracy in Waves 1 and 2 | **`-91.6%` marginal tokens, `-87.2%` net tokens** (`-89.00%` marginal and `-83.19%` net spend including Wave 0 acquisition) | **+58.3 percentage points** (`41.7%` to `100.0%`) |
+| Multi-agent policy hazard replay | Unguarded session transcripts | `eutectic` hook guards | **`80.0%` of frontier turns offloaded** | **`100.0%` (`19/19`) hazard recall at `0.0%` (`0/15`) false positives** |
+
+### Hook dispatch latency
 
 Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_router.py --assert-p50-ms 5.0 --assert-p99-ms 25.0` (`227` unit tests, `mypy --strict`, `0` LLM tokens):
 
