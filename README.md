@@ -1,6 +1,53 @@
-# eutectic
+<p align="left">
+  <a href="#readme"><img alt="eutectic" src="assets/logo-header.svg" height="60"></a>
+</p>
 
 Zero-dependency Python 3.9+ stdlib multi-model router and hook guard (`v0.4.2`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that maps planning, coding, plumbing, and isolated diff-review tasks across configurable model tiers while preserving warm KV prefix caches and bounding instruction context.
+
+## Why this exists
+
+- **Frontier quota burn vs. cold prefix-cache thrashing:** Running every mechanical subagent turn on a frontier model exhausts token budgets, while blindly stepping down mid-session to a smaller model discards warm KV prefix caches and forces expensive cold prefill on subsequent turns.
+- **Self-grading builder bias:** Letting the same model instance that authored a diff review its own changes inside the same conversation context produces rubber-stamp approvals of subtle boundary regressions.
+- **Monolithic instruction bloat:** Unbounded `AGENTS.md` / `CLAUDE.md` manuals crowd out task context and degrade adherence on repository-specific invariants.
+
+## Benchmarks and runtime overhead
+
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_router.py --assert-p50-ms 5.0 --assert-p99-ms 25.0` (`227` unit tests, `mypy --strict`, `0` LLM tokens):
+
+| Execution Mode | Runs | Median (p50) | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Warm resident in-process routing (`eutectic.decide()` Python API, 7 router workloads) | 2,000 | `0.321 ms` | `0.556 ms` | `0.615 ms` |
+| Cold CLI subprocess invocation (includes OS spawn and CPython startup) | 20 | `63.502 ms` | `64.377 ms` | `64.414 ms` |
+
+## How it works
+
+1. **Code-span and negation-safe lexical routing:** Strips fenced/inline code spans and evaluates bounded negation windows before matching task keywords or human model-family overrides (`extract_audit_family_override()`), preventing quoted identifiers or negated clauses (`"do not use..."`) from misfiring tier transitions.
+2. **KV prefix-cache step-down hysteresis:** Vetoes a downward tier switch over a warm prefix of length `T_prefix` whenever cached frontier continuation costs less than paying cold prefill on the smaller model plus expected re-escalation prefill:
+   `C_cached_in(M_L) * T_prefix + C_out(M_L) * T_out < C_cold_in(M_S) * T_prefix + C_out(M_S) * T_out + P_escalate * C_cold_in(M_L) * T_prefix`.
+3. **Isolated cross-family diff review & bounded context maps:** Enforces a `<= 7,000 B` instruction-map cap on `rules/AGENTS.md`, blocks in-place self-grading (`audit.model_switch_self_grade_denied`), and compiles 2-hop AST context slices for isolated `[cross-audit]` / `[triad-audit]` dispatches stripped of builder chat history.
+
+| Surface | Name | Behavior |
+| --- | --- | --- |
+| Flag | `--explain` | Explain routing for one worker brief (`--name`, `--brief`, `--model`). |
+| Flag | `--pretty` | Print a human-readable summary instead of JSON. |
+| Flag | `--harness {auto,antigravity,claude-code,gemini-cli}` | Select the hook schema used for the response. |
+| Flag | `--preset {antigravity,claude-code,cost-optimal,multi-provider}` | Select a named model pool. |
+| Flag | `--cwd CWD` | Workspace directory used to discover `.agents/eutectic.json`. |
+| Flag | `--replay PATH` | Read-only replay of a JSONL transcript file or directory (`--max-files N`, `--json`). |
+| Flag | `--audit-packet` | Build an isolated diff audit packet (`--base REF`, `--spec PATH`, `--verify-cmd CMD`). |
+| Flag | `--compile-packet REPO_DIR` | Compile a 2-hop AST closure packet for an issue (`--issue TEXT`). |
+| Flag | `--doctor` | Check `hooks.json` path resolution and cross-harness synthetic replays. |
+| Flag | `--install-workspace-hooks` | Idempotently wire `suite_dispatch.py` into `.agents/hooks.json` (`--dry-run` to preview). |
+| Flag | `--self-test` | Verify config and CLI load cleanly without reading `stdin`. |
+| Decision code | `grunt.explicit_tag` | `[grunt]` / `[grunt-low]` tag routes to the matching fast tier. |
+| Decision code | `grunt.heuristic` | Untagged plumbing or mechanical brief routes to the grunt tier. |
+| Decision code | `carbon.coding_loop_redirect` | Architect coding loop redirects to the builder tier (`[builder-high]`). |
+| Decision code | `default.alloy_classify` | Fallback classification when no earlier rule fires. |
+| Decision code | `scout.tag_high` | `[scout]` digest routes to the disposable builder tier. |
+| Decision code | `cross_audit.forensic` | Authorized `[cross-audit]` review routes to a separate model family. |
+| Decision code | `audit.model_switch_self_grade_denied` | In-place builder-to-auditor model switch is denied. |
+| Decision code | `swarm.cache_hysteresis_veto` | Mid-task step-down on a warm transcript (`>= 64 KB`) is vetoed; `[allow-stepdown]` overrides. |
+| Decision code | `read.unchanged_duplicate_denied` | Repeated read of an unchanged large file is denied. |
 
 ## Quickstart and hook setup
 
@@ -126,51 +173,6 @@ git clone https://github.com/lusignan/eutectic.git ~/.gemini/config/plugins/eute
   }
 }
 ```
-
-## Why this exists
-
-- **Frontier quota burn vs. cold prefix-cache thrashing:** Running every mechanical subagent turn on a frontier model exhausts token budgets, while blindly stepping down mid-session to a smaller model discards warm KV prefix caches and forces expensive cold prefill on subsequent turns.
-- **Self-grading builder bias:** Letting the same model instance that authored a diff review its own changes inside the same conversation context produces rubber-stamp approvals of subtle boundary regressions.
-- **Monolithic instruction bloat:** Unbounded `AGENTS.md` / `CLAUDE.md` manuals crowd out task context and degrade adherence on repository-specific invariants.
-
-## How it works
-
-1. **Code-span and negation-safe lexical routing:** Strips fenced/inline code spans and evaluates bounded negation windows before matching task keywords or human model-family overrides (`extract_audit_family_override()`), preventing quoted identifiers or negated clauses (`"do not use..."`) from misfiring tier transitions.
-2. **KV prefix-cache step-down hysteresis:** Vetoes a downward tier switch over a warm prefix of length `T_prefix` whenever cached frontier continuation costs less than paying cold prefill on the smaller model plus expected re-escalation prefill:
-   `C_cached_in(M_L) * T_prefix + C_out(M_L) * T_out < C_cold_in(M_S) * T_prefix + C_out(M_S) * T_out + P_escalate * C_cold_in(M_L) * T_prefix`.
-3. **Isolated cross-family diff review & bounded context maps:** Enforces a `<= 7,000 B` instruction-map cap on `rules/AGENTS.md`, blocks in-place self-grading (`audit.model_switch_self_grade_denied`), and compiles 2-hop AST context slices for isolated `[cross-audit]` / `[triad-audit]` dispatches stripped of builder chat history.
-
-| Surface | Name | Behavior |
-| --- | --- | --- |
-| Flag | `--explain` | Explain routing for one worker brief (`--name`, `--brief`, `--model`). |
-| Flag | `--pretty` | Print a human-readable summary instead of JSON. |
-| Flag | `--harness {auto,antigravity,claude-code,gemini-cli}` | Select the hook schema used for the response. |
-| Flag | `--preset {antigravity,claude-code,cost-optimal,multi-provider}` | Select a named model pool. |
-| Flag | `--cwd CWD` | Workspace directory used to discover `.agents/eutectic.json`. |
-| Flag | `--replay PATH` | Read-only replay of a JSONL transcript file or directory (`--max-files N`, `--json`). |
-| Flag | `--audit-packet` | Build an isolated diff audit packet (`--base REF`, `--spec PATH`, `--verify-cmd CMD`). |
-| Flag | `--compile-packet REPO_DIR` | Compile a 2-hop AST closure packet for an issue (`--issue TEXT`). |
-| Flag | `--doctor` | Check `hooks.json` path resolution and cross-harness synthetic replays. |
-| Flag | `--install-workspace-hooks` | Idempotently wire `suite_dispatch.py` into `.agents/hooks.json` (`--dry-run` to preview). |
-| Flag | `--self-test` | Verify config and CLI load cleanly without reading `stdin`. |
-| Decision code | `grunt.explicit_tag` | `[grunt]` / `[grunt-low]` tag routes to the matching fast tier. |
-| Decision code | `grunt.heuristic` | Untagged plumbing or mechanical brief routes to the grunt tier. |
-| Decision code | `carbon.coding_loop_redirect` | Architect coding loop redirects to the builder tier (`[builder-high]`). |
-| Decision code | `default.alloy_classify` | Fallback classification when no earlier rule fires. |
-| Decision code | `scout.tag_high` | `[scout]` digest routes to the disposable builder tier. |
-| Decision code | `cross_audit.forensic` | Authorized `[cross-audit]` review routes to a separate model family. |
-| Decision code | `audit.model_switch_self_grade_denied` | In-place builder-to-auditor model switch is denied. |
-| Decision code | `swarm.cache_hysteresis_veto` | Mid-task step-down on a warm transcript (`>= 64 KB`) is vetoed; `[allow-stepdown]` overrides. |
-| Decision code | `read.unchanged_duplicate_denied` | Repeated read of an unchanged large file is denied. |
-
-## Benchmarks and runtime overhead
-
-Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_router.py --assert-p50-ms 5.0 --assert-p99-ms 25.0` (`227` unit tests, `mypy --strict`, `0` LLM tokens):
-
-| Execution Mode | Runs | Median (p50) | p95 | p99 |
-| --- | ---: | ---: | ---: | ---: |
-| Warm resident in-process routing (`eutectic.decide()` Python API, 7 router workloads) | 2,000 | `0.321 ms` | `0.556 ms` | `0.615 ms` |
-| Cold CLI subprocess invocation (includes OS spawn and CPython startup) | 20 | `63.502 ms` | `64.377 ms` | `64.414 ms` |
 
 ## Explicit non-goals and limitations
 
