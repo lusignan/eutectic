@@ -1,5 +1,5 @@
-<p align="left">
-  <a href="#readme"><img alt="eutectic" src="assets/logo-header.svg" height="60"></a>
+<p align="center">
+  <img alt="eutectic" src="assets/social-preview.svg" width="100%">
 </p>
 
 Zero-dependency Python 3.9+ stdlib multi-model router and hook guard (`v0.4.2`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that maps planning, coding, plumbing, and isolated diff-review tasks across configurable model tiers while preserving warm KV prefix caches and bounding instruction context.
@@ -180,8 +180,6 @@ git clone https://github.com/lusignan/eutectic.git ~/.gemini/config/plugins/eute
 - **Bounded lexical rules, not full natural-language syntactic parsing:** Code-fence stripping and fixed-window negation guards handle explicit overrides (`"skip opus"`, `"use gemini"`) deterministically at `0` LLM tokens, but unusual nested double negatives or multi-clause sarcasm can bypass window heuristics.
 - **Optional multi-wave extensions are opt-in:** Core routing requires only `.agents/eutectic.json`; optional AST context slicing and cross-wave curriculum ledgers in `v0.4.2` are auxiliary stdlib helpers rather than replacements for repository test suites.
 
-## Architecture docs and provenance
+## Architecture
 
 See [`docs/`](docs/) and [`examples/`](examples/) for multi-provider presets, routing decision codes, and optional extension benchmarks.
-
-Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
