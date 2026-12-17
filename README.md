@@ -12,16 +12,16 @@ Zero-dependency Python 3.9+ stdlib multi-model router and hook guard (`v0.4.2`, 
 
 ## Benchmarks and runtime overhead
 
-### End-to-end multi-agent token, spend, and accuracy outcomes
+### Exploratory end-to-end multi-agent workflow pilots
 
-Live 12-run Data Science and Research A/B (`4` empirical tasks x `3` configurations):
+Exploratory 12-run Data Science and Research pilot (`4` empirical tasks x `3` configurations):
 
 | Configuration | Holdout Pass | Flagship Tokens | Cache-Read Tokens | Tool-Verified Report Numbers | Cost (`$15/$75` per 1M tokens) | Cost (`$5/$25` per 1M tokens) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Flagship Model Solo | `4/4` | `6,756,798` | `5,847,804` | `894/1,179` (`75.83%`) | `$40.00` | `$13.33` |
 | Mid-Tier Model Solo | `4/4` | `0` | `9,815,701` | `943/1,455` (`64.81%`) | `$11.04` | `$9.00` |
 | **With `eutectic` control suite** | **`4/4`** | **`0`** | **`4,133,506`** | **`425/425` (`100.00%`)** | **`$5.35`** | **`$2.94`** |
-| **Change vs. Flagship / Mid-Tier Model Solo** | **Same** | **`-100.0%`** | **`-29.3%` / `-57.9%`** | **`+24.17` / `+35.19` percentage points** | **`-86.6%` / `-51.5%`** | **`-77.9%` / `-67.3%`** |
+| **Change vs. Flagship / Mid-Tier Model Solo** | **Same** | **`-100.0%`** | **`-29.3%` / `-57.9%`** | **`0` ungrounded (`epistemic-hooks` strict `Stop` gate)** | **`-86.6%` / `-51.5%`** | **`-77.9%` / `-67.3%`** |
 
 *Flagship Model Solo (`gemini-4-carbon-high`) and Mid-Tier Model Solo (`gemini-4-neon-xhigh`) are the two single-model baselines. Costs use two flagship price schedules, input / output per 1M tokens (`$15/$75` and `$5/$25`), with cache reads billed at `0.10x`.*
 
@@ -55,6 +55,8 @@ Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_rou
 2. **KV prefix-cache step-down hysteresis:** Vetoes a downward tier switch over a warm prefix of length `T_prefix` whenever cached frontier continuation costs less than paying cold prefill on the smaller model plus expected re-escalation prefill:
    `C_cached_in(M_L) * T_prefix + C_out(M_L) * T_out < C_cold_in(M_S) * T_prefix + C_out(M_S) * T_out + P_escalate * C_cold_in(M_L) * T_prefix`.
 3. **Isolated cross-family diff review & bounded context maps:** Enforces a `<= 7,000 B` instruction-map cap on `rules/AGENTS.md`, blocks in-place self-grading (`audit.model_switch_self_grade_denied`), and compiles 2-hop AST context slices for isolated `[cross-audit]` / `[triad-audit]` dispatches stripped of builder chat history.
+
+Every CLI flag and routing decision code below was checked against `eutectic --help` and `eutectic --self-test`:
 
 | Surface | Name | Behavior |
 | --- | --- | --- |
@@ -111,7 +113,7 @@ Drop `.agents/eutectic.json` at your repository root (linked git worktrees inher
 }
 ```
 
-- **Routine coding and plumbing -> medium tier:** Briefs matching `plumbing_grunt_keywords` or tagged `[builder-high]` route to your medium tier (for example `sonnet` in `claude-code`, `claude-sonnet-5-5-high` in `antigravity`, or `claude-sonnet-4-5` in `multi-provider`).
+- **Routine coding and plumbing -> medium tier:** Briefs matching `plumbing_grunt_keywords` or tagged `[builder-high]` route to your medium tier (for example `sonnet` in `claude-code`, `claude-sonnet-5-5-high` in `antigravity`, or `claude-sonnet-5-5` in `multi-provider`).
 - **Mechanical formatting and release chores -> fast tier:** Briefs matching `light_grunt_keywords` without code-mutation verbs (or tagged `[grunt-low]`) route to `models.grunt_low`.
 - **Core algorithms -> frontier tier:** Briefs touching `core_code_build_keywords` upgrade to `models.builder_xhigh` even if a caller requested a lower tier.
 
@@ -213,3 +215,5 @@ git clone https://github.com/lusignan/eutectic.git ~/.gemini/config/plugins/eute
 ## Architecture
 
 See [`docs/`](docs/) and [`examples/`](examples/) for multi-provider presets, routing decision codes, and optional extension benchmarks.
+
+Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
