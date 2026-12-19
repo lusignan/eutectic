@@ -1,6 +1,6 @@
 # `eutectic` architecture
 
-This document specifies the internal architecture of `eutectic` (`v0.4.2`): its tri-harness hook adapter (**Claude Code**, **Google Antigravity**, and **Gemini CLI**), its core **Alloy** (`eutectic.alloy`) 8-stage routing policy and elastic topology selector, negation-safe text extraction, dual-window quota state machine with pace-deficit convexity and per-pool `900s` transient `429` cooldown isolation, Layer-3 POLA and Turn-1 delta context-hygiene guards, AST-enriched isolated audit packets, HMAC-authenticated cumulative intelligence (`store`, `economics`, `compiler`, `dyad`, `certificates`), zero-lockout `AF_UNIX` daemon transport (`daemon` / `eutectic_shim.c`), and cross-platform persistence contract.
+This document specifies the internal architecture of `eutectic` (`v0.4.3`): its tri-harness hook adapter (**Claude Code**, **Google Antigravity**, and **Gemini CLI**), its core **Alloy** (`eutectic.alloy`) 8-stage routing policy and elastic topology selector, negation-safe text extraction, dual-window quota state machine with pace-deficit convexity and per-pool `900s` transient `429` cooldown isolation, Layer-3 POLA and Turn-1 delta context-hygiene guards, AST-enriched isolated audit packets, HMAC-authenticated cumulative intelligence (`store`, `economics`, `compiler`, `dyad`, `certificates`), zero-lockout `AF_UNIX` daemon transport (`daemon` / `eutectic_shim.c`), and cross-platform persistence contract.
 
 ---
 
@@ -85,9 +85,10 @@ flowchart TD
     EX -- "No" --> S1{"Stage 1: Header\n[grunt] / [grunt-low] / [q-scout]?"}
     S1 -- "[q-scout] / [scout-low]" --> R_QS["Failover Grunt Low\nrule: scout.tag_quarantined_low"]
     S1 -- "[grunt*]" --> R_G1["Grunt <-> Failover\nrule: grunt.explicit_tag"]
-    S1 -- "No" --> S2{"Stage 2: Superseded Argon\nor Pareto-dominated Hydrogen XHigh?"}
+    S1 -- "No" --> S2{"Stage 2: Superseded Argon,\nsuperseded Hydrogen, or Pareto-dominated Hydrogen XHigh?"}
     S2 -- "Argon" --> R_ARG["Alloy Classify\nrule: argon.superseded"]
-    S2 -- "Hydrogen XHigh" --> R_HX["Alloy Rewrite\nrule: hydrogen.xhigh_pareto_rewrite"]
+    S2 -- "Hydrogen (Helium pool)" --> R_HS["Helium Tier Rewrite\nrule: hydrogen.superseded"]
+    S2 -- "Hydrogen XHigh (legacy pool)" --> R_HX["Alloy Rewrite\nrule: hydrogen.xhigh_pareto_rewrite"]
     S2 -- "No" --> S3{"Stage 3: Untagged\nGrunt Task?"}
     S3 -- "Yes" --> R_G3["Grunt <-> Failover\nrule: grunt.heuristic"]
     S3 -- "No" --> S4{"Stage 4: [cross-audit]/[triad-audit],\nExplicit Architect, or [architect*]/[carbon*]?"}
@@ -120,6 +121,12 @@ flowchart TD
 - **Tier B (Substantive Code Builds):** `[builder]`, `[neon]`, or untagged substantive briefs (`is_substantive_builder_task()`). Runs on `builder_xhigh` at `>= dyn_sub` and steps down to `builder_high` below `dyn_sub`.
 - **Tier C (`[scout]`, Light Tweaks, Explicit High & Exclusivity Plumbing):** `[scout]` (`scout.tag_high` -> `builder_high`), explicit `[builder-high]`/`[neon-high]`, small untagged tweaks, and full-exclusivity plumbing. Quarantined `[q-scout]`/`[scout-low]` routes to `failover_grunt_low` (`scout.tag_quarantined_low`), and Pareto-dominated `gemini-4-hydrogen-xhigh` rewrites via `hydrogen.xhigh_pareto_rewrite`.
 - **Warm-Cache Hysteresis Veto (`swarm.cache_hysteresis_veto`):** On `swarm(action="model")`, switching a warm worker (`transcript >= cache_hysteresis_transcript_bytes`, default `64 KB`) **downward** (for example `builder_xhigh` -> `builder_high` or `grunt_*`) is vetoed so hosts do not cold-rebuild KV caches mid-trajectory (override `[allow-stepdown]` or spawn a fresh worker instead). Cold (`< 64 KB`) step-downs (`swarm.model_stepdown`) and upward escalations (`swarm.model_escalation`, e.g. `builder_high` -> `builder_xhigh`) remain allowed, while in-place Builder/Grunt -> Auditor switches stay blocked (`audit.model_switch_self_grade_denied`).
+
+### Gemini Helium Tiers, `hydrogen.superseded` & AI-Credits Overage (`config.py`, `alloy.py`, `quota.py`)
+
+- **Helium presets & tiers:** The `antigravity` preset (`ModelPool` defaults) routes `builder_high` (`neon_high`), `failover_grunt_high` (`hydrogen_high`), `failover_grunt_low` (`hydrogen_low`), and `failover_builder_high` to `gemini-helium-high` / `gemini-helium-low`; `cost-optimal` pins the same Helium Grunt slots plus `sonnet_low` and `failover_builder_xhigh` (`gemini-helium-xhigh`). Helium exposes four tiers (`xhigh`, `high`, `medium`, `low`) with their own `ModelEfficiencyProfile` entries and display aliases (for example `Gemini Helium (Low)`). `_gemini_tier_rank()` orders capacity as carbon (6) > neon-xhigh (5) > neon-high (4) > helium-xhigh (3) > helium-high (2) > helium-medium (1) > helium-low (0), with legacy Hydrogen ranked alongside, so the warm-cache hysteresis veto still detects downward switches. A switch to a non-XHigh Helium ID is routed as a Grunt tier (`swarm.model_stepdown`).
+- **`hydrogen.superseded` (Stage 2):** When the active pool uses Helium (`_pool_uses_helium()`), any legacy `gemini-4-hydrogen-<tier>` request is rewritten to the matching `gemini-helium-<tier>` (`_helium_successor_for_hydrogen()`). The rewrite is skipped for authorized `[cross-audit]` workers that explicitly request Hydrogen or Gemini as the isolated-context auditor. Pools that pin legacy Hydrogen IDs keep the original `hydrogen.xhigh_pareto_rewrite` behavior.
+- **`respect_ai_credits_overage` (default `true`):** `ai_credits_overage_respected()` returns `True` when active AI-credits overage is observed (an explicit `ai_credits_active` argument wins over the cached `swarm(models)` observation). For `swarm` `add` / `model` actions without a bypass turn flag, `explain_swarm_route()` then treats the Gemini pool as healthy (`gem_rem = 1.0`), which suppresses percentage-based quota failover and pace-deficit floor downgrades. HTTP 429 cooldowns and explicit exhaustion turn flags stay authoritative. Set the threshold to `false` to restore pure quota-percentage routing.
 
 ### Layer-3 POLA, Context Hygiene, Isolated-Context Audits & Turn-1 Delta Horizons
 
@@ -232,7 +239,7 @@ All state writes use sibling temporary files (`tempfile.mkstemp`) + `os.replace(
 
 ---
 
-## 7. Cumulative Intelligence, Blinded Consensus & Low-Latency Transport (`v0.4.0` to `v0.4.2`)
+## 7. Cumulative Intelligence, Blinded Consensus & Low-Latency Transport (`v0.4.0` to `v0.4.3`)
 
 ### Authenticated Store & Exact Lifecycle Economics (`store.py`, `economics.py`)
 
@@ -257,7 +264,7 @@ All state writes use sibling temporary files (`tempfile.mkstemp`) + `os.replace(
 
 ## 8. Measured Latency Profile (`benchmarks/`)
 
-Measured live on **Python 3.14.3 (`Darwin arm64`, `0` LLM tokens)** across `benchmarks/bench_router.py`, `benchmarks/bench_suite_dispatch.py --require-all-stages --assert-replay`, and `benchmarks/bench_cumulative_intelligence.py --assert-all` (`227` unit tests, `27,053` canonical `src/eutectic/` LOC plus `530` LOC across `11` `src/model_router/` shim files). Sub-millisecond latencies apply to **warm in-process `eutectic.decide()`** calls (`0.292 ms` p50, `0.501 ms` p95, `0.558 ms` p99, `3,739` ops/s, max workload p50 `0.496 ms`), while compiled C11 daemon CLI hooks (`eutectic-shim` + `FramedSuiteDaemon`) sustain `2.455 ms` p50 across all five control-plane stages (`42.32x` faster than cold `103.893 ms` Python CLI):
+Measured live on **Python 3.14.3 (`Darwin arm64`, `0` LLM tokens)** across `benchmarks/bench_router.py`, `benchmarks/bench_suite_dispatch.py --require-all-stages --assert-replay`, and `benchmarks/bench_cumulative_intelligence.py --assert-all` (`256` unit tests, `27,053` canonical `src/eutectic/` LOC plus `530` LOC across `11` `src/model_router/` shim files). Sub-millisecond latencies apply to **warm in-process `eutectic.decide()`** calls (`0.292 ms` p50, `0.501 ms` p95, `0.558 ms` p99, `3,739` ops/s, max workload p50 `0.496 ms`), while compiled C11 daemon CLI hooks (`eutectic-shim` + `FramedSuiteDaemon`) sustain `2.455 ms` p50 across all five control-plane stages (`42.32x` faster than cold `103.893 ms` Python CLI):
 
 | Benchmark Harness and Workload | Iterations | Median (p50, ms) | p95 (ms) | p99 (ms) | Throughput or Speedup | LLM Tokens |
 |---|---:|---:|---:|---:|---|---:|

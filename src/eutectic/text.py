@@ -110,6 +110,7 @@ UNMENTIONED_POST_OVERRIDE_FLAGS: frozenset[str] = frozenset({
 _WORKER_TAG_RE = re.compile(
     r"\[(?:grunt-low|grunt|q-scout|scout-low|scout|swarm-monitor"
     r"|neon-kernel|neon-research|neon-dyad|neon-high|neon"
+    r"|helium-xhigh|helium-high|helium-low|helium"
     r"|builder-xhigh|builder-research|builder-dyad|builder-high|builder"
     r"|carbon-build|carbon-dyad|carbon-neon-code|carbon-neon|carbon"
     r"|architect-build|architect-dyad|architect-builder-code|architect-builder-only|architect"
@@ -204,9 +205,10 @@ _OR_NOR_SUFFIX_RE = re.compile(r"\b(?:or|nor)\s+$", re.IGNORECASE)
 _AUDIT_OVERRIDE_PHRASE_RE = re.compile(
     r"\b(?:"
     r"(?P<neon>use\s+(?:gemini(?:-4)?-)?neon(?:-(?:high|xhigh|low))?)"
+    r"|(?P<helium>use\s+(?:gemini[-\s])?helium(?:-(?:high|xhigh|medium|low))?)"
     r"|(?P<hydrogen>use\s+(?:gemini(?:-4)?-)?hydrogen(?:-(?:high|xhigh|low))?)"
     r"|(?P<carbon>use\s+(?:gemini(?:-4)?-)?carbon(?:-(?:high|xhigh|low))?)"
-    r"|(?P<gemini>use\s+gemini(?:-4(?:-(?:carbon|neon|hydrogen)(?:-(?:high|xhigh|low))?)?)?)"
+    r"|(?P<gemini>use\s+gemini(?:-4(?:-(?:carbon|neon|hydrogen|helium)(?:-(?:high|xhigh|medium|low))?)?)?)"
     r"|(?P<instead>instead\s+of\s+(?:claude\s+|claude-)?(?:opus|claude)(?:-[\w.-]+)?)"
     r"|(?P<skip>skip(?:ping)?\s+(?:claude\s+|claude-)?(?:opus|claude)(?:-[\w.-]+)?)"
     r")(?![-\w])",
@@ -291,7 +293,7 @@ def is_code_scoped_exclusive(
 def extract_audit_family_override(text: str) -> str | None:
     """Parse an explicit plain-English audit family override from genuine human turn input.
 
-    Returns ``"neon"``, ``"hydrogen"``, ``"gemini"``, or ``None``. Ignores fenced/inline
+    Returns ``"neon"``, ``"hydrogen"``, ``"helium"``, ``"gemini"``, or ``None``. Ignores fenced/inline
     code spans, ``<SYSTEM_MESSAGE>`` envelopes, worker-assignment boilerplate, and negated
     clauses (e.g. ``"do not use gemini"``, ``"don't skip opus"``, ``"never skip claude"``).
     """
@@ -318,7 +320,7 @@ def extract_audit_family_override(text: str) -> str | None:
             elif _NEGATED_CLAUSE_ACTION_RE.search(prefix) and _OR_NOR_SUFFIX_RE.search(prefix):
                 continue
 
-            if kind in ("neon", "hydrogen", "carbon"):
+            if kind in ("neon", "hydrogen", "helium", "carbon"):
                 specific_choice = kind
             elif kind in ("gemini", "instead", "skip"):
                 has_generic_gemini = True

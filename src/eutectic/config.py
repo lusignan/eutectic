@@ -268,6 +268,8 @@ _MODEL_ROLE_ALIASES: dict[str, str] = {
     "grunt_low": "sonnet_low",
     "failover_grunt_high": "hydrogen_high",
     "failover_grunt_low": "hydrogen_low",
+    "helium_high": "hydrogen_high",
+    "helium_low": "hydrogen_low",
     "failover_builder_xhigh": "failover_builder_xhigh",
     "failover_builder_high": "failover_builder_high",
     "forensic": "opus",
@@ -347,6 +349,10 @@ _INT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "short_task_max_brief_chars",
 })
 
+_BOOL_THRESHOLD_FIELDS: frozenset[str] = frozenset({
+    "respect_ai_credits_overage",
+})
+
 _FLOAT_THRESHOLD_FIELDS: frozenset[str] = frozenset({
     "quota_cache_ttl_seconds",
     "legacy_exhausted_grace_seconds",
@@ -368,14 +374,14 @@ class ModelPool:
 
     carbon: str = "gemini-4-carbon-high"
     neon_xhigh: str = "gemini-4-neon-xhigh"
-    neon_high: str = "gemini-4-neon-high"
+    neon_high: str = "gemini-helium-high"
     sonnet_high: str = "claude-sonnet-5-5-high"
     sonnet_low: str = "claude-sonnet-5-5-low"
-    hydrogen_high: str = "gemini-4-hydrogen-high"
-    hydrogen_low: str = "gemini-4-hydrogen-low"
+    hydrogen_high: str = "gemini-helium-high"
+    hydrogen_low: str = "gemini-helium-low"
     opus: str = "claude-opus-5-5-high"
     failover_builder_xhigh: str = "gemini-4-neon-xhigh"
-    failover_builder_high: str = "gemini-4-neon-high"
+    failover_builder_high: str = "gemini-helium-high"
 
     @property
     def architect(self) -> str:
@@ -503,6 +509,38 @@ MODEL_EFFICIENCY_PROFILES: dict[str, ModelEfficiencyProfile] = {
         cached_input_usd_per_mtok=0.03,
         output_usd_per_mtok=2.50,
     ),
+    "gemini-helium-xhigh": ModelEfficiencyProfile(
+        model_id="gemini-helium-xhigh",
+        empirical_turns_ratio=1.55,
+        empirical_output_tokens_per_turn=1_320.0,
+        input_usd_per_mtok=1.50,
+        cached_input_usd_per_mtok=0.15,
+        output_usd_per_mtok=7.55,
+    ),
+    "gemini-helium-high": ModelEfficiencyProfile(
+        model_id="gemini-helium-high",
+        empirical_turns_ratio=1.25,
+        empirical_output_tokens_per_turn=840.0,
+        input_usd_per_mtok=1.50,
+        cached_input_usd_per_mtok=0.15,
+        output_usd_per_mtok=7.55,
+    ),
+    "gemini-helium-medium": ModelEfficiencyProfile(
+        model_id="gemini-helium-medium",
+        empirical_turns_ratio=1.12,
+        empirical_output_tokens_per_turn=630.0,
+        input_usd_per_mtok=1.50,
+        cached_input_usd_per_mtok=0.15,
+        output_usd_per_mtok=7.55,
+    ),
+    "gemini-helium-low": ModelEfficiencyProfile(
+        model_id="gemini-helium-low",
+        empirical_turns_ratio=1.00,
+        empirical_output_tokens_per_turn=420.0,
+        input_usd_per_mtok=1.50,
+        cached_input_usd_per_mtok=0.15,
+        output_usd_per_mtok=7.55,
+    ),
     "sonnet": ModelEfficiencyProfile(
         model_id="sonnet",
         empirical_turns_ratio=1.00,
@@ -588,6 +626,10 @@ _EFFICIENCY_DISPLAY_ALIASES: dict[str, str] = {
     "gemini 4 hydrogen (xhigh)": "gemini-4-hydrogen-xhigh",
     "gemini 4 hydrogen (high)": "gemini-4-hydrogen-high",
     "gemini 4 hydrogen (low)": "gemini-4-hydrogen-low",
+    "gemini helium (xhigh)": "gemini-helium-xhigh",
+    "gemini helium (high)": "gemini-helium-high",
+    "gemini helium (medium)": "gemini-helium-medium",
+    "gemini helium (low)": "gemini-helium-low",
 }
 
 
@@ -598,7 +640,7 @@ def model_family(model_id: str) -> str:
         return "other"
     if any(tok in low for tok in ("claude", "sonnet", "opus", "haiku")):
         return "claude"
-    if any(tok in low for tok in ("gemini", "carbon", "neon", "hydrogen", "argon")):
+    if any(tok in low for tok in ("gemini", "carbon", "neon", "hydrogen", "helium", "argon")):
         return "gemini"
     if low.startswith(("gpt-", "o1", "o3", "o4")) or "openai" in low:
         return "openai"
@@ -675,12 +717,15 @@ def compare_effective_task_costs(
             "claude-sonnet-5-5-low",
             "gemini-4-neon-xhigh",
             "gemini-4-neon-high",
+            "gemini-helium-xhigh",
+            "gemini-helium-high",
         ):
             refs = [
                 "claude-sonnet-5-5-high",
                 "claude-sonnet-5-5-low",
                 "gemini-4-neon-xhigh",
                 "gemini-4-neon-high",
+                "gemini-helium-high",
             ]
         elif sel_canonical in ("gemini-4-carbon-high", "claude-opus-5-5-high"):
             refs = ["gemini-4-carbon-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"]
@@ -688,6 +733,9 @@ def compare_effective_task_costs(
             refs = [
                 "claude-sonnet-5-5-high",
                 "gemini-4-neon-xhigh",
+                "gemini-helium-xhigh",
+                "gemini-helium-high",
+                "gemini-helium-low",
                 "gemini-4-hydrogen-xhigh",
                 "gemini-4-hydrogen-high",
                 "gemini-4-hydrogen-low",
@@ -792,12 +840,12 @@ MODEL_PRESETS: dict[str, ModelPool] = {
         neon_xhigh="claude-sonnet-5-5-high",
         neon_high="claude-sonnet-5-5-high",
         sonnet_high="claude-sonnet-5-5-low",
-        sonnet_low="gemini-4-hydrogen-low",
-        hydrogen_high="gemini-4-hydrogen-high",
-        hydrogen_low="gemini-4-hydrogen-low",
+        sonnet_low="gemini-helium-low",
+        hydrogen_high="gemini-helium-high",
+        hydrogen_low="gemini-helium-low",
         opus="claude-opus-5-5-high",
-        failover_builder_xhigh="gemini-4-hydrogen-xhigh",
-        failover_builder_high="gemini-4-hydrogen-high",
+        failover_builder_xhigh="gemini-helium-xhigh",
+        failover_builder_high="gemini-helium-high",
     ),
     "claude-code": ModelPool(
         carbon="opus",
@@ -889,6 +937,7 @@ class Thresholds:
     max_worker_single_file_churn: int = 250
     audit_packet_blast_radius_loc: int = 150
     short_task_max_brief_chars: int = 240
+    respect_ai_credits_overage: bool = True
 
 
 @dataclass(frozen=True)
@@ -1074,6 +1123,11 @@ def _merge_override(
     if isinstance(raw_thresholds, dict):
         int_updates: dict[str, int] = {}
         float_updates: dict[str, float] = {}
+        bool_updates: dict[str, bool] = {}
+        for field_name in _BOOL_THRESHOLD_FIELDS:
+            bval = raw_thresholds.get(field_name)
+            if isinstance(bval, bool):
+                bool_updates[field_name] = bval
         for field_name in _INT_THRESHOLD_FIELDS:
             val = raw_thresholds.get(field_name)
             if isinstance(val, int) and not isinstance(val, bool):
@@ -1096,7 +1150,7 @@ def _merge_override(
             float_updates["capacity_429_cooldown_seconds"] = float_updates[
                 "transient_429_cooldown_seconds"
             ]
-        if int_updates or float_updates:
+        if int_updates or float_updates or bool_updates:
             thresholds = Thresholds(
                 max_inline_edits_lean=int_updates.get(
                     "max_inline_edits_lean", thresholds.max_inline_edits_lean
@@ -1277,6 +1331,9 @@ def _merge_override(
                 ),
                 short_task_max_brief_chars=int_updates.get(
                     "short_task_max_brief_chars", thresholds.short_task_max_brief_chars
+                ),
+                respect_ai_credits_overage=bool_updates.get(
+                    "respect_ai_credits_overage", thresholds.respect_ai_credits_overage
                 ),
             )
 

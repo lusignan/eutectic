@@ -1188,8 +1188,35 @@ class TestV030Mechanisms(RouterTestBase):
                 gemini_quota_override=0.90,
             )
             self.assertEqual(exp_h.decision, "allow")
-            self.assertEqual(exp_h.rule_id, "hydrogen.xhigh_pareto_rewrite")
-            self.assertEqual(exp_h.overwrite_model, self.models.builder_xhigh)
+            # Default Antigravity pool uses Helium, so Hydrogen XHigh maps to its Helium successor.
+            self.assertEqual(exp_h.rule_id, "hydrogen.superseded")
+            self.assertEqual(exp_h.overwrite_model, "gemini-helium-xhigh")
+
+        # Pools without any Helium or hydrogen-xhigh slot keep the Pareto-dominated rewrite.
+        legacy_cfg = RouterConfig.default()
+        legacy_cfg = dc_replace(
+            legacy_cfg,
+            models=dc_replace(
+                legacy_cfg.models,
+                neon_high="gemini-4-neon-high",
+                hydrogen_high="gemini-4-hydrogen-high",
+                hydrogen_low="gemini-4-hydrogen-low",
+                failover_builder_high="gemini-4-neon-high",
+            ),
+        )
+        for h_model in ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"):
+            exp_legacy = explain_swarm_route(
+                {
+                    "action": "add",
+                    "name": "core-work",
+                    "model": h_model,
+                    "brief": "Implement vectorized Kalman filter in src/kalman.py.",
+                },
+                cfg=legacy_cfg,
+                gemini_quota_override=0.90,
+            )
+            self.assertEqual(exp_legacy.rule_id, "hydrogen.xhigh_pareto_rewrite")
+            self.assertEqual(exp_legacy.overwrite_model, legacy_cfg.models.builder_xhigh)
 
     def test_audit_packet_base_auto_symbol_bodies_and_exploit_warnings(self) -> None:
         repo = self.tmp_dir / "v030_pkt_repo"
@@ -1548,7 +1575,7 @@ class TestV030Mechanisms(RouterTestBase):
         self.assertNotIn("\u2014", report)
 
     def test_v030_public_exports_hooks_matcher_and_version_parity(self) -> None:
-        self.assertEqual(__version__, "0.4.2")
+        self.assertEqual(__version__, "0.4.3")
         hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
         matcher = hooks_cfg["eutectic"]["PreToolUse"][0]["matcher"]
         self.assertIn("manage_task", matcher)

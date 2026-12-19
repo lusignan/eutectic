@@ -224,7 +224,10 @@ class TestAlloyAndDyadRouting(RouterTestBase):
                     res = decide(
                         swarm_payload("sync-status", doc_grunt_brief, model=req_model, last_input=last_in)
                     )
-                    self.assertEqual(res, {"decision": "allow", "overwrite": {"model": self.models.neon_high}})
+                    if req_model == self.models.neon_high:
+                        self.assertEqual(res, {"decision": "allow"})
+                    else:
+                        self.assertEqual(res, {"decision": "allow", "overwrite": {"model": self.models.neon_high}})
 
                 with mock.patch.dict(
                     os.environ, {"EUTECTIC_GEMINI_QUOTA": "0.03"}
@@ -2417,6 +2420,7 @@ class TestAlloyAndDyadRouting(RouterTestBase):
 
     def test_thresholds_complete_merge_override_roundtrip_and_429_cooldown_aliasing(self) -> None:
         from eutectic.config import (
+            _BOOL_THRESHOLD_FIELDS,
             _FLOAT_THRESHOLD_FIELDS,
             _INT_THRESHOLD_FIELDS,
             Thresholds,
@@ -2424,8 +2428,11 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         )
 
         dc_field_names = {f.name for f in dc_fields(Thresholds)}
-        self.assertEqual(_INT_THRESHOLD_FIELDS | _FLOAT_THRESHOLD_FIELDS, dc_field_names)
+        self.assertEqual(
+            _INT_THRESHOLD_FIELDS | _FLOAT_THRESHOLD_FIELDS | _BOOL_THRESHOLD_FIELDS, dc_field_names
+        )
         self.assertEqual(_INT_THRESHOLD_FIELDS & _FLOAT_THRESHOLD_FIELDS, frozenset())
+        self.assertEqual(_BOOL_THRESHOLD_FIELDS & (_INT_THRESHOLD_FIELDS | _FLOAT_THRESHOLD_FIELDS), frozenset())
 
         base = RouterConfig.default("antigravity")
         self.assertEqual(base.thresholds.capacity_429_cooldown_seconds, 180.0)
@@ -2435,10 +2442,12 @@ class TestAlloyAndDyadRouting(RouterTestBase):
         self.assertEqual(base.thresholds.hard_max_worker_context_tokens, 400_000)
 
         # Every Thresholds field must survive _merge_override cleanly with zero dropped fields.
-        raw_all: dict[str, int | float] = {}
+        raw_all: dict[str, bool | int | float] = {}
         for idx, f in enumerate(dc_fields(Thresholds), start=1):
             cur_val = getattr(base.thresholds, f.name)
-            if f.name in _INT_THRESHOLD_FIELDS:
+            if f.name in _BOOL_THRESHOLD_FIELDS:
+                raw_all[f.name] = not bool(cur_val)
+            elif f.name in _INT_THRESHOLD_FIELDS:
                 raw_all[f.name] = int(cur_val) + idx * 7 + 1
             else:
                 raw_all[f.name] = round(float(cur_val) + idx * 0.25 + 0.125, 4)

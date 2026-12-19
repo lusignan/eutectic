@@ -2437,7 +2437,7 @@ class TestControlPlaneHardening(RouterTestBase):
         self.assertEqual(cost_cfg.models.builder_xhigh, "claude-sonnet-5-5-high")
         self.assertEqual(cost_cfg.models.builder_high, "claude-sonnet-5-5-high")
         self.assertEqual(cost_cfg.models.grunt_high, "claude-sonnet-5-5-low")
-        self.assertEqual(cost_cfg.models.grunt_low, "gemini-4-hydrogen-low")
+        self.assertEqual(cost_cfg.models.grunt_low, "gemini-helium-low")
         self.assertEqual(cost_cfg.models.architect, "gemini-4-carbon-high")
         self.assertEqual(cost_cfg.models.forensic, "claude-opus-5-5-high")
         self.assertEqual(model_family(cost_cfg.models.builder_xhigh), "claude")
@@ -2524,7 +2524,7 @@ class TestControlPlaneHardening(RouterTestBase):
         self.assertEqual(exp_untagged_triv.rule_id, "neon.short_task_stepdown")
         self.assertEqual(exp_untagged_triv.effective_model, "claude-sonnet-5-5-low")
 
-        # Grunt tiers under cost-optimal: [grunt] -> claude-sonnet-5-5-low, [grunt-low] -> gemini-4-hydrogen-low.
+        # Grunt tiers under cost-optimal: [grunt] -> claude-sonnet-5-5-low, [grunt-low] -> gemini-helium-low.
         exp_grunt = explain_swarm_route(
             {
                 "action": "add",
@@ -2548,12 +2548,12 @@ class TestControlPlaneHardening(RouterTestBase):
             cfg=cost_cfg,
             claude_quota_override=0.80,
         )
-        self.assertEqual(exp_grunt_low.effective_model, "gemini-4-hydrogen-low")
-        self.assertEqual(exp_grunt_low.overwrite_model, "gemini-4-hydrogen-low")
+        self.assertEqual(exp_grunt_low.effective_model, "gemini-helium-low")
+        self.assertEqual(exp_grunt_low.overwrite_model, "gemini-helium-low")
 
-        # [scout] under cost-optimal routes to economy failover_builder_high (gemini-4-hydrogen-high),
+        # [scout] under cost-optimal routes to economy failover_builder_high (gemini-helium-high),
         # falling back to grunt_high (claude-sonnet-5-5-low) if Gemini is exhausted, NEVER claude-sonnet-5-5-high!
-        for scout_req in ("", "claude-sonnet-5-5-high", "gemini-4-neon-high", "gemini-4-hydrogen-high"):
+        for scout_req in ("", "claude-sonnet-5-5-high", "gemini-4-neon-high", "gemini-helium-high"):
             with self.subTest(cost_optimal_scout_req=scout_req):
                 exp_sc = explain_swarm_route(
                     {
@@ -2567,7 +2567,7 @@ class TestControlPlaneHardening(RouterTestBase):
                     gemini_quota_override=0.90,
                 )
                 self.assertEqual(exp_sc.rule_id, "scout.tag_high")
-                self.assertEqual(exp_sc.effective_model, "gemini-4-hydrogen-high")
+                self.assertEqual(exp_sc.effective_model, "gemini-helium-high")
                 self.assertNotEqual(exp_sc.effective_model, "claude-sonnet-5-5-high")
         exp_sc_gem_low = explain_swarm_route(
             {
@@ -3102,8 +3102,8 @@ class TestControlPlaneHardening(RouterTestBase):
         mp_cfg = RouterConfig.default("multi-provider")
 
         # 1. ModelPool failover_builder_* slots across all presets and JSON overrides (never frontier carbon!).
-        self.assertEqual(cost_cfg.models.failover_builder_xhigh, "gemini-4-hydrogen-xhigh")
-        self.assertEqual(cost_cfg.models.failover_builder_high, "gemini-4-hydrogen-high")
+        self.assertEqual(cost_cfg.models.failover_builder_xhigh, "gemini-helium-xhigh")
+        self.assertEqual(cost_cfg.models.failover_builder_high, "gemini-helium-high")
         self.assertEqual(ag_cfg.models.failover_builder_xhigh, ag_cfg.models.builder_xhigh)
         self.assertNotEqual(ag_cfg.models.failover_builder_xhigh, "gemini-4-carbon-high")
         self.assertEqual(ag_cfg.models.failover_builder_high, ag_cfg.models.builder_high)
@@ -3125,8 +3125,8 @@ class TestControlPlaneHardening(RouterTestBase):
             claude_quota_override=0.80,
             gemini_quota_override=0.90,
         )
-        self.assertEqual(exp_ag_hx.rule_id, "hydrogen.xhigh_pareto_rewrite")
-        self.assertEqual(exp_ag_hx.effective_model, "gemini-4-neon-xhigh")
+        self.assertEqual(exp_ag_hx.rule_id, "hydrogen.superseded")
+        self.assertEqual(exp_ag_hx.effective_model, "gemini-helium-xhigh")
 
         custom_cfg_path = self.tmp_dir / "failover_custom.json"
         custom_cfg_path.write_text(
@@ -3149,14 +3149,14 @@ class TestControlPlaneHardening(RouterTestBase):
         self.assertAlmostEqual(loaded_custom.thresholds.capacity_429_cooldown_seconds, 240.0)
 
         # 2. cost-optimal + claude_exhausted=True (and via [primary-exhausted] flag):
-        #    [builder-xhigh] / [builder] / untagged Tier B / explicit gemini-4-hydrogen-xhigh
-        #    -> gemini-4-hydrogen-xhigh (builder.claude_failover_xhigh, NOT rewritten away, 0% frontier tokens!)
+        #    [builder-xhigh] / [builder] / untagged Tier B / explicit gemini-helium-xhigh
+        #    -> gemini-helium-xhigh (builder.claude_failover_xhigh, NOT rewritten away, 0% frontier tokens!)
         for req_m, brief, last_in, c_ov in (
             ("", "@core-b [builder-xhigh]\nImplement parser in src/parser.py.", "", 0.0),
             ("claude-sonnet-5-5-high", "@core-b [builder-xhigh]\nImplement parser in src/parser.py.", "", 0.0),
             ("gemini-4-neon-xhigh", "@core-b [builder-xhigh]\nImplement parser in src/parser.py.", "", 0.0),
-            ("gemini-4-hydrogen-xhigh", "@core-b [builder-xhigh]\nImplement parser in src/parser.py.", "", 0.0),
-            ("gemini-4-hydrogen-xhigh", "Adjust retry backoff helper in src/retry.py.", "", 0.0),
+            ("gemini-helium-xhigh", "@core-b [builder-xhigh]\nImplement parser in src/parser.py.", "", 0.0),
+            ("gemini-helium-xhigh", "Adjust retry backoff helper in src/retry.py.", "", 0.0),
             ("", "@core-b [builder]\nImplement serializer in src/io.py.", "", 0.0),
             ("", "Implement serializer endpoint in src/api.py.", "", 0.0),
             ("", "@core-b [builder-xhigh]\nImplement parser in src/parser.py.", "[primary-exhausted]", 0.80),
@@ -3171,15 +3171,15 @@ class TestControlPlaneHardening(RouterTestBase):
                 )
                 self.assertEqual(exp.decision, "allow")
                 self.assertEqual(exp.rule_id, "builder.claude_failover_xhigh")
-                self.assertEqual(exp.effective_model, "gemini-4-hydrogen-xhigh")
-                if req_m == "gemini-4-hydrogen-xhigh":
+                self.assertEqual(exp.effective_model, "gemini-helium-xhigh")
+                if req_m == "gemini-helium-xhigh":
                     self.assertIsNone(exp.overwrite_model)
                 self.assertTrue(exp.claude_exhausted)
                 self.assertNotEqual(model_family(exp.effective_model), "claude")
                 self.assertNotEqual(exp.effective_model, "gemini-4-carbon-high")
 
         # 3. cost-optimal + claude_exhausted=True:
-        #    [builder-high] trivial & non-trivial, untagged trivial, and [scout] -> gemini-4-hydrogen-high
+        #    [builder-high] trivial & non-trivial, untagged trivial, and [scout] -> gemini-helium-high
         for req_m, brief, last_in, c_ov in (
             ("", "@quick-fix [builder-high]\nFix typo in src/utils.py docstring.", "", 0.0),
             ("claude-sonnet-5-5-high", "@quick-fix [builder-high]\nFix typo in src/utils.py docstring.", "", 0.0),
@@ -3199,7 +3199,7 @@ class TestControlPlaneHardening(RouterTestBase):
                 )
                 self.assertEqual(exp_h.decision, "allow")
                 self.assertEqual(exp_h.rule_id, "builder.claude_failover_high")
-                self.assertEqual(exp_h.effective_model, "gemini-4-hydrogen-high")
+                self.assertEqual(exp_h.effective_model, "gemini-helium-high")
                 self.assertTrue(exp_h.claude_exhausted)
                 self.assertNotEqual(model_family(exp_h.effective_model), "claude")
 
@@ -3220,13 +3220,13 @@ class TestControlPlaneHardening(RouterTestBase):
         )
         self.assertEqual(exp_spawn.effective_model, "claude-sonnet-5-5-high")
 
-        # Explicit switches to Gemini models (including gemini-4-hydrogen-xhigh) while Claude is exhausted
+        # Explicit switches to Gemini models (including gemini-helium-xhigh) while Claude is exhausted
         # are preserved (never rewritten to Sonnet or downgraded to hydrogen-high!).
         for target_gem in (
-            "gemini-4-hydrogen-xhigh",
+            "gemini-helium-xhigh",
             "gemini-4-neon-high",
             "gemini-4-neon-xhigh",
-            "gemini-4-hydrogen-high",
+            "gemini-helium-high",
         ):
             with self.subTest(switch_away_model=target_gem):
                 exp_sw = explain_swarm_route(
@@ -3241,8 +3241,8 @@ class TestControlPlaneHardening(RouterTestBase):
                 self.assertIsNone(exp_sw.overwrite_model)
                 self.assertNotEqual(model_family(exp_sw.effective_model), "claude")
 
-        # Stateless swarm(action="model") with gemini-4-hydrogen-xhigh or gemini-4-neon-high also preserves it.
-        for stateless_gem in ("gemini-4-hydrogen-xhigh", "gemini-4-neon-high"):
+        # Stateless swarm(action="model") with gemini-helium-xhigh or gemini-4-neon-high also preserves it.
+        for stateless_gem in ("gemini-helium-xhigh", "gemini-4-neon-high"):
             exp_sw_stateless = explain_swarm_route(
                 {"action": "model", "name": "worker-429", "model": stateless_gem},
                 cfg=cost_cfg,
@@ -3253,7 +3253,7 @@ class TestControlPlaneHardening(RouterTestBase):
             self.assertEqual(exp_sw_stateless.effective_model, stateless_gem)
             self.assertIsNone(exp_sw_stateless.overwrite_model)
 
-        # Explicit switch to Claude while exhausted fails over to gemini-4-hydrogen-xhigh (not frontier carbon!).
+        # Explicit switch to Claude while exhausted fails over to gemini-helium-xhigh (not frontier carbon!).
         conv_sw2 = "conv-cost-opt-429-failover-sw"
         explain_swarm_route(
             {
@@ -3276,7 +3276,7 @@ class TestControlPlaneHardening(RouterTestBase):
         )
         self.assertEqual(exp_sw_claude.decision, "allow")
         self.assertEqual(exp_sw_claude.rule_id, "builder.claude_failover_xhigh")
-        self.assertEqual(exp_sw_claude.effective_model, "gemini-4-hydrogen-xhigh")
+        self.assertEqual(exp_sw_claude.effective_model, "gemini-helium-xhigh")
 
         # Healthy builder -> carbon in-place switch remains denied by Builder != Auditor (both healthy and 429!).
         conv_sw_healthy = "conv-cost-opt-healthy-self-grade"
@@ -3334,7 +3334,7 @@ class TestControlPlaneHardening(RouterTestBase):
         self.assertEqual(exp_ca_custom.effective_model, "gemini-4-carbon-high")
         self.assertNotEqual(exp_ca_custom.effective_model, loaded_custom.models.failover_builder_xhigh)
 
-        # Failover code builder on gemini-4-hydrogen-xhigh resets prose-audit rounds and is tracked as tier_a/tier_b.
+        # Failover code builder on gemini-helium-xhigh resets prose-audit rounds and is tracked as tier_a/tier_b.
         conv_prose = "conv-cost-opt-429-prose"
         explain_swarm_route(
             {
@@ -3361,7 +3361,7 @@ class TestControlPlaneHardening(RouterTestBase):
             conv_id=conv_prose,
         )
         self.assertEqual(exp_fo_build.rule_id, "builder.claude_failover_xhigh")
-        self.assertEqual(exp_fo_build.effective_model, "gemini-4-hydrogen-xhigh")
+        self.assertEqual(exp_fo_build.effective_model, "gemini-helium-xhigh")
         prose_after = json.loads(self.prose_rounds_path.read_text(encoding="utf-8"))
         self.assertEqual(prose_after[conv_prose]["count"], 0)
         roster_prose = json.loads(self.roster_state_path.read_text(encoding="utf-8"))
@@ -3620,7 +3620,7 @@ class TestControlPlaneHardening(RouterTestBase):
         #    t=100 healthy swarm(models) arms 60s TTL cache -> t=120 non-quota append advances cursor
         #    without re-polling or extending ts -> t=128 worker-x spawned on claude-sonnet-5-5-low ->
         #    t=138 worker-x 429 crash appended -> t=148 (< 60s TTL) swarm(action="model") immediately
-        #    detects exhaustion and preserves gemini-4-hydrogen-low without rewriting back to Claude!
+        #    detects exhaustion and preserves gemini-helium-low without rewriting back to Claude!
         self.transcript_full_path.write_text(
             make_swarm_models_line(t_models, "100%", "95%", gpt_pct="100%") + "\n",
             encoding="utf-8",
@@ -3700,12 +3700,12 @@ class TestControlPlaneHardening(RouterTestBase):
             self.assertGreater(post_crash_size, mid_size)
 
             # At t=148 (still inside 60s TTL: age=47.8s < 60s), swarm(action="model") MUST allow
-            # gemini-4-hydrogen-low without rewriting back to claude-sonnet-5-5-low!
+            # gemini-helium-low without rewriting back to claude-sonnet-5-5-low!
             exp_failover = explain_swarm_route(
                 {
                     "action": "model",
                     "name": "worker-x",
-                    "model": "gemini-4-hydrogen-low",
+                    "model": "gemini-helium-low",
                 },
                 transcript_path=str(self.transcript_path),
                 cfg=cfg_60,
@@ -3713,7 +3713,7 @@ class TestControlPlaneHardening(RouterTestBase):
                 conv_id="conv1",
             )
             self.assertEqual(exp_failover.decision, "allow")
-            self.assertEqual(exp_failover.effective_model, "gemini-4-hydrogen-low")
+            self.assertEqual(exp_failover.effective_model, "gemini-helium-low")
             self.assertIsNone(exp_failover.overwrite_model)
             self.assertFalse(exp_failover.claude_exhausted)
 
@@ -3748,7 +3748,7 @@ class TestControlPlaneHardening(RouterTestBase):
 
             # 2. Direct active_429_pools / gpt_pool_exhausted / claude_pool_exhausted (without
             #    transcript_path) all invalidate a fresh 60s TTL cache on 429 append with per-pool
-            #    isolation, and cost-optimal failover switch also preserves gemini-4-hydrogen-low.
+            #    isolation, and cost-optimal failover switch also preserves gemini-helium-low.
             self.roster_state_path.write_text(
                 json.dumps(
                     {
@@ -3817,12 +3817,12 @@ class TestControlPlaneHardening(RouterTestBase):
                 fh.write(make_system_quota_error_line(t_429, bucket_crash) + "\n")
             self.assertTrue(claude_pool_exhausted(now=t_failover, cfg=cfg_60))
 
-            # cost-optimal preset switch also preserves gemini-4-hydrogen-low cleanly.
+            # cost-optimal preset switch also preserves gemini-helium-low cleanly.
             exp_cost_sw = explain_swarm_route(
                 {
                     "action": "model",
                     "name": "worker-x",
-                    "model": "gemini-4-hydrogen-low",
+                    "model": "gemini-helium-low",
                 },
                 transcript_path=str(self.transcript_path),
                 cfg=cost_cfg_60,
@@ -3830,7 +3830,7 @@ class TestControlPlaneHardening(RouterTestBase):
                 conv_id="conv1",
             )
             self.assertEqual(exp_cost_sw.decision, "allow")
-            self.assertEqual(exp_cost_sw.effective_model, "gemini-4-hydrogen-low")
+            self.assertEqual(exp_cost_sw.effective_model, "gemini-helium-low")
             self.assertIsNone(exp_cost_sw.overwrite_model)
             self.assertTrue(exp_cost_sw.claude_exhausted)
 
@@ -3840,7 +3840,7 @@ class TestControlPlaneHardening(RouterTestBase):
                 ("opus-auditor", "claude-opus-5-5-high", "claude-opus"),
                 ("sonnet-builder", "claude-sonnet-5-5-high", "claude-sonnet"),
                 ("gpt-worker", "gpt-5.4-high", "gpt"),
-                ("gem-worker", "gemini-4-hydrogen-low", "gemini"),
+                ("gem-worker", "gemini-helium-low", "gemini"),
             ):
                 with self.subTest(worker=w_name, eff_model=eff_model):
                     self.roster_state_path.write_text(

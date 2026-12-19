@@ -23,6 +23,7 @@ from .config import (
 )
 from .quota import (
     active_429_pools,
+    ai_credits_overage_respected,
     atomic_write_json,
     claude_pool_exhausted,
     effective_builder_xhigh_floors,
@@ -91,9 +92,15 @@ _FORENSIC_TAGS: frozenset[str] = frozenset({
     "[opus]",
     "[forensic]",
 })
+_HELIUM_HIGH_TAGS: frozenset[str] = frozenset({
+    "[helium]",
+    "[helium-high]",
+    "[helium-low]",
+})
 _NEON_HIGH_TAGS: frozenset[str] = frozenset({
     "[neon-high]",
     "[builder-high]",
+    *_HELIUM_HIGH_TAGS,
 })
 _NEON_UPGRADE_TAGS: frozenset[str] = frozenset({
     "[neon-kernel]",
@@ -103,6 +110,7 @@ _NEON_UPGRADE_TAGS: frozenset[str] = frozenset({
     "[builder-research]",
     "[builder-dyad]",
     "[dyad]",
+    "[helium-xhigh]",
 })
 _NEON_EXPLICIT_TAGS: frozenset[str] = _NEON_UPGRADE_TAGS | {"[neon]", "[builder]"}
 _NON_GRUNT_TAGS: frozenset[str] = (
@@ -166,6 +174,9 @@ _EXPLICIT_CODE_BUILDER_TAGS: frozenset[str] = frozenset({
     "[neon]",
     "[neon-kernel]",
     "[neon-high]",
+    "[helium]",
+    "[helium-high]",
+    "[helium-xhigh]",
 })
 _MENTION_OR_TAG_RE = re.compile(r"(?:@[a-z0-9_-]+|\[[^\]\n]{1,40}\])", re.IGNORECASE)
 _CODE_BUILD_IMPERATIVE_VERB_RE = re.compile(
@@ -599,6 +610,27 @@ def _verbosity_adjusted_sub_floor(conf: RouterConfig, base_sub_floor: float) -> 
     return min(0.95, scaled)
 
 
+def _pool_uses_helium(conf: RouterConfig) -> bool:
+    """Return True when the active pool's grunt-failover or light-builder slot is a Helium tier."""
+    return (
+        "helium" in conf.models.failover_grunt_high.lower()
+        or "helium" in conf.models.builder_high.lower()
+    )
+
+
+_LEGACY_HYDROGEN_TIER_RE = re.compile(
+    r"^gemini[-\s](?:4[-\s])?hydrogen(?:[-\s]*\(?(?P<tier>xhigh|high|medium|low)\)?)$",
+)
+
+
+def _helium_successor_for_hydrogen(model_lower: str) -> str | None:
+    """Map a legacy Hydrogen model ID or display name to the matching Helium tier ID."""
+    m = _LEGACY_HYDROGEN_TIER_RE.match(model_lower.strip())
+    if m is None:
+        return None
+    return f"gemini-helium-{m.group('tier')}"
+
+
 def _pool_allows_hydrogen_xhigh(conf: RouterConfig) -> bool:
     """Return True when any configured model slot explicitly uses a hydrogen-xhigh tier."""
     m = conf.models
@@ -773,6 +805,29 @@ def _select_human_override_cross_audit_target(
             "cross_audit.human_family_override",
             (
                 "Active genuine human turn directive authorized Neon clean-room "
+                f"[cross-audit]/[triad-audit] reviewer ({target})."
+            ),
+        )
+    if audit_override == "helium":
+        helium_default = next(
+            (
+                slot
+                for slot in (conf.models.failover_grunt_high, conf.models.builder_high)
+                if "helium" in slot.lower()
+            ),
+            "gemini-helium-high",
+        )
+        is_explicit_helium = (
+            "gemini-helium-" in req_low
+            or "gemini helium" in req_low
+            or (bool(req_low) and "helium" in req_low and model_family(req) == "gemini")
+        )
+        target = req if is_explicit_helium else helium_default
+        return (
+            target,
+            "cross_audit.human_family_override",
+            (
+                "Active genuine human turn directive authorized Helium clean-room "
                 f"[cross-audit]/[triad-audit] reviewer ({target})."
             ),
         )
@@ -1537,6 +1592,9 @@ def _resolve_grunt_overwrite(
             "gemini-4-hydrogen-low",
             "gemini-4-hydrogen-high",
             "gemini-4-hydrogen-medium",
+            "gemini-helium-low",
+            "gemini-helium-high",
+            "gemini-helium-medium",
         }
         if not exhausted and req_lower in sonnet_family:
             return None
@@ -1567,18 +1625,33 @@ def _transcript_disk_bytes(transcript_path: str) -> int:
 
 
 def _gemini_tier_rank(model_lower: str, conf: RouterConfig) -> int | None:
-    """Return ordinal capacity tier for a model identifier to detect downward Gemini 4 switches."""
+    """Return ordinal capacity tier for a Gemini model identifier to detect downward switches.
+
+    Ordering: carbon (6) > neon-xhigh (5) > neon-high (4) > helium-xhigh (3) > helium-high (2)
+    > helium-medium (1) > helium-low (0); legacy hydrogen-xhigh (2), hydrogen-high/medium (1),
+    hydrogen-low (0).
+    """
     if not model_lower:
         return None
     if model_lower in _carbon_aliases(conf) or "carbon" in model_lower:
-        return 5
+        return 6
+    if "helium" in model_lower:
+        if "xhigh" in model_lower:
+            return 3
+        if "medium" in model_lower:
+            return 1
+        return 0 if "low" in model_lower else 2
+    if "hydrogen" in model_lower:
+        if "xhigh" in model_lower:
+            return 2
+        return 0 if "low" in model_lower else 1
     neon_xhigh_aliases = {
         conf.models.builder_xhigh.lower(),
         "gemini-4-neon-xhigh",
         "gemini 4 neon (xhigh)",
     }
     if model_lower in neon_xhigh_aliases or "neon-xhigh" in model_lower:
-        return 4
+        return 5
     neon_high_aliases = {
         conf.models.builder_high.lower(),
         "gemini-4-neon-high",
@@ -1587,9 +1660,7 @@ def _gemini_tier_rank(model_lower: str, conf: RouterConfig) -> int | None:
         "gemini-pro-orchestrator-neon",
     }
     if model_lower in neon_high_aliases or "neon-high" in model_lower:
-        return 3
-    if "hydrogen-xhigh" in model_lower or "hydrogen (xhigh)" in model_lower:
-        return 2
+        return 4
     low_targets = {
         conf.models.grunt_low.lower(),
         conf.models.failover_grunt_low.lower(),
@@ -1602,8 +1673,6 @@ def _gemini_tier_rank(model_lower: str, conf: RouterConfig) -> int | None:
         return 0
     if model_lower in high_grunt_targets:
         return 1
-    if model_lower.startswith(("gemini-4-hydrogen-", "gemini 4 hydrogen")):
-        return 0 if "low" in model_lower else 1
     if model_lower.startswith(("claude-", "claude ")):
         if "opus" in model_lower:
             return None
@@ -1613,7 +1682,7 @@ def _gemini_tier_rank(model_lower: str, conf: RouterConfig) -> int | None:
 
 def _is_downward_gemini_model_switch(stored_eff: str, req_lower: str, conf: RouterConfig) -> bool:
     """Return True when switching a warm Gemini 4 worker to a strictly lower capacity tier."""
-    if not stored_eff.startswith("gemini-4-") or not req_lower or req_lower == stored_eff:
+    if model_family(stored_eff) != "gemini" or not req_lower or req_lower == stored_eff:
         return False
     stored_rank = _gemini_tier_rank(stored_eff, conf)
     req_rank = _gemini_tier_rank(req_lower, conf)
@@ -1640,6 +1709,7 @@ def _evaluate_swarm_route(
     gemini_window_seconds_override: float | None = None,
     cooldown_pools_override: frozenset[str] | None = None,
     human_turn_input: str | None = None,
+    ai_credits_active: bool | None = None,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and enforce post-classification model-switch guards."""
     conf = cfg or RouterConfig.default()
@@ -1660,6 +1730,7 @@ def _evaluate_swarm_route(
         gemini_window_seconds_override=gemini_window_seconds_override,
         cooldown_pools_override=cooldown_pools_override,
         human_turn_input=human_turn_input,
+        ai_credits_active=ai_credits_active,
     )
     action = str(args.get("action") or "").strip().lower()
     stored_role = str((roster_entry or {}).get("role_class") or "")
@@ -1763,6 +1834,7 @@ def _evaluate_swarm_route_core(
     gemini_window_seconds_override: float | None = None,
     cooldown_pools_override: frozenset[str] | None = None,
     human_turn_input: str | None = None,
+    ai_credits_active: bool | None = None,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages and return a structured RouteExplanation."""
     conf = conf or RouterConfig.default()
@@ -1775,7 +1847,23 @@ def _evaluate_swarm_route_core(
 
     worker_tags = extract_worker_tags(w_name, brief)
     turn_flags = extract_turn_flags(last_input)
-    gem_rem = gemini_remaining_fraction(override=gemini_quota_override, now=now)
+    gem_rem_observed = gemini_remaining_fraction(override=gemini_quota_override, now=now)
+    credits_overage = (
+        action in ("add", "model")
+        and not (turn_flags & BYPASS_TURN_FLAGS)
+        and ai_credits_overage_respected(
+            conf,
+            ai_credits_active=ai_credits_active,
+            transcript_path=transcript_path,
+            now=now,
+        )
+    )
+    if credits_overage:
+        # Active AI-credits overage keeps the pool running past 0% quota: percentage-based
+        # failover and pace-deficit floor downgrades are suppressed (HTTP 429 cooldowns and
+        # explicit exhaustion turn flags remain authoritative).
+        gemini_quota_override = 1.0
+    gem_rem = 1.0 if credits_overage else gem_rem_observed
     spec_floor, raw_sub_floor = effective_builder_xhigh_floors(
         conf,
         gemini_quota_override=gemini_quota_override,
@@ -1815,7 +1903,7 @@ def _evaluate_swarm_route_core(
             worker_tags=tuple(sorted(worker_tags)),
             turn_flags=tuple(sorted(turn_flags)),
             claude_exhausted=exhausted_state,
-            gemini_quota=gem_rem,
+            gemini_quota=gem_rem_observed,
             carbon_neon_exclusive=exclusive_state,
             preset=conf.preset,
             optimization_objective=conf.optimization_objective,
@@ -1881,6 +1969,7 @@ def _evaluate_swarm_route_core(
                 now=now,
                 cfg=conf,
                 claude_quota_override=claude_quota_override,
+                ai_credits_active=credits_overage,
             )
             or bool(worker_tags & EXHAUSTED_FLAGS)
             or bool(turn_flags & EXHAUSTED_FLAGS)
@@ -2075,7 +2164,7 @@ def _evaluate_swarm_route_core(
             hyst_bytes = conf.thresholds.cache_hysteresis_transcript_bytes
             if (
                 hyst_bytes > 0
-                and stored_eff.startswith("gemini-4-")
+                and model_family(stored_eff) == "gemini"
                 and req_lower
                 and req_lower != stored_eff
                 and _is_downward_gemini_model_switch(stored_eff, req_lower, conf)
@@ -2154,9 +2243,12 @@ def _evaluate_swarm_route_core(
                 not any_exclusivity
                 and "hydrogen-xhigh" not in req_lower
                 and "hydrogen (xhigh)" not in req_lower
+                and "helium-xhigh" not in req_lower
                 and (
                     req_lower in grunt_targets
-                    or req_lower.startswith(("claude-sonnet-", "claude-haiku-", "gemini-4-hydrogen-"))
+                    or req_lower.startswith(
+                        ("claude-sonnet-", "claude-haiku-", "gemini-4-hydrogen-", "gemini-helium-")
+                    )
                 )
             ):
                 want_low = (
@@ -2333,6 +2425,7 @@ def _evaluate_swarm_route_core(
                 now=now,
                 cfg=conf,
                 claude_quota_override=claude_quota_override,
+                ai_credits_active=credits_overage,
             )
             or bool(worker_tags & EXHAUSTED_FLAGS)
             or bool(turn_flags & EXHAUSTED_FLAGS)
@@ -2383,6 +2476,7 @@ def _evaluate_swarm_route_core(
                 now=now,
                 cfg=conf,
                 claude_quota_override=claude_quota_override,
+                ai_credits_active=credits_overage,
             )
             or bool(worker_tags & EXHAUSTED_FLAGS)
             or bool(turn_flags & EXHAUSTED_FLAGS)
@@ -2595,6 +2689,7 @@ def _evaluate_swarm_route_core(
             now=now,
             cfg=conf,
             claude_quota_override=claude_quota_override,
+            ai_credits_active=credits_overage,
         )
         or bool(worker_tags & EXHAUSTED_FLAGS)
         or bool(turn_flags & EXHAUSTED_FLAGS)
@@ -2732,6 +2827,22 @@ def _evaluate_swarm_route_core(
         return _rewrite_via_alloy(
             "argon.superseded",
             "Superseded legacy model ID rewritten to Alloy target",
+        )
+    helium_successor = _helium_successor_for_hydrogen(req_lower) if _pool_uses_helium(conf) else None
+    if helium_successor is not None and not (
+        is_cross_audit
+        and audit_override in ("hydrogen", "gemini")
+        and is_carbon_authorized_role(w_name, brief, conf)
+    ):
+        return _make(
+            "hydrogen.superseded",
+            (
+                f"Superseded legacy Hydrogen model {req_model} rewritten to the matching "
+                f"Helium tier {helium_successor}."
+            ),
+            overwrite_model=helium_successor,
+            effective_model=helium_successor,
+            exhausted_state=exhausted,
         )
     if (
         ("hydrogen-xhigh" in req_lower or "hydrogen (xhigh)" in req_lower)
@@ -3263,7 +3374,7 @@ def _evaluate_swarm_route_core(
             conf.models.failover_grunt_low.lower(),
         }
         if req_lower in failover_ids or req_lower.startswith(
-            ("gemini-4-hydrogen-", "gemini 4 hydrogen")
+            ("gemini-4-hydrogen-", "gemini 4 hydrogen", "gemini-helium-", "gemini helium")
         ):
             return _make(
                 "claude.exhausted_hydrogen_allow",
@@ -3645,6 +3756,7 @@ _AUDITOR_ALLOWED_RULES: frozenset[str] = frozenset({
     "opus.gated",
     "claude.exhausted_failover",
     "argon.superseded",
+    "hydrogen.superseded",
     "hydrogen.xhigh_pareto_rewrite",
     "default.alloy_classify",
 })
@@ -3920,6 +4032,7 @@ def explain_swarm_route(
     gemini_window_seconds_override: float | None = None,
     *,
     opus_quota_override: float | None = None,
+    ai_credits_active: bool | None = None,
 ) -> RouteExplanation:
     """Evaluate all 8 Model Alloy precedence stages with optional per-conversation state tracking.
 
@@ -3951,6 +4064,7 @@ def explain_swarm_route(
             now=now,
             gemini_window_seconds_override=gemini_window_seconds_override,
             opus_quota_override=opus_quota_override,
+            ai_credits_active=ai_credits_active,
         )
 
     cur_now = time.time() if now is None else now
@@ -3978,6 +4092,7 @@ def explain_swarm_route(
         roster_entry=roster_entry,
         gemini_window_seconds_override=gemini_window_seconds_override,
         opus_quota_override=opus_quota_override,
+        ai_credits_active=ai_credits_active,
     )
 
     add_turn_salt = ""

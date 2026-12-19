@@ -136,7 +136,7 @@ class TestV040CumulativeIntelligence(unittest.TestCase):
             self.assertRaises(DisagreementError, res.settle, "c1", {"treated": [6.0, 8.0], "control": [1.0, 2.0]})
 
     def test_obligations_topology_exports_and_role_outcome(self) -> None:
-        self.assertEqual((eutectic.__version__, model_router.__version__), ("0.4.2", "0.4.2"))
+        self.assertEqual((eutectic.__version__, model_router.__version__), ("0.4.3", "0.4.3"))
         self.assertEqual(model_router.__all__, eutectic.__all__)
         for sym in ("CurriculumStore", "LifecycleLedger", "ContextCompiler", "StructuralObligationMemory", "DisagreementResolver", "ProcedureLibrary", "detect_structural_obligations", "evaluate_elastic_topology", "record_role_outcome", "FramedSuiteDaemon", "compile_shim", "ensure_daemon", "TRANSIENT_429_POOLS", "active_429_pools", "is_pool_in_429_cooldown", "model_pool_for"):
             self.assertIs(getattr(eutectic, sym), getattr(model_router, sym), msg=sym)

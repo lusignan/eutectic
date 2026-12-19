@@ -1,7 +1,7 @@
 {
   "name": "eutectic",
   "displayName": "Eutectic",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Stateless routers fail to beat static baselines; a eutectic is the specific multi-element alloy ratio that fuses at a lower energy threshold than any single constituent alone, which is what role-separated multi-LLM execution with clean-room AST audits actually achieves (0 LLM tokens, pure Python stdlib).",
   "author": {
     "name": "Zac de Lusignan",

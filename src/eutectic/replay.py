@@ -677,6 +677,8 @@ def _exempt_trajectory_models(conf: RouterConfig) -> set[str]:
         conf.models.forensic.lower(),
         "gemini-4-neon-xhigh",
         "gemini 4 neon (xhigh)",
+        "gemini-helium-xhigh",
+        "gemini helium (xhigh)",
         "gemini-4-carbon-high",
         "gemini 4 carbon (high)",
         "claude-opus-5-5-high",
@@ -1419,6 +1421,7 @@ def _replay_single_file(
             gemini_window_seconds_override=gem_win_ov,
             cooldown_pools_override=frozenset(),
             human_turn_input=genuine_human_turn_input,
+            ai_credits_active=False,
         )
         acc.record_route(exp, action, conf)
 

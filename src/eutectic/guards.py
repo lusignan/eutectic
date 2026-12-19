@@ -158,6 +158,10 @@ _WORKER_BUILDER_OR_DYAD_TAGS: frozenset[str] = frozenset({
     "[neon-research]",
     "[neon-dyad]",
     "[neon-high]",
+    "[helium]",
+    "[helium-high]",
+    "[helium-xhigh]",
+    "[helium-low]",
     "[dyad]",
     "[architect-dyad]",
     "[carbon-dyad]",
@@ -407,6 +411,10 @@ _SWARM_TRANSCRIPT_MARKERS: tuple[str, ...] = (
     "[neon-dyad]",
     "[neon-high]",
     "[neon]",
+    "[helium-xhigh]",
+    "[helium-high]",
+    "[helium-low]",
+    "[helium]",
     "[builder-xhigh]",
     "[builder-research]",
     "[builder-dyad]",
@@ -4060,6 +4068,8 @@ def check_worker_edit_trajectory(
         conf.models.forensic.lower(),
         "gemini-4-neon-xhigh",
         "gemini 4 neon (xhigh)",
+        "gemini-helium-xhigh",
+        "gemini helium (xhigh)",
         "gemini-4-carbon-high",
         "gemini 4 carbon (high)",
         "claude-opus-5-5-high",
@@ -9877,7 +9887,7 @@ def is_parent_executor(model_name: str, cfg: RouterConfig | None = None) -> bool
         conf.models.failover_grunt_high.lower(),
         conf.models.failover_grunt_low.lower(),
     }
-    return m_low in exec_exact or any(tok in m_low for tok in ("hydrogen", "flash", "haiku"))
+    return m_low in exec_exact or any(tok in m_low for tok in ("hydrogen", "helium", "flash", "haiku"))
 
 
 def _is_architect_or_gemini_parent(model_name: str, conf: RouterConfig) -> bool:

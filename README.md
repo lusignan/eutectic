@@ -2,7 +2,7 @@
   <img alt="eutectic" src="assets/social-preview.svg" width="70%">
 </p>
 
-Zero-dependency Python 3.9+ stdlib multi-model router and hook guard (`v0.4.2`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that maps planning, coding, plumbing, and isolated diff-review tasks across configurable model tiers while preserving warm KV prefix caches and bounding instruction context.
+Zero-dependency Python 3.9+ stdlib multi-model router and hook guard (`v0.4.3`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that maps planning, coding, plumbing, and isolated diff-review tasks across configurable model tiers while preserving warm KV prefix caches and bounding instruction context.
 
 ## Why this exists
 
@@ -42,7 +42,7 @@ Deterministic mechanism benchmarks (`benchmarks/bench_cumulative_intelligence.py
 
 ### Hook dispatch latency
 
-Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_router.py --assert-p50-ms 5.0 --assert-p99-ms 25.0` (`227` unit tests, `mypy --strict`, `0` LLM tokens):
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_router.py --assert-p50-ms 5.0 --assert-p99-ms 25.0` (`256` unit tests, `mypy --strict`, `0` LLM tokens):
 
 | Execution Mode | Runs | Median (p50) | p95 | p99 |
 | --- | ---: | ---: | ---: | ---: |
@@ -210,7 +210,7 @@ git clone https://github.com/lusignan/eutectic.git ~/.gemini/config/plugins/eute
 
 - **Warm resident dispatch vs. cold CPython startup:** Sub-millisecond `0.321 ms` p50 latency requires in-process Python invocation (`eutectic.decide()`, `suite_dispatch.py`, or a persistent Python runner); standalone OS subprocess hook invocations pay `63.502 ms` p50 of CPython interpreter startup and stdlib import overhead.
 - **Bounded lexical rules, not full natural-language syntactic parsing:** Code-fence stripping and fixed-window negation guards handle explicit overrides (`"skip opus"`, `"use gemini"`) deterministically at `0` LLM tokens, but unusual nested double negatives or multi-clause sarcasm can bypass window heuristics.
-- **Optional multi-wave extensions are opt-in:** Core routing requires only `.agents/eutectic.json`; optional AST context slicing and cross-wave curriculum ledgers in `v0.4.2` are auxiliary stdlib helpers rather than replacements for repository test suites.
+- **Optional multi-wave extensions are opt-in:** Core routing requires only `.agents/eutectic.json`; optional AST context slicing and cross-wave curriculum ledgers in `v0.4.3` are auxiliary stdlib helpers rather than replacements for repository test suites.
 
 ## Architecture
 

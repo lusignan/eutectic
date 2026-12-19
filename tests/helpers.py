@@ -33,6 +33,7 @@ def make_swarm_models_line(
     gemini_reset_ts: float | None = None,
     gpt_pct: str | None = None,
     gpt_reset_ts: float | None = None,
+    quota_note: str | None = None,
 ) -> str:
     """Build a synthetic transcript_full.jsonl TOOL_RESULT line matching swarm(action='models')."""
     rst_c = iso_utc(claude_reset_ts if claude_reset_ts is not None else step_ts + 3600.0)
@@ -63,6 +64,8 @@ def make_swarm_models_line(
         },
         "quotas": quotas,
     }
+    if quota_note is not None:
+        inner["quota_note"] = quota_note
     outer = {
         "step_index": 42,
         "type": "TOOL_RESULT",

@@ -163,6 +163,21 @@ def _extract_system_alert_text(content: str) -> str:
     return "\n".join(kept)
 
 
+_AI_CREDITS_ACTIVE_MARKERS: tuple[str, ...] = (
+    "ai credits are on",
+    "keeps running on credits",
+    "do not switch models for quota",
+)
+
+
+def detect_ai_credits_active(quota_note: Any) -> bool:
+    """Return True when a swarm(models) ``quota_note`` reports active AI-credits quota overage."""
+    if not isinstance(quota_note, str) or not quota_note:
+        return False
+    low = " ".join(quota_note.lower().split())
+    return any(marker in low for marker in _AI_CREDITS_ACTIVE_MARKERS)
+
+
 def model_pool_for(model_name: str) -> str | None:
     """Normalize a model identifier or display alias to its transient 429 cooldown pool key."""
     low = (model_name or "").strip().lower()
@@ -183,7 +198,7 @@ def model_pool_for(model_name: str) -> str | None:
         or low.startswith(("o1-", "o3-", "o4-"))
     ):
         return "gpt"
-    if "gemini" in low or any(tok in low for tok in ("carbon", "neon", "hydrogen", "argon")):
+    if "gemini" in low or any(tok in low for tok in ("carbon", "neon", "hydrogen", "helium", "argon")):
         return "gemini"
     return None
 
@@ -801,6 +816,7 @@ def poll_transcripts_for_quota(
                         "gemini_rem": gemini_rem,
                         "gemini_reset_ts": gemini_reset_ts,
                         "gemini_window_seconds": gemini_window_seconds,
+                        "ai_credits_active": detect_ai_credits_active(q_obj.get("quota_note")),
                         "source": "transcript",
                     }
                     _clear_expired_reset_windows(best_models, now, conf)
@@ -964,6 +980,7 @@ def poll_transcripts_for_quota(
                     _as_float(cached_q.get("gemini_window_seconds")) if cached_q is not None else None
                 )
 
+            base_ai_credits = bool(cached_q.get("ai_credits_active", False)) if cached_q is not None else False
             claude_ref_ts = (
                 (
                     _as_float(cached_q.get("error_ts"))
@@ -983,6 +1000,7 @@ def poll_transcripts_for_quota(
             base_gem_rst = _as_float(best_models.get("gemini_reset_ts"))
             base_gem_win = _as_float(best_models.get("gemini_window_seconds"))
             claude_ref_ts = float(best_models["step_ts"])
+            base_ai_credits = bool(best_models.get("ai_credits_active", False))
 
         merged_ts = best_models_ts
         if newer_claude is not None:
@@ -1048,6 +1066,7 @@ def poll_transcripts_for_quota(
             "gemini_rem": base_gem_rem,
             "gemini_reset_ts": base_gem_rst,
             "gemini_window_seconds": base_gem_win,
+            "ai_credits_active": base_ai_credits,
             "source": "transcript",
         }
 
@@ -1094,6 +1113,11 @@ def poll_transcripts_for_quota(
                 "gemini_window_seconds": (
                     best_models.get("gemini_window_seconds") if best_models is not None else None
                 ),
+                "ai_credits_active": (
+                    bool(best_models.get("ai_credits_active", False))
+                    if best_models is not None
+                    else cached_ai_credits_active(cache_file)
+                ),
                 "source": "transcript",
             }
             _merge_active_pool_429_ts(err_result, None, now, conf, extra=best_pool_429_ts)
@@ -1130,6 +1154,9 @@ def poll_transcripts_for_quota(
                 ),
                 "gemini_window_seconds": (
                     _as_float(cached_q.get("gemini_window_seconds")) if cached_q is not None else None
+                ),
+                "ai_credits_active": (
+                    bool(cached_q.get("ai_credits_active", False)) if cached_q is not None else False
                 ),
                 "source": "transcript",
             }
@@ -1289,6 +1316,46 @@ def read_quota_cache(cache_file: Path | None = None) -> dict[str, Any] | None:
     except (OSError, ValueError):
         pass
     return None
+
+
+def cached_ai_credits_active(cache_file: Path | None = None) -> bool:
+    """Return the last observed AI-credits overage flag (False for snapshots that predate it)."""
+    cached = read_quota_cache(cache_file)
+    return bool(cached.get("ai_credits_active", False)) if cached is not None else False
+
+
+def ai_credits_overage_respected(
+    cfg: RouterConfig | None = None,
+    *,
+    ai_credits_active: bool | None = None,
+    transcript_path: str = "",
+    now: float | None = None,
+    cache_file: Path | None = None,
+) -> bool:
+    """Return True when active AI-credits overage must suppress quota-percentage failover.
+
+    An explicit ``ai_credits_active`` wins over the cached swarm(models) observation. The
+    ``respect_ai_credits_overage`` threshold gates both sources.
+    """
+    conf = cfg or RouterConfig.default()
+    if not conf.thresholds.respect_ai_credits_overage:
+        return False
+    if ai_credits_active is not None:
+        return bool(ai_credits_active)
+    cur_now = time.time() if now is None else now
+    target_cache = cache_file or quota_cache_path()
+    cached = read_quota_cache(target_cache)
+    if cached is not None and transcript_path:
+        tail_invalidated, eff_tr_path = _transcript_tail_invalidates_cache(
+            transcript_path, cached, target_cache, conf
+        )
+        if tail_invalidated:
+            _, cached = _reconcile_and_persist_quota(
+                eff_tr_path, cur_now, conf, target_cache, cached
+            )
+    elif cached is None and transcript_path:
+        _, cached = _reconcile_and_persist_quota(transcript_path, cur_now, conf, target_cache, None)
+    return bool(cached.get("ai_credits_active", False)) if cached is not None else False
 
 
 def _cached_effective_gemini_rem(cached: dict[str, Any], now: float) -> float | None:
@@ -1719,6 +1786,7 @@ def _reconcile_and_persist_quota(
             return (eff_merged_gem if eff_merged_gem is not None else 1.0) > th.gemini_min_fallback_quota, merged
         ls_out = dict(ls_snap)
         if cached is not None:
+            ls_out["ai_credits_active"] = bool(cached.get("ai_credits_active", False))
             step_ts = _as_float(cached.get("step_ts"))
             if step_ts is not None:
                 ls_out["step_ts"] = step_ts
@@ -1877,10 +1945,32 @@ def claude_pool_exhausted(
     cfg: RouterConfig | None = None,
     claude_quota_override: float | None = None,
     cache_file: Path | None = None,
+    *,
+    ai_credits_active: bool | None = None,
 ) -> bool:
-    """Detect whether the Third-Party/Claude bucket is exhausted while Gemini has headroom."""
+    """Detect whether the Third-Party/Claude bucket is exhausted while Gemini has headroom.
+
+    With AI-credits overage respected, percentage-based exhaustion is ignored and only an
+    observed HTTP 429 inside its capacity cooldown window still reports exhaustion.
+    """
     conf = cfg or RouterConfig.default()
     th = conf.thresholds
+    credits_respected = ai_credits_overage_respected(
+        conf,
+        ai_credits_active=ai_credits_active,
+        transcript_path=transcript_path,
+        now=now,
+        cache_file=cache_file,
+    )
+    if credits_respected:
+        if claude_quota_override is not None:
+            return False
+        cur_now = time.time() if now is None else now
+        cache_cred = read_quota_cache(cache_file or quota_cache_path())
+        err_ts = _as_float(cache_cred.get("error_ts")) if cache_cred is not None else None
+        if cache_cred is None or not bool(cache_cred.get("exhausted", False)):
+            return False
+        return _in_capacity_429_cooldown(err_ts, cur_now, conf)
 
     if claude_quota_override is not None:
         return float(claude_quota_override) <= th.claude_exhausted_threshold

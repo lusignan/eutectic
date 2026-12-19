@@ -772,7 +772,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
         )
         self.assertEqual(
             cc_scout["hookSpecificOutput"]["updatedInput"]["model"],
-            "gemini-4-hydrogen-high",
+            "gemini-helium-high",
         )
 
         cc_cross_healthy = decide(
@@ -809,7 +809,7 @@ class TestCrossHarnessAndPresets(RouterTestBase):
             },
             cfg=cost_cfg,
         )
-        self.assertEqual(ag_failover_xhigh["overwrite"]["model"], "gemini-4-hydrogen-xhigh")
+        self.assertEqual(ag_failover_xhigh["overwrite"]["model"], "gemini-helium-xhigh")
         self.assertNotIn(ag_failover_xhigh["overwrite"]["model"], frontier_models)
 
         ag_cross_429 = decide(

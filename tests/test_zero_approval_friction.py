@@ -151,7 +151,9 @@ class TestZeroApprovalFriction(RouterTestBase):
         # replay_transcripts matches live routing
         summary = replay_transcripts(tr, cfg=RouterConfig.default("antigravity"))
         self.assertEqual(summary.rule_counts.get("cross_audit.human_family_override"), 1)
-        self.assertEqual(summary.role_slot_counts.get("builder_high"), 1)
+        # Explicit legacy Neon directive resolves to gemini-4-neon-high, outside the Helium builder_high slot.
+        self.assertEqual(summary.role_slot_counts.get("builder_high"), 0)
+        self.assertEqual(summary.role_slot_counts.get("other"), 1)
 
         # After a zero-tool-call Stop boundary, prior turn's override MUST NOT leak into the next turn
         tr_stopped = _write_jsonl(
@@ -328,7 +330,9 @@ class TestZeroApprovalFriction(RouterTestBase):
         # replay_transcripts parity on Claude Code JSONL
         summary = replay_transcripts(tr, cfg=ag_cfg)
         self.assertEqual(summary.rule_counts.get("cross_audit.human_family_override"), 1)
-        self.assertEqual(summary.role_slot_counts.get("failover_grunt_high"), 1)
+        # Explicit legacy Hydrogen directive is preserved (never superseded), outside the Helium failover slot.
+        self.assertEqual(summary.role_slot_counts.get("failover_grunt_high"), 0)
+        self.assertEqual(summary.role_slot_counts.get("other"), 1)
 
     def test_gemini_cli_jsonl_and_session_json_turn_window_and_replay_parity(self) -> None:
         # 1. Gemini CLI JSONL (user / gemini / model with functionCall + functionResponse + Stop boundary)
@@ -371,7 +375,9 @@ class TestZeroApprovalFriction(RouterTestBase):
         summary = replay_transcripts(gem_jsonl, cfg=ag_cfg)
         self.assertEqual(summary.swarm_dispatches, 1)
         self.assertEqual(summary.rule_counts.get("cross_audit.human_family_override"), 1)
-        self.assertEqual(summary.role_slot_counts.get("builder_high"), 1)
+        # Explicit legacy Neon directive resolves to gemini-4-neon-high, outside the Helium builder_high slot.
+        self.assertEqual(summary.role_slot_counts.get("builder_high"), 0)
+        self.assertEqual(summary.role_slot_counts.get("other"), 1)
 
         # Also verify parts[].functionCall flat Gemini CLI JSONL rows do not double-count
         gem_fc_jsonl = _write_jsonl(
