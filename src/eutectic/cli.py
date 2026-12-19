@@ -19,6 +19,7 @@ from .adapters import (
     format_claude_code_pre_tool_output,
     handle_claude_code_payload,
     handle_gemini_cli_payload,
+    session_memory_context,
 )
 from .alloy import ALLOW, RouteExplanation, explain_swarm_route, handle_swarm, is_swarm_control_tool
 from .config import (
@@ -98,6 +99,8 @@ def _handle_antigravity_payload(payload: dict[str, Any], conf: RouterConfig) -> 
             cwd=cwd,
             workspace_paths=workspaces,
         )
+        if event_name == "PreInvocation" and (brief := session_memory_context(conv_id, cwd, workspaces)):
+            return {**ALLOW, "injectSteps": [{"systemMessage": {"systemMessage": brief}}]}
         return ALLOW
 
     model_name = str(payload.get("modelName") or "").strip().lower()
@@ -414,7 +417,7 @@ def _build_explain_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gemini-quota", type=float, default=None, help="Simulated Gemini quota fraction (0..1).")
     parser.add_argument("--cwd", default="", help="Workspace directory for .agents/eutectic.json discovery.")
     parser.add_argument("--pretty", action="store_true", help="Print a human-readable explanation summary.")
-    for _fl, _hlp, _mv in (("--compile-packet", "Compile AST closure packet for REPO_DIR.", "REPO_DIR"), ("--issue", "Issue text or file path for --compile-packet.", "TEXT"), ("--resolve-dyad", "Run blinded DisagreementResolver from JSON_FILE.", "JSON_FILE"), ("--lifecycle-ledger", "Inspect LifecycleLedger cost totals for DIR.", "DIR")):
+    for _fl, _hlp, _mv in (("--compile-packet", "Compile AST closure packet for REPO_DIR.", "REPO_DIR"), ("--issue", "Issue text or file path for --compile-packet.", "TEXT"), ("--resolve-dyad", "Run blinded DisagreementResolver from JSON_FILE.", "JSON_FILE"), ("--lifecycle-ledger", "Inspect LifecycleLedger cost totals for DIR.", "DIR"), ("--seed-curriculum", "Idempotently seed REPO_DIR ratchet keep/discard history into its CurriculumStore.", "REPO_DIR")):
         parser.add_argument(_fl, default="", metavar=_mv, help=_hlp)
     for _fl, _hlp in (("--ensure-daemon", "Ensure local AF_UNIX FramedSuiteDaemon is running."), ("--shutdown-daemon", "Stop local AF_UNIX FramedSuiteDaemon cleanly."), ("--procedures", "Show ProcedureLibrary solvers and ArtifactStats status.")):
         parser.add_argument(_fl, action="store_true", help=_hlp)
@@ -1490,8 +1493,7 @@ def _run_self_test(cwd: str = "", preset: str = "") -> int:
     return 0 if ok else 1
 
 
-_V040_FLAGS: frozenset[str] = frozenset({"--compile-packet", "--resolve-dyad", "--ensure-daemon", "--shutdown-daemon", "--lifecycle-ledger", "--procedures"})
-_PACKET_SKIP: frozenset[str] = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache"})
+_V040_FLAGS: frozenset[str] = frozenset({"--compile-packet", "--resolve-dyad", "--ensure-daemon", "--shutdown-daemon", "--lifecycle-ledger", "--procedures", "--seed-curriculum"})
 
 
 def _dispatch_v040_flags(parsed: argparse.Namespace) -> int | None:
@@ -1503,27 +1505,15 @@ def _dispatch_v040_flags(parsed: argparse.Namespace) -> int | None:
         if parsed.compile_packet:
             from dataclasses import asdict
 
-            from .compiler import ContextCompiler
+            from .compiler import compile_context_packet
             if not (repo := Path(parsed.compile_packet).expanduser().resolve()).is_dir():
                 raise ValueError(f"repo directory does not exist: {parsed.compile_packet}")
-            issue_txt = str(parsed.issue or "")
-            if parsed.issue:
-                ip = Path(parsed.issue).expanduser()
-                try:
-                    is_issue_file = ip.is_file()
-                except OSError:
-                    is_issue_file = False
-                if is_issue_file:
-                    issue_txt = ip.read_text(encoding="utf-8", errors="replace")
-            files: dict[str, str] = {}
-            for root, dirs, names in os.walk(repo):
-                dirs[:] = [] if len(files) >= 500 else [d for d in sorted(dirs) if d not in _PACKET_SKIP and not (Path(root) / d).is_symlink()]
-                for nm in sorted(names):
-                    if len(files) < 500 and nm.endswith((".py", ".pyi")) and not (fp := Path(root) / nm).is_symlink():
-                        with contextlib.suppress(OSError):
-                            files[fp.relative_to(repo).as_posix()] = fp.read_text(encoding="utf-8", errors="replace")
-            pkt = ContextCompiler().compile_packet(issue_txt, files)
+            pkt = compile_context_packet(repo, issue=str(parsed.issue or ""))
             return _emit({**pkt, "blocks": [asdict(b) for b in pkt["blocks"]], "source_blocks": [asdict(b) for b in pkt["source_blocks"]], "test_blocks": [asdict(b) for b in pkt["test_blocks"]]}, str(pkt["packet_text"]) or f"Compiled 0 blocks from {repo}")
+        if parsed.seed_curriculum:
+            from .store import seed_curriculum_from_ratchet
+            res = seed_curriculum_from_ratchet(parsed.seed_curriculum)
+            return _emit(res, f"Seeded {res['seeded']} of {res['eligible']} labeled ratchet lessons into {res['workspace']} ({res['already_present']} already present)")
         if parsed.resolve_dyad:
             from dataclasses import asdict
 

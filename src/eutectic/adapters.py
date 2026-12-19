@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -255,6 +256,16 @@ def _claude_code_deny(reason: str) -> dict[str, Any]:
     }
 
 
+def session_memory_context(session_id: str, cwd: str, workspace_paths: Sequence[str] = ()) -> str:
+    """Return the once-per-session Cumulative Memory brief, or "" on every later turn (cache-safe)."""
+    from .store import session_memory_brief_once
+
+    for start in (*workspace_paths, cwd):
+        if start and (brief := session_memory_brief_once(start, session_id)):
+            return brief
+    return ""
+
+
 def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> dict[str, Any]:
     """Handle a Claude Code PreToolUse or PostToolUse hook payload."""
     event = str(payload.get("hook_event_name") or "PreToolUse").strip()
@@ -266,6 +277,8 @@ def handle_claude_code_payload(payload: dict[str, Any], cfg: RouterConfig) -> di
 
     if event in ("UserPromptSubmit", "SessionStart"):
         ensure_worker_diff_baseline(conv_id, transcript_path, cwd=cwd)
+        if event == "UserPromptSubmit" and (brief := session_memory_context(conv_id, cwd)):
+            return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": brief}}
         return {}
 
     if event == "PostToolUse":
@@ -656,6 +669,8 @@ def handle_gemini_cli_payload(payload: dict[str, Any], cfg: RouterConfig) -> dic
     conv_id = str(payload.get("session_id") or payload.get("conversationId") or "default").strip() or "default"
     if event == "BeforeAgent":
         ensure_worker_diff_baseline(conv_id, transcript_path, cwd=cwd)
+        if brief := session_memory_context(conv_id, cwd):
+            return {"hookSpecificOutput": {"hookEventName": "BeforeAgent", "additionalContext": brief}}
         return {}
 
     tool_name = str(payload.get("tool_name") or payload.get("toolName") or "").strip()

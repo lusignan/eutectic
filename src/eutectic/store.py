@@ -81,19 +81,21 @@ def _scope_wave_state(
     return scope, scope["journal"]
 
 
+def default_state_dir(workspace: Path) -> Path:
+    """Return the per-workspace curriculum directory without creating it."""
+    env_dir = os.environ.get("EUTECTIC_CURRICULUM_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    digest = hashlib.sha256(str(Path(workspace).resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".local" / "share" / "eutectic" / "curriculum" / digest
+
+
 class CurriculumStore:
     """Authenticated, process-safe JSON store supporting two-phase verified wave admission."""
 
     def __init__(self, workspace: Path, state_dir: Path | None = None) -> None:
         self.workspace: Path = Path(workspace).resolve()
-        env_dir = os.environ.get("EUTECTIC_CURRICULUM_DIR", "").strip()
-        digest = hashlib.sha256(str(self.workspace).encode("utf-8")).hexdigest()[:16]
-        default_dir = (
-            Path(env_dir).expanduser()
-            if env_dir
-            else Path.home() / ".local" / "share" / "eutectic" / "curriculum" / digest
-        )
-        self.state_dir: Path = Path(state_dir) if state_dir is not None else default_dir
+        self.state_dir: Path = Path(state_dir) if state_dir is not None else default_state_dir(self.workspace)
         self.key_path: Path = self.state_dir / "state_hmac.key"
         self.lock_path: Path = self.state_dir / "store.lock"
         self.store_path: Path = self.state_dir / "curriculum_store.json"
@@ -251,3 +253,201 @@ class CurriculumStore:
             return dict(receipt)
 
         return self.transact(_apply)
+
+    def record_lessons(self, lessons: Sequence[Mapping[str, Any]]) -> int:
+        """Idempotently append labeled `keep`/`discard` lessons; return how many were newly added."""
+        fresh = [lesson for raw in lessons if (lesson := _normalize_lesson(raw)) is not None]
+
+        def _apply(data: dict[str, Any]) -> int:
+            rows = data.setdefault("lessons", [])
+            if not isinstance(rows, list):
+                raise StoreIntegrityError("Corrupt lessons list")
+            known = {str(r.get("id")) for r in rows if isinstance(r, dict)}
+            added = 0
+            for lesson in fresh:
+                if lesson["id"] not in known:
+                    known.add(lesson["id"])
+                    rows.append(lesson)
+                    added += 1
+            if len(rows) > _MAX_LESSONS:
+                del rows[: len(rows) - _MAX_LESSONS]
+            return added
+
+        return self.transact(_apply) if fresh else 0
+
+
+_MAX_LESSONS = 2000
+_MAX_NOTE_CHARS = 600
+_LESSON_STATUSES = frozenset({"keep", "discard"})
+_BRIEF_ITEM_CHARS = 118
+_SESSION_MARKER_TTL_SECONDS = 14 * 86400
+
+
+def lesson_id(status: str, note: str, ts: str) -> str:
+    """Deterministic identifier for one labeled lesson, stable across re-seeding."""
+    return sha256_json({"status": status, "note": note, "ts": ts})[:16]
+
+
+def _normalize_lesson(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    status = str(raw.get("status") or "").strip().lower()
+    note = " ".join(str(raw.get("note") or "").split())[:_MAX_NOTE_CHARS]
+    if status not in _LESSON_STATUSES or not note:
+        return None
+    ts = str(raw.get("ts") or "")
+    metric = raw.get("metric")
+    finite = isinstance(metric, (int, float)) and not isinstance(metric, bool) and abs(float(metric)) < float("inf")
+    return {
+        "id": lesson_id(status, note, ts),
+        "status": status,
+        "note": note,
+        "ts": ts,
+        "metric": float(metric) if finite and metric is not None else None,
+        "source": str(raw.get("source") or "ratchet"),
+    }
+
+
+def _lessons_from_snapshot(snap: Mapping[str, Any]) -> list[dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    rows = snap.get("lessons")
+    for r in rows if isinstance(rows, list) else ():
+        if isinstance(r, dict) and (lesson := _normalize_lesson(r)) is not None:
+            out[lesson["id"]] = lesson
+    admitted = snap.get("admitted")
+    for entries in admitted.values() if isinstance(admitted, dict) else ():
+        for e in entries if isinstance(entries, list) else ():
+            if isinstance(e, dict) and e.get("kind") == "ratchet_outcome":
+                lesson = _normalize_lesson({**e, "ts": e.get("recorded_at_utc") or e.get("ts")})
+                if lesson is not None:
+                    out.setdefault(lesson["id"], lesson)
+    seen: set[tuple[str, str]] = set()
+    unique: list[dict[str, Any]] = []
+    for lesson in sorted(out.values(), key=lambda x: (str(x["ts"]), str(x["id"])), reverse=True):
+        if (lesson["status"], lesson["note"]) not in seen:
+            seen.add((lesson["status"], lesson["note"]))
+            unique.append(lesson)
+    return unique
+
+
+def _existing_store(workspace: Path) -> CurriculumStore | None:
+    """Open a workspace store only if it already exists on disk (never creates state)."""
+    root = Path(workspace).expanduser().resolve()
+    state = default_state_dir(root)
+    if not (state / "curriculum_store.json").is_file() or not (state / "state_hmac.key").is_file():
+        return None
+    return CurriculumStore(root)
+
+
+def load_lessons(workspace: Path | str) -> list[dict[str, Any]]:
+    """Return verified keep/discard lessons, newest first; empty when absent or unreadable (fail-open)."""
+    try:
+        store = _existing_store(Path(workspace))
+        return _lessons_from_snapshot(store.read_snapshot()) if store is not None else []
+    except (StoreIntegrityError, OSError, ValueError, TypeError):
+        return []
+
+
+def resolve_memory_workspace(start: Path | str, *, max_levels: int = 12) -> Path | None:
+    """Walk up from start to the nearest directory that already owns a CurriculumStore."""
+    try:
+        cur = Path(start).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+    for _ in range(max_levels):
+        if (default_state_dir(cur) / "curriculum_store.json").is_file():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative token estimate: the larger of word count and quarter-character count."""
+    return max(len(text.split()), (len(text) + 3) // 4) if text else 0
+
+
+def trim_note(note: str, limit: int = _BRIEF_ITEM_CHARS) -> str:
+    """Collapse a note to at most limit characters, marking truncation with an ellipsis."""
+    return note if len(note) <= limit else note[: limit - 3].rstrip() + "..."
+
+
+def count_trials(workspace: Path) -> int:
+    """Count non-empty rows of the workspace epistemic trial ledger (0 when absent)."""
+    path = Path(workspace) / ".agents" / "state" / "epistemic_trials.jsonl"
+    try:
+        with path.open("rb") as handle:
+            return sum(1 for line in handle if line.strip())
+    except OSError:
+        return 0
+
+
+def build_session_memory_brief(workspace_root: Path | str, *, max_tokens: int = 240) -> str:
+    """Render a bounded Cumulative Memory brief (verified wins, falsified dead-ends, trial count K)."""
+    root = Path(workspace_root).expanduser()
+    lessons = load_lessons(root)
+    if not lessons or max_tokens <= 0:
+        return ""
+    queues = [("Wins", [x for x in lessons if x["status"] == "keep"]), ("Dead-ends", [x for x in lessons if x["status"] == "discard"])]
+    trials = count_trials(root)
+    head = "Cumulative Memory (verified outcomes; do not repeat dead-ends)"
+    lines = [(head + (f"; trials K={trials}" if trials else "")) + ":"]
+    headers: set[str] = set()
+    progress = True
+    while progress:
+        progress = False
+        for label, queue in queues:
+            if not queue:
+                continue
+            addition = ([] if label in headers else [f"{label}:"]) + [f"- {trim_note(str(queue[0]['note']))}"]
+            trial_text = "\n".join([*lines, *addition])
+            if estimate_tokens(trial_text) > max_tokens or len(trial_text) > max_tokens * 4:
+                queue.clear()
+                continue
+            headers.add(label)
+            lines.extend(addition)
+            queue.pop(0)
+            progress = True
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def session_memory_brief_once(start: Path | str, session_id: str, *, max_tokens: int = 240) -> str:
+    """Return the brief exactly once per session id; every later call returns "" (KV-prefix-cache safe)."""
+    if not session_id.strip() or os.environ.get("EUTECTIC_SESSION_MEMORY", "").strip() == "0":
+        return ""
+    try:
+        root = resolve_memory_workspace(start)
+        if root is None:
+            return ""
+        marker_dir = default_state_dir(root) / "session_briefs"
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        marker = marker_dir / hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
+        now = datetime.now(timezone.utc).timestamp()
+        for old in marker_dir.iterdir():
+            with contextlib.suppress(OSError):
+                if now - old.stat().st_mtime > _SESSION_MARKER_TTL_SECONDS:
+                    old.unlink()
+        try:
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, 0o600))
+        except FileExistsError:
+            return ""
+        return build_session_memory_brief(root, max_tokens=max_tokens)
+    except (OSError, StoreIntegrityError, ValueError):
+        return ""
+
+
+def seed_curriculum_from_ratchet(repo_dir: Path | str) -> dict[str, Any]:
+    """Idempotently seal labeled keep/discard ratchet history into the repo's CurriculumStore (read-only on repo)."""
+    repo = Path(repo_dir).expanduser().resolve()
+    state_file = repo / ".agents" / "state" / "ratchet_state.json"
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"unreadable ratchet state: {state_file}") from exc
+    history = raw.get("history") if isinstance(raw, dict) else None
+    lessons = [
+        x
+        for h in (history if isinstance(history, list) else ())
+        if isinstance(h, dict) and (x := _normalize_lesson({**h, "source": "ratchet_state"})) is not None
+    ]
+    added = CurriculumStore(repo).record_lessons(lessons) if lessons else 0
+    return {"workspace": str(repo), "eligible": len(lessons), "seeded": added, "already_present": len(lessons) - added}

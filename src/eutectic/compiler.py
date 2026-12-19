@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -232,3 +234,40 @@ class StructuralObligationMemory:
         text = "\n".join(lines) if kept else ""
         return {"emitted": bool(text), "deduplicated": False, "text": text, "bytes": len(text.encode("utf-8")), "estimated_tokens": max(len(text.split()), (len(text) + 3) // 4) if text else 0, "signatures": tuple(k["signature"] for k in kept), "checks": kept, "digest": dig}
 extract_blocks, build_structural_closure, measure_coverage = ContextCompiler.extract_blocks, ContextCompiler.build_structural_closure, ContextCompiler.measure_coverage
+
+_PACKET_SKIP: frozenset[str] = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache"})
+_LESSON_LIMIT, _LESSON_TOKEN_CAP = 5, 240
+def select_prior_lessons(repo_dir: Path, issue: str, *, limit: int = _LESSON_LIMIT, max_tokens: int = _LESSON_TOKEN_CAP) -> list[dict[str, str]]:
+    """Pick up to `limit` verified keep/discard lessons overlapping the issue tokens (newest verified outcomes when none overlap), bounded by `max_tokens`."""
+    from .store import estimate_tokens, load_lessons, trim_note
+    lessons = load_lessons(repo_dir)
+    itoks = _tokens(issue)
+    scored = [(len(itoks & _tokens(str(x["note"]))), i) for i, x in enumerate(lessons)]
+    picked = [i for n, i in sorted(scored, key=lambda t: (-t[0], t[1])) if n > 0] or list(range(len(lessons)))
+    out: list[dict[str, str]] = []
+    for i in picked[:limit]:
+        row = {"status": str(lessons[i]["status"]), "note": trim_note(str(lessons[i]["note"]), 160)}
+        if estimate_tokens(json.dumps([*out, row], separators=(",", ":"))) > max_tokens:
+            break
+        out.append(row)
+    return out
+def compile_context_packet(repo_dir: Path | str, *, issue: str = "", max_files: int = 500) -> dict[str, Any]:
+    """Compile the AST closure packet for `repo_dir`, attaching issue-relevant `prior_lessons` from its CurriculumStore."""
+    repo, issue_txt = Path(repo_dir).expanduser().resolve(), str(issue or "")
+    if issue_txt:
+        with contextlib.suppress(OSError):
+            if (ip := Path(issue_txt).expanduser()).is_file():
+                issue_txt = ip.read_text(encoding="utf-8", errors="replace")
+    files: dict[str, str] = {}
+    for root, dirs, names in os.walk(repo):
+        dirs[:] = [] if len(files) >= max_files else [d for d in sorted(dirs) if d not in _PACKET_SKIP and not (Path(root) / d).is_symlink()]
+        for nm in sorted(names):
+            if len(files) < max_files and nm.endswith((".py", ".pyi")) and not (fp := Path(root) / nm).is_symlink():
+                with contextlib.suppress(OSError):
+                    files[fp.relative_to(repo).as_posix()] = fp.read_text(encoding="utf-8", errors="replace")
+    pkt = ContextCompiler().compile_packet(issue_txt, files)
+    lessons = select_prior_lessons(repo, issue_txt)
+    pkt["prior_lessons"] = lessons
+    if lessons:
+        pkt["packet_text"] = "# prior_lessons\n" + "\n".join(f"- [{x['status']}] {x['note']}" for x in lessons) + ("\n\n" + pkt["packet_text"] if pkt["packet_text"] else "")
+    return pkt
